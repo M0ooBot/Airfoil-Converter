@@ -549,8 +549,10 @@ class MorphLaw:
     def _read_section(self):
         span, sides = self.span, self.source.sides
         refined = [
-            (side.nodes, {"nodes_before": len(side.nodes), "nodes_after": len(side.nodes),
-                          "reached_target": True, "reason": "no parent edge curve to compare"})
+            (side.nodes, getattr(side, "node_refinement", None) or {
+                "nodes_before": len(side.nodes), "nodes_after": len(side.nodes),
+                "reached_target": True, "reason": "no parent edge curve to compare",
+            })
             if hasattr(side, "nodes") else _refined_profile_nodes(side, _profile_nodes(side), span)
             for side in sides
         ]

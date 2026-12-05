@@ -70,7 +70,8 @@ def test_morph_law_known_values(source):
         np.testing.assert_allclose(sample[name], value, rtol=1e-10, atol=1e-10)
 
 
-def test_recorded_nodes_are_used_directly(source):
+@pytest.mark.parametrize("warn", [True, False])
+def test_recorded_nodes_are_used_directly(source, warn):
     class RecordedSide:
         def __init__(self, nodes, sample_jets):
             self.nodes = nodes
@@ -84,6 +85,20 @@ def test_recorded_nodes_are_used_directly(source):
         sides=[RecordedSide(side_nodes, side.sample_jets) for side_nodes, side in zip(nodes, source.sides)],
         trailing_profile=None,
     )
+    if warn:
+        diagnostics = {
+            "nodes_before": len(spline.nodes[0]), "nodes_after": len(nodes[0]),
+            "reached_target": False, "tangent_after_deg": 0.45, "nose_curvature_after": 0.22,
+        }
+        recorded_source.sides[0].node_refinement = diagnostics
     recorded = MorphLaw.from_source(recorded_source, 20)
+    if warn:
+        assert recorded.node_refinement[0] == diagnostics
+        note, = recorded.validation_notes
+        assert note.startswith("profile nodes of skin 0: the refinement stopped after ")
+        assert "(tangent 0.45 deg against " in note
+        assert "nose curvature 0.22 against " in note
+    else:
+        assert recorded.validation_notes == []
     for actual, expected in zip(recorded.nodes, nodes):
         np.testing.assert_array_equal(actual, expected)
