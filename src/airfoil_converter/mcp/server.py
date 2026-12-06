@@ -455,7 +455,8 @@ def add_tool(
 
 
 def make_server(workspace: str, read_roots: Sequence[str] = (), allow_network: bool = False,
-                opener: Optional[Callable[..., Any]] = None) -> MCPServer:
+                opener: Optional[Callable[..., Any]] = None, *,
+                enable_tips: bool = False) -> MCPServer:
     """The server, every tool registered, bounded by ``workspace``.
 
     ``allow_network`` registers the tools that fetch from the internet, and
@@ -468,6 +469,10 @@ def make_server(workspace: str, read_roots: Sequence[str] = (), allow_network: b
     server = MCPServer(NAME, version=__version__, instructions=INSTRUCTIONS)
     for module in (tools_info, tools_section, tools_wing, tools_profile):
         module.register(server, ctx)
+    if enable_tips:
+        from . import tools_tip
+
+        tools_tip.register(server, ctx)
     return server
 
 
@@ -488,13 +493,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow-network", action="store_true",
         help="offer fetch_uiuc, which downloads coordinate files from the UIUC database",
     )
+    parser.add_argument(
+        "--tips", action="store_true",
+        help="offer plan_tip and build_tip for rounded Boundary bundles (requires the tip extra)",
+    )
     return parser
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     try:
-        server = make_server(args.workspace, args.read_roots, args.allow_network)
+        server = make_server(args.workspace, args.read_roots, args.allow_network,
+                             enable_tips=args.tips)
     except PathError as exc:
         print(f"airfoil-converter-mcp: {exc}", file=sys.stderr)
         return 2

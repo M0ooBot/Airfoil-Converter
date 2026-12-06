@@ -502,16 +502,23 @@ def _frame(outline: _Outline, nose: float) -> Tuple[Point2, Point2, float]:
     return origin, (cx / chord, cy / chord), chord
 
 
-def _locate(points: Sequence[Sequence[float]]) -> Tuple[_Outline, float, Point2, Point2, float]:
+def _locate(
+    points: Sequence[Sequence[float]],
+    *,
+    sections_start_at_trailing_edge: bool = False,
+) -> Tuple[_Outline, float, Point2, Point2, float]:
     """The outline, its true nose, and the chord frame from there to the trailing edge.
 
     Checks the outline really starts and ends at its trailing edge: one rotated
     to start at its nose would otherwise be read back to front, with the tail
     taken for the nose, since that is then the point furthest from its ends.
+    Skip that check when the caller specifies where the outline starts.
     """
     outline = _Outline(points)
     nose = outline.nose()
     origin, u, chord = _frame(outline, nose)
+    if sections_start_at_trailing_edge:
+        return outline, nose, origin, u, chord
     v = (-u[1], u[0])
 
     def thickness(x: float) -> float:
@@ -533,6 +540,8 @@ def split_profile(
     points: Sequence[Sequence[float]],
     stations: int = STATIONS,
     extra: Sequence[float] = (),
+    *,
+    sections_start_at_trailing_edge: bool = False,
 ) -> ProfileSplit:
     """Split a section into a camber line and a thickness on a common grid.
 
@@ -548,7 +557,9 @@ def split_profile(
     edge or closed across it by its line (as *Auto-close* writes it), in chord
     fractions or millimetres, running round either way — but starting and
     ending at the trailing edge. A blunt trailing edge comes back exactly as
-    thick as it was cut: its two ends are the last station.
+    thick as it was cut: its two ends are the last station. Set
+    ``sections_start_at_trailing_edge`` to skip the thickness check for a section
+    known to be ordered this way, such as an ellipse.
 
     Rebuilt from the split (:meth:`ProfileSplit.outline`), a sharp section lies
     on the curve it came from, to the accuracy of the stations. A blunt one
@@ -571,7 +582,10 @@ def split_profile(
     trailing edge exactly the thickness it was cut to, which the morph holds in
     millimetres.
     """
-    outline, nose, origin, u, chord = _locate(points)
+    if sections_start_at_trailing_edge:
+        outline, nose, origin, u, chord = _locate(points, sections_start_at_trailing_edge=True)
+    else:
+        outline, nose, origin, u, chord = _locate(points)
     v = (-u[1], u[0])
     grid = _with_fractions(cosine_stations(stations), extra)
     sides = [_Side(outline, nose, origin, u, chord, forward) for forward in (True, False)]
@@ -937,6 +951,8 @@ def build_law(
     resolution: int = STATIONS,
     extension: str = ".sldcrv",
     index: int = 1,
+    *,
+    sections_start_at_trailing_edge: bool = False,
 ) -> LawBuild:
     """Sections at the caller's stations, the edges through them, and guides between.
 
@@ -953,7 +969,8 @@ def build_law(
     thinner than :data:`geometry.MIN_STEP` is closed to a point, since a line
     that short is no line SolidWorks will draw, and a ``te_thickness`` above
     nothing but below that is refused. The sections must then all be sharp or
-    all blunt.
+    all blunt. When ``sections_start_at_trailing_edge`` is set, the thickness
+    check is skipped for each station profile and each morph input.
 
     The curves are named as a wing's are — ``stem_s01``, ``stem_le``,
     ``stem_upper_30`` — and the plan lofts the sections, joined to their
@@ -996,18 +1013,19 @@ def build_law(
             )
         if _number(st.chord, f"chord of station {number}") <= 0.0:
             raise GeometryError(f"Station {number} needs a chord greater than zero.")
+    split_options = {"sections_start_at_trailing_edge": True} if sections_start_at_trailing_edge else {}
     pair: List[ProfileSplit] = []
     if any(st.weight is not None for st in stations):
         if first is None or second is None:
             raise GeometryError(
                 "A station given by a morph weight needs the two sections it morphs between."
             )
-        pair = [split_profile(p, resolution, fractions) for p in (first, second)]
+        pair = [split_profile(p, resolution, fractions, **split_options) for p in (first, second)]
 
     shapes: List[ProfileSplit] = []
     for st in stations:
         if st.profile is not None:
-            own = split_profile(st.profile, resolution, fractions)
+            own = split_profile(st.profile, resolution, fractions, **split_options)
             shape = own if te_thickness is None else morph(own, own, 0.0, te_thickness, st.chord)
         else:
             shape = morph(pair[0], pair[1], st.weight, te_thickness, st.chord)

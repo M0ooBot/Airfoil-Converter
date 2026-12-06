@@ -1244,3 +1244,465 @@ def test_a_feature_that_will_not_come_back_is_named():
     doc.wont_unsuppress = {"Sketch9<3>"}
     assert session.restore_suppression(state) == ["Sketch9<3>"]
     assert [f.Name for f in doc.features if f.suppressed] == ["Sketch9<3>"]
+
+
+# -- SolidWorks Boundary recipe ---------------------------------------------
+
+
+class _BoundaryFeature:
+    def __init__(self, name, kind, specific=None):
+        self.Name = name
+        self.GetTypeName2 = kind
+        self.GetSpecificFeature2 = specific
+        self.GetNextFeature = None
+
+    def GetErrorCode2(self, warning):
+        warning.value = False
+        return 0
+
+
+class _BoundaryPoint:
+    def __init__(self, doc):
+        self.doc = doc
+        self.X, self.Y, self.Z = 0.025, -0.05, 0.0775
+
+    def Select4(self, append, data):
+        mark = 0 if data is None else data.Mark
+        self.doc.select(self, append, mark, 25)
+        return True
+
+
+class _BoundaryVertex:
+    def __init__(self, doc, position):
+        self.doc = doc
+        self.GetPoint = position
+
+    def Select4(self, append, data):
+        assert append and data is None
+        self.doc.select(self, True, 0, 3)
+        return True
+
+
+class _BoundaryEdge:
+    def __init__(self, start, end, derivative):
+        from types import SimpleNamespace
+
+        self.GetStartVertex, self.GetEndVertex = start, end
+        self.derivative = derivative
+        self.GetCurveParams3 = SimpleNamespace(UMinValue=0.0, UMaxValue=1.0)
+        self.GetCurve = self
+
+    def Evaluate2(self, parameter, derivatives):
+        assert derivatives == 1
+        vertex = self.GetStartVertex if parameter == 0.0 else self.GetEndVertex
+        return vertex.GetPoint + self.derivative
+
+
+class _BoundaryDefinition:
+    D1CurveInfluence = D2CurveInfluence = 32
+    MergeTangentFaces = True
+    MergeResult = TrimByD1 = False
+
+    def __init__(self, doc):
+        self.doc = doc
+        self.D1Curves = (doc.profile, doc.sketch_feature)
+        self.D2Curves = (doc.guide,)
+
+    def AccessSelections(self, doc, component):
+        assert doc is self.doc and component is None
+        doc.calls.append("access")
+        return True
+
+    def ReleaseSelectionAccess(self):
+        self.doc.calls.append("release")
+
+    def GetCurvesCount(self, direction):
+        return (2, 1)[direction]
+
+    def GetGuideTangencyType(self, direction, index):
+        assert index < self.GetCurvesCount(direction)
+        return 0
+
+
+class _BoundaryDoc:
+    def __init__(self, title="New part", path=""):
+        from types import SimpleNamespace
+
+        self.GetTitle, self.GetPathName, self.GetType = title, path, 1
+        self.GetNext = None
+        self.calls = []
+        self.selected = []
+        self.points = _BoundaryPoint(self)
+        self.sketch = SimpleNamespace(GetSketchPoints2=(self.points,), GetConstrainedStatus=2)
+        self.sketch_feature = _BoundaryFeature("tip_point", "3DProfileFeature", self.sketch)
+        self.sketch_feature.Select2 = self._select_sketch
+        self.ActiveSketch = None
+        self.profile = _BoundaryFeature("station", swcom.CURVE_TYPE_NAME)
+        tip = _BoundaryVertex(self, (0.025, -0.05, 0.0775))
+        near_root = _BoundaryVertex(self, (0.125, -0.05, 0.0775))
+        far_root = _BoundaryVertex(self, (-0.125, -0.05, 0.0775))
+        self.edge = _BoundaryEdge(near_root, tip, (-0.1, 0.0, 0.0))
+        self.guide = _BoundaryFeature("guide", swcom.CURVE_TYPE_NAME, SimpleNamespace(GetSegments=(self.edge,)))
+        reverse = _BoundaryEdge(tip, far_root, (-0.15, 0.0, 0.0))
+        self.reverse = _BoundaryFeature("reverse", swcom.CURVE_TYPE_NAME, SimpleNamespace(GetSegments=(reverse,)))
+        self.features = {"station": self.profile, "guide": self.guide, "reverse": self.reverse}
+        self.GetLastFeatureAdded = None
+        self.SketchManager = self.FeatureManager = self.SelectionManager = self.Extension = self
+        self.refuse = False
+        self.wrong_mark = False
+
+    def SetUnits(self, *settings):
+        self.calls.append(("units", settings))
+
+    def ClearSelection2(self, all_):
+        assert all_
+        self.selected.clear()
+
+    def FeatureByName(self, name):
+        return self.features.get(name)
+
+    def GetFeatureCount(self):
+        return len(self.features)
+
+    def EditSketch(self):
+        assert self.selected[0][0] is self.sketch_feature
+        self.ActiveSketch = self.sketch
+
+    def CreatePoint(self, *pos):
+        assert self.ActiveSketch is self.sketch
+        assert pos == (self.points.X, self.points.Y, self.points.Z)
+        return self.points
+
+    def Insert3DSketch(self, update):
+        self.calls.append(("sketch", update))
+        if self.ActiveSketch is None:
+            self.ActiveSketch = self.sketch
+        else:
+            self.ActiveSketch = None
+            if not update:
+                self.features["tip_point"] = self.sketch_feature
+                self.GetLastFeatureAdded = self.sketch_feature
+
+    def _select_sketch(self, append, mark):
+        self.select(self.sketch_feature, append, mark, 9)
+        return True
+
+    def SketchAddConstraints(self, relation):
+        self.calls.append(relation)
+        assert [row[2] for row in self.selected] == [25, 3]
+        self.sketch.GetConstrainedStatus = 3
+
+    def select(self, obj, append, mark, kind):
+        if not append:
+            self.selected.clear()
+        self.selected.append((obj, mark, kind))
+
+    def CreateSelectData(self):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(Mark=0)
+
+    def SelectByID2(self, name, kind, x, y, z, append, mark, callout, options):
+        self.calls.append(("pick", name, x, y, z, append, mark))
+        assert kind == "REFERENCECURVES"
+        assert callout is None and options == 0
+        self.select(self.features[name], append, mark + self.wrong_mark, 26)
+        return True
+
+    def GetSelectedObjectCount2(self, mark):
+        assert mark == -1
+        return len(self.selected)
+
+    def GetSelectedObjectType3(self, index, mark):
+        assert mark == -1
+        return self.selected[index - 1][2]
+
+    def GetSelectedObject6(self, index, mark):
+        assert mark == -1
+        return self.selected[index - 1][0]
+
+    def GetSelectedObjectMark(self, index):
+        return self.selected[index - 1][1]
+
+    def SetNetBlendCurveData(self, *args):
+        self.calls.append(("curve", args))
+
+    def SetNetBlendDirectionData(self, *args):
+        self.calls.append(("direction", args))
+
+    def InsertNetBlend2(self, *args):
+        self.calls.append(("InsertNetBlend2", args))
+        if not self.refuse:
+            feature = _BoundaryFeature("Boundary1", swcom.BOUNDARY_TYPE_NAME)
+            feature.GetDefinition = _BoundaryDefinition(self)
+            self.GetLastFeatureAdded = self.features["tip_boundary"] = feature
+        return None
+
+    def SaveAs3(self, path, version, options, export, advanced, errors, warnings):
+        from pathlib import Path
+
+        self.calls.append("SaveAs3")
+        assert (version, options, export, advanced) == (0, 3, None, None)
+        errors.value, warnings.value = 0, 4
+        Path(path).write_bytes(b"part evidence")
+        return True
+
+
+class _BoundaryApp:
+    def __init__(self, template, fresh, foreign):
+        self.template = template
+        self.fresh = fresh
+        self.ActiveDoc = self.GetFirstDocument = foreign
+
+    def GetDocumentTemplate(self, *args):
+        assert args == (1, "", 0, 0.0, 0.0)
+        return self.template
+
+    def NewDocument(self, template, size, width, height):
+        assert (template, size, width, height) == (self.template, 0, 0.0, 0.0)
+        self.ActiveDoc = self.fresh
+        return self.fresh
+
+    def IsSame(self, left, right):
+        return int(left is right)
+
+
+@pytest.fixture
+def boundary_session(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    template = tmp_path / "part.prtdot"
+    template.touch()
+    foreign = _BoundaryDoc(title="Same title")
+    doc = _BoundaryDoc(title="Same title")
+    app = _BoundaryApp(str(template), doc, foreign)
+    session = swcom.Session(app, (34, 0, 0), 123)
+    monkeypatch.setattr(swcom, "_null_dispatch", lambda: None)
+    monkeypatch.setattr(swcom, "VARIANT", lambda kind, value: SimpleNamespace(value=value))
+    monkeypatch.setattr(swcom, "pythoncom", SimpleNamespace(VT_BYREF=0x4000, VT_BOOL=11, VT_I4=3,
+                                                         VT_VARIANT=12, IID_IUnknown=object()))
+    # These doubles stand in for distinct returned COM wrappers.
+    for item in (foreign, doc):
+        identity = object()
+        item._oleobj_ = SimpleNamespace(QueryInterface=lambda iid, token=identity: token)
+    return session, app, doc, foreign
+
+
+def test_new_boundary_part_guards_identity_with_foreign_part_open(boundary_session):
+    sw, app, doc, foreign = boundary_session
+    assert sw.new_part() == swcom.DocInfo("Same title", "", 1)
+    assert doc.calls == [("units", (0, 1, 0, 6, False))]
+    assert not foreign.calls
+    app.ActiveDoc = foreign
+    with pytest.raises(SolidWorksError, match="no longer active"):
+        sw.rebuild(force=True)
+    assert not foreign.calls
+    app.ActiveDoc = doc
+    doc.GetPathName = "foreign-path.sldprt"
+    with pytest.raises(SolidWorksError, match="no longer unsaved"):
+        sw.insert_sketch_point((25, -50, 77.5), "tip_point")
+
+
+def test_new_boundary_part_rejects_existing_identity(boundary_session):
+    sw, app, _, foreign = boundary_session
+    app.fresh = foreign
+    with pytest.raises(SolidWorksError, match="did not create a new part"):
+        sw.new_part()
+    with pytest.raises(SolidWorksError, match="no verified new"):
+        sw.rebuild(force=True)
+    assert not foreign.calls
+
+
+def _build_tip(sw):
+    point = (25, -50, 77.5)
+    assert sw.insert_sketch_point(point, "tip_point") == "tip_point"
+    return sw.tie_point_to_guide_end("tip_point", ["guide"], point)
+
+
+def test_boundary_tip_requires_a_guide_vertex_entity(boundary_session):
+    sw, _, doc, _ = boundary_session
+    sw.new_part()
+    doc.edge.GetEndVertex = _BoundaryVertex(doc, (0.0, 0.0, 0.0))
+    with pytest.raises(SolidWorksError, match="No guide end vertex") as exc:
+        _build_tip(sw)
+    assert exc.value.diagnostics["vertex_pick"] is False
+    assert exc.value.diagnostics["passed"] is False
+    assert doc.ActiveSketch is None
+    assert doc.calls == [
+        ("units", (0, 1, 0, 6, False)), ("sketch", False), ("sketch", False), ("sketch", True),
+    ]
+
+
+@pytest.mark.parametrize("outcome", ["success", "refusal", "wrong mark"])
+def test_boundary_uses_native_picks_indexed_marks_and_feature_count(boundary_session, outcome):
+    sw, _, doc, _ = boundary_session
+    sw.new_part()
+    tip = _build_tip(sw)
+    assert tip == {
+        "status_before": 2, "status_after": 3, "method": "relation",
+        "vertex_guide": "guide", "vertex_error_mm": 0.0, "point_pick": True, "vertex_pick": True,
+        "selected": 2, "second_type": 3, "tip_mm": [25.0, -50.0, 77.5],
+        "expected_mm": [25.0, -50.0, 77.5], "error_mm": 0.0, "passed": True,
+    }
+    tangent = sw.guide_end_tangents(
+        [{"first": "guide", "second": "reverse", "gated": True}], tip["tip_mm"],
+    )
+    assert tangent["guide_ends"]["reverse"]["at_minimum_parameter"]
+    assert tangent["guide_ends"]["reverse"]["arrival_unit"] == [1.0, 0.0, 0.0]
+    assert tangent["tangent_pairs"][0]["angle_deg"] == 0.0
+    assert tangent["tangent_pairs"][0]["passed"] is True
+    doc.refuse, doc.wrong_mark = outcome == "refusal", outcome == "wrong mark"
+    args = (
+        [{"curve": "station"}, {"point": "tip_point"}], [{"curve": "guide"}],
+        "tip_boundary", {"station": (25, -50, 77.5)},
+    )
+    if outcome == "success":
+        rec = sw.insert_boundary(*args)
+        assert rec["features_added"] == 1
+        assert rec["feature"] == {
+            "name": "tip_boundary", "type": "NetBlend", "error": 0, "warning": False, "returned": True,
+        }
+        assert sw.boundary_counts("tip_boundary") == {
+            "d1_count": 2, "d1_types": ["FeatureClass", "FeatureClass"], "d1_tangency": [0, 0],
+            "d2_count": 1, "d2_types": ["FeatureClass"], "d2_tangency": [0],
+            "d1_influence": 32, "d2_influence": 32, "merge_tangent_faces": True,
+            "merge_result": False, "trim_by_d1": False,
+        }
+        assert doc.calls[-2:] == ["access", "release"]
+    else:
+        message = "would not build the Boundary" if doc.refuse else "read back incomplete"
+        with pytest.raises(SolidWorksError, match=message) as exc:
+            sw.insert_boundary(*args)
+        rec = exc.value.diagnostics
+    assert not doc.selected
+    assert ("pick", "station", 0.025, -0.05, 0.0775, False, 8193) in doc.calls
+    assert ("pick", "guide", 0.0, 0.0, 0.0, True, 8194) in doc.calls
+    assert rec["selection"][1]["name"] == "tip_point"
+    assert rec["selection"][1]["mark"] == 16385
+    assert rec["selection_complete"] is not doc.wrong_mark
+    native = [(action, value) for action, value in
+              (entry for entry in doc.calls if isinstance(entry, tuple) and len(entry) == 2)
+              if action in {"curve", "direction", "InsertNetBlend2"}]
+    if doc.wrong_mark:
+        assert native == []
+    else:
+        assert rec["returned_non_null"] is False
+        assert rec["features_added"] == int(not doc.refuse)
+        assert native == [
+            ("curve", (0, 0, 0, 0.0, 1.0, True)),
+            ("curve", (0, 1, 0, 0.0, 1.0, True)),
+            ("curve", (1, 0, 0, 0.0, 1.0, True)),
+            ("direction", (0, 32, 0, False, False)),
+            ("direction", (1, 32, 0, False, False)),
+            ("InsertNetBlend2", (1, 2, 1, False, 0.0001, True, False, True, True, False,
+                                -1, -1, False, -1, False, False, -1, False, -1, False, False)),
+        ]
+
+
+def test_boundary_save_copy_verifies_evidence_and_refuses_overwrite(boundary_session, tmp_path):
+    sw, _, doc, _ = boundary_session
+    sw.new_part()
+    part = tmp_path / "boundary.SLDPRT"
+    step = tmp_path / "boundary.STEP"
+    saved = sw.save_copy(part)
+    exported = sw.export_artifact(step)
+    assert saved["SaveAs3"] and exported["ok"]
+    assert saved["passed"] and saved["doc_path_unchanged"]
+    assert saved["bytes"] == len(b"part evidence")
+    assert saved["sha256"] == exported["sha256"]
+    assert saved["warnings"] == 4 and saved["errors"] == 0
+    assert not doc.GetPathName
+    with pytest.raises(SolidWorksError, match="already exists"):
+        sw.save_copy(part)
+    assert doc.calls.count("SaveAs3") == 2
+
+
+def test_boundary_census_reads_native_faults_and_whats_wrong(boundary_session):
+    from types import SimpleNamespace
+
+    sw, _, doc, _ = boundary_session
+    sw.new_part()
+    solid = SimpleNamespace(
+        Name="tip_boundary", GetFaceCount=2, GetEdgeCount=1, GetVertexCount=1,
+        Check3=SimpleNamespace(Count=0),
+    )
+    doc.GetBodies2 = lambda kind, visible_only: [solid] if (kind, visible_only) == (0, False) else None
+    assert sw.body_census() == {
+        "solid": [{"name": "tip_boundary", "faces": 2, "edges": 1, "vertices": 1, "faults": 0}],
+        "sheet": [],
+    }
+    doc.GetWhatsWrongCount = 1
+
+    def get_whats_wrong(features, codes, warnings):
+        features.value = (doc.profile,)
+        codes.value, warnings.value = (47,), (True,)
+        return True
+
+    doc.GetWhatsWrong = get_whats_wrong
+    assert sw.whats_wrong() == [{"feature": "station", "code": 47, "warning": True}]
+
+
+@pytest.fixture
+def two_running_sessions(monkeypatch):
+    from types import SimpleNamespace
+
+    class ComError(Exception):
+        pass
+
+    class Moniker:
+        def __init__(self, pid):
+            self.pid = pid
+
+        def GetDisplayName(self, context, left):
+            return f"SolidWorks_PID_{self.pid}"
+
+    class Rot:
+        def __init__(self):
+            self.monikers = [Moniker(100), Moniker(200)]
+            self.bound = []
+            self.inaccessible = set()
+
+        def EnumRunning(self):
+            return self.monikers
+
+        def GetObject(self, moniker):
+            self.bound.append(moniker.pid)
+            if moniker.pid in self.inaccessible:
+                raise ComError("Access denied")
+            return SimpleNamespace(RevisionNumber="34.1.1", ActiveDoc=object())
+
+    rot = Rot()
+    monkeypatch.setattr(swcom, "is_available", lambda: True)
+    monkeypatch.setattr(swcom, "pythoncom", SimpleNamespace(
+        com_error=ComError, GetRunningObjectTable=lambda: rot, CreateBindCtx=lambda _: None,
+    ))
+    monkeypatch.setattr(swcom, "_dispatch", lambda app: app)
+    return rot
+
+
+def test_connect_exact_pid_binds_only_target(two_running_sessions):
+    assert swcom.connect(pid=200).pid == 200
+    assert two_running_sessions.bound == [200]
+
+
+def test_connect_exact_pid_fails_without_fallback(two_running_sessions):
+    two_running_sessions.inaccessible.add(200)
+    with pytest.raises(swcom.NotRunning, match="PID 200.*Access denied"):
+        swcom.connect(pid=200)
+    assert two_running_sessions.bound == [200]
+    with pytest.raises(swcom.NotRunning, match="ROT entry matches PID 999"):
+        swcom.connect(pid=999)
+    assert two_running_sessions.bound == [200]
+
+
+def test_connect_boundary_default_refuses_ambiguity_without_binding(two_running_sessions):
+    with pytest.raises(swcom.SolidWorksError, match="PIDs 100, 200.*--pid"):
+        swcom.connect(require_single=True)
+    assert not two_running_sessions.bound
+    # The prior API still selects a reachable session when callers ask it to.
+    assert swcom.connect().pid == 100
+    assert two_running_sessions.bound == [100, 200]
+    two_running_sessions.bound.clear()
+    two_running_sessions.monikers.pop()
+    assert swcom.connect(require_single=True).pid == 100
+    assert two_running_sessions.bound == [100]

@@ -632,6 +632,129 @@ before you rely on it.
 
 The wing's curves go in folders like the ribs', gathered under **Wing Curves**.
 
+## Wing tips
+
+The tip tools extend a wing's existing stations with a rounded cap and
+write the section curves, guides that meet at the tip, and a plan for a
+single solid Boundary in SolidWorks.
+
+Install the optional `tip` extra with the MCP server, then start the server
+with `--tips`. The tip tools use NumPy and SciPy. The window and the usual MCP
+tools keep their existing installation requirements.
+
+```
+python -m pip install -e ".[mcp,tip]"
+```
+
+For a Windows MCP server, use the Windows workspace path.
+
+```
+airfoil-converter-mcp --workspace C:\work\wing --tips
+```
+
+For a WSL MCP server, use the WSL path to the same exchange directory.
+
+```
+airfoil-converter-mcp --workspace /mnt/c/work/wing --tips
+```
+
+Both tools accept each input record as an inline JSON object or a JSON file
+path in the workspace or a configured read root.
+
+- `plan_tip` takes `law_source` (a version 1 `cap-law-source` record) and
+  `settings` (an object with `reach_mm` and optional overrides). It returns
+  the cap layout and guide fractions without writing files.
+- `build_tip` takes those same inputs, a `name`, and `wing_stations` (a
+  version 1 `wing-builder-law-stations` record in millimetres, ending at the
+  cap attachment and in the same frame as the law source). Give it a
+  `folder` in the workspace to hold the bundle. An optional `project` is
+  read for feature ownership and supplies the default folder when given.
+  Otherwise the default is the workspace. Retries can replace earlier
+  verified output from the same bundle. Use `overwrite: true` to replace
+  edited or unmanaged files.
+
+For example, call `build_tip` with the two input records already in the
+workspace.
+
+```json
+{
+  "name": "tip",
+  "wing_stations": "wing-stations.json",
+  "law_source": "cap-law-source.json",
+  "settings": {"reach_mm": 11.37},
+  "folder": "tip-bundle"
+}
+```
+
+Keep the curve files with `boundary-plan.json`, `tip-point.json`,
+`stations.json`, `tip-report.json`, and `SHA256SUMS.json`. The plan names
+the ordered Boundary profiles, guides and blunt-section joins. The report
+covers the written curves and their seam, with any flags and notes. The
+native build and its receipt come from a separate command.
+
+On Windows, with SolidWorks 2026 or newer already running, install the
+`live` extra in the Python environment that runs the executor. Give it the
+bundle directory and a separate new or empty output directory.
+
+```
+python -m pip install -e ".[live]"
+python -m airfoil_converter.swboundary C:\work\wing\tip-bundle --out C:\work\wing\tip-result
+```
+
+The command attaches to the running SolidWorks session and creates a new
+part. With multiple sessions, pass `--pid` with the intended SolidWorks
+process ID. It validates the bundle hashes, writes `boundary.json`, exports
+`boundary.STEP` and saves `boundary.SLDPRT` before checking that the part
+survives a forced rebuild. A missing common guide-end vertex stops the build
+at the tip sketch. A SolidWorks refusal stops the build and is recorded in
+the receipt.
+
+**Keep Edit Feature closed on the Boundary.** Keep the rollback bar below it
+and leave `tip_point` alone once the Boundary exists. SolidWorks can spend
+minutes re-solving the curves.
+
+### Measured shapes
+
+| Shape | Supported cases and observations |
+| --- | --- |
+| Sharp wedge | Swept Wing B over reaches of 0.114 to 0.514 times the attachment chord, plus swept55 and twisted test wings. The edge comes out smooth and can be about 0.01 mm off the written profile. |
+| 0.4 mm blunt trailing edge | Wing B over the same reach range, plus flat, swept55, twisted and fin40 test wings. |
+| Round closed trailing edge | Flat and fin40 passed as test shapes, with flags. The fin5 closed tip also built, with the zebra exception below. |
+
+For sharp tips, `sharp_steps_short` counts the steps between the last profile
+and the tip. The default is 3 and 2 is allowed. Both public tools refuse 1
+before any curves are written. The one-step anchor was built as a bundle
+only through the private acceptance path and SolidWorks refused the
+Boundary.
+
+Set `sections_start_at_trailing_edge: true` when supplying a known
+trailing-edge-first outline that the nose guard would reject, such as the
+elliptical fins. This adds `nose_guard_bypassed`. The report can flag the drawn
+section deviation (`drawn_sections`), drawn guide deviation
+(`drawn_guides`), the turn angle at a drawn closed-curve corner
+(`round_te_turn`), and nose-side switches on an
+ambiguous flat nose (`leading_edge_side_changes`). The
+last-station trailing-edge corner allowance defaults to 1e-6 mm and can
+be raised to 5e-6 mm with `last_station_limit_mm`, as in the twisted blunt
+case. A raised allowance is flagged.
+
+The blunt 5 mm fin (reach about 0.06 of its 85 mm chord) is unsupported.
+SolidWorks refused it with a complete selection and a correctly tied tip.
+The `notes` in `tip-report.json` record a blunt reach below 0.114 of the
+attachment chord. The executor reports the refusal without switching features or
+edge shapes. Other combinations of wings, reaches, rim radii or strip widths
+can be attempted and carry a note about the measured envelope.
+
+All 22 SW-Agent acceptance cases matched the earlier sweep. SolidWorks built 20.
+Nineteen passed their checks, including thirteen with flags. All 20 built
+caps measured within 0.010 mm, which is reported separately from the
+0.012 mm cap distance gate. The largest cap-law-to-STEP distance was
+0.009993575 mm on `wb-sharp-457`. The reverse maximum was 0.006756353 mm on
+`swept55-blunt`. The largest wing input-section distance was 0.009770337 mm
+on `wb-sharp-114`. On `fin5-sharp`, the upper and lower old-tip zebra
+direction readings near the nose were 0.575265° and 0.577476° against a
+0.5° limit. Its zebra gradient check passed.
+
 ## MCP server
 
 Another agent can drive the Converter without its window, through an
@@ -691,6 +814,8 @@ does when it loads one, with one difference: the reference point defaults to
 | `nose_radius` | The nose radius off the curve through the points, and across a swept leading edge. |
 | `place_section` | Stand a section on any plane by its nose, chord and up directions, chord and twist; write the curve if asked. |
 | `build_law` | Sections at the caller's own stations, with edges and surface guides through them, written as curve files with a loft plan in `build_wing`'s shape. Not recorded in a project. |
+| `plan_tip` | With `--tips`, preview the rounded cap layout and guide fractions without writing files. |
+| `build_tip` | With `--tips`, write the wing and rounded cap curves and the plan for one SolidWorks Boundary. See [Wing tips](#wing-tips). |
 | `fetch_uiuc` | Only with `--allow-network`: download a coordinate file from the UIUC database into the workspace, with a note of its URL and when it was retrieved. |
 
 The profile tools take a section the same way: a path to a CSV, UIUC `.dat` or
@@ -707,9 +832,10 @@ write unless asked with `overwrite`, and never writes through a link.
 
 Points come back only when asked (`include_points`), at the curve files'
 precision and capped; big geometry goes to curve files. A refusal comes back
-as a tool error carrying the Converter's own message. It does not drive
-SolidWorks: the curves and the loft plan are for whatever CAD bridge comes
-next. The plan is in `design/MCP-SERVER.md`.
+as a tool error carrying the Converter's own message. A CAD bridge can use
+the loft plan and curves. Rounded-tip bundles have a separate Windows
+executor described under [Wing tips](#wing-tips). The server design is in
+`design/MCP-SERVER.md`.
 
 ## Building the executable
 

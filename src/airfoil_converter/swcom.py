@@ -39,13 +39,16 @@ guessed, and each point is load-bearing:
 
 from __future__ import annotations
 
+import hashlib
+import math
 import os
 import queue
 import re
 import sys
 import threading
+import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, TypeVar, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, TypeVar, Union
 
 try:  # pragma: no cover - exercised only on Windows with pywin32 present
     import pythoncom
@@ -99,6 +102,18 @@ LOFT_SURFACE_TYPE_NAME = "BlendRefSurface"
 # What a knit calls itself in the tree, read off one made on SolidWorks 2026 on
 # 2026-09-22. A capped loft is a body under this type, not under a loft's.
 KNIT_TYPE_NAME = "SewRefSurface"
+
+BOUNDARY_TYPE_NAME = "NetBlend"
+BOUNDARY_MARK_STRIDE = 8192
+BOUNDARY_GLOBAL_INFLUENCE = 32
+TIP_TOLERANCE_MM = 1e-5
+GUIDE_TANGENT_LIMIT_DEG = 0.1
+SW_OBJECT_SAME = 1
+SW_SELECT_VERTEX = 3
+SW_SELECT_SKETCH_POINT = 25
+SW_SKETCH_FULLY_DEFINED = 3
+SW_LENGTH_MM = 0
+SW_FRACTION_DECIMAL = 1
 
 # Values read out of the SolidWorks 2026 constant library (swconst.tlb) rather
 # than remembered: swGuideCurveInfluence_e, swFeatureSuppressionAction_e,
@@ -177,6 +192,10 @@ MM_PER_METRE = 1000.0
 
 class SolidWorksError(Exception):
     """Something about the SolidWorks connection did not work."""
+
+    def __init__(self, *args: Any, diagnostics: Optional[Dict[str, Any]] = None) -> None:
+        super().__init__(*args)
+        self.diagnostics = diagnostics
 
 
 class NotAvailable(SolidWorksError):
@@ -335,8 +354,37 @@ def _out_long() -> Any:
     return VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
 
 
-def find_candidates(out_unreachable: "Optional[List[Tuple[str, str]]]" = None) -> List[Candidate]:
-    """Every reachable session, interrogated. Never launches SolidWorks.
+def _same_com_identity(left: Any, right: Any) -> bool:
+    if left is right:
+        return True
+    if pythoncom is None or left is None or right is None:
+        return False
+    # IUnknown is COM's identity interface. ActiveDoc and NewDocument can
+    # return different Python wrappers for the very same open document.
+    return (
+        left._oleobj_.QueryInterface(pythoncom.IID_IUnknown)
+        == right._oleobj_.QueryInterface(pythoncom.IID_IUnknown)
+    )
+
+
+def _feature_error(feature: Any) -> Tuple[int, bool]:
+    warning = VARIANT(pythoncom.VT_BYREF | pythoncom.VT_BOOL, False)
+    result = call(feature, "GetErrorCode2", warning)
+    if isinstance(result, tuple):
+        return int(result[0]), bool(result[1])
+    return int(result), bool(warning.value)
+
+
+def _xyz_metres(point_mm: Sequence[float]) -> Tuple[float, ...]:
+    coords = tuple(float(value) / MM_PER_METRE for value in point_mm)
+    if len(coords) != 3 or not all(map(math.isfinite, coords)):
+        raise SolidWorksError("Expected three finite coordinates in millimetres.")
+    return coords
+
+
+def find_candidates(out_unreachable: "Optional[List[Tuple[str, str]]]" = None, *,
+                    pid: Optional[int] = None, require_single: bool = False) -> List[Candidate]:
+    """Probe running sessions, optionally limited by PID or an unambiguous ROT.
 
     ``Dispatch("SldWorks.Application")`` would *start* a copy of SolidWorks, so
     the table is the only way in: nothing here creates anything.
@@ -349,6 +397,7 @@ def find_candidates(out_unreachable: "Optional[List[Tuple[str, str]]]" = None) -
     found: List[Candidate] = []
     unreachable: List[Tuple[str, str]] = [] if out_unreachable is None else out_unreachable
 
+    targets = []
     for moniker in table.EnumRunning():
         try:
             name = moniker.GetDisplayName(context, None)
@@ -356,7 +405,18 @@ def find_candidates(out_unreachable: "Optional[List[Tuple[str, str]]]" = None) -
             continue
         if not is_solidworks_moniker(name):
             continue
+        session_pid = pid_from_moniker(name)
+        if pid is None or session_pid == pid:
+            targets.append((name, moniker, session_pid))
 
+    if len(targets) > 1:
+        if pid is not None:
+            raise SolidWorksError(f"Multiple SolidWorks ROT entries match PID {pid}.")
+        if require_single:
+            pids = ", ".join(str(value) for value in sorted({target[2] for target in targets}))
+            raise SolidWorksError(f"Multiple SolidWorks sessions are registered (PIDs {pids}). Use --pid.")
+
+    for name, moniker, session_pid in targets:
         # One unresponsive session — sitting on a modal dialog, say — must not
         # sink the whole scan. It is skipped, but never silently: a session
         # that vanishes without explanation is the hardest kind of bug to
@@ -372,7 +432,7 @@ def find_candidates(out_unreachable: "Optional[List[Tuple[str, str]]]" = None) -
         found.append(
             Candidate(
                 moniker=name,
-                pid=pid_from_moniker(name),
+                pid=session_pid,
                 revision=revision,
                 has_active_doc=has_doc,
                 app=app,
@@ -690,6 +750,8 @@ class Session:
         self._app = app
         self.revision = revision
         self.pid = pid
+        self._owned_part: Any = None
+        self._boundary_build = False
 
     @property
     def label(self) -> str:
@@ -717,11 +779,60 @@ class Session:
             doc_type=int(call(doc, "GetType")),
         )
 
+    def new_part(self) -> DocInfo:
+        """Create an unsaved part in the attached session and bind writes to it."""
+        self._boundary_build = True
+        self._owned_part = None
+        template = call(self._app, "GetDocumentTemplate", SW_DOC_PART, "", 0, 0.0, 0.0)
+        if not template or not os.path.isfile(template):
+            raise SolidWorksError(f"No usable SolidWorks part template at {template!r}.")
+
+        # Capture open identities before NewDocument. A same-title foreign
+        # part, including an unsaved one, must never be mistaken for our part.
+        existing = []
+        previous = call(self._app, "ActiveDoc")
+        doc = call(self._app, "GetFirstDocument")
+        while doc is not None:
+            existing.append(doc)
+            if len(existing) >= 5000:
+                raise SolidWorksError("Could not establish the open SolidWorks documents.")
+            doc = call(doc, "GetNext")
+
+        doc = call(self._app, "NewDocument", template, 0, 0.0, 0.0)
+        if doc is None or _same_com_identity(doc, previous) or any(
+            _same_com_identity(doc, item) for item in existing
+        ):
+            raise SolidWorksError("SolidWorks did not create a new part.")
+        info = self._describe(doc)
+        if not info.is_part or info.is_saved:
+            raise SolidWorksError("SolidWorks did not create an unsaved part.")
+
+        self._owned_part = doc
+        try:
+            call(self._active(), "SetUnits", SW_LENGTH_MM, SW_FRACTION_DECIMAL, 0, 6, False)
+        except Exception:
+            self._owned_part = None
+            raise
+        return info
+
     def _active(self) -> Any:
         doc = call(self._app, "ActiveDoc")
+        if self._owned_part is not None:
+            if not _same_com_identity(doc, self._owned_part):
+                raise SolidWorksError("The part created for this build is no longer active in SolidWorks.")
+            if call(self._owned_part, "GetPathName"):
+                raise SolidWorksError("The part created for this build is no longer unsaved.")
+            return self._owned_part
+        if self._boundary_build:
+            raise SolidWorksError("This build has no verified new SolidWorks part.")
         if doc is None:
             raise SolidWorksError("No document is open in SolidWorks.")
         return doc
+
+    def _boundary_part(self) -> Any:
+        if self._owned_part is None:
+            raise SolidWorksError("Create a new part before building a Boundary.")
+        return self._active()
 
     def change_key(self) -> Tuple[int, int]:
         """Two numbers that move when the active part does: its feature count and
@@ -1020,7 +1131,10 @@ class Session:
         """
         doc = self._active()
         extension = call(doc, "Extension")
-        for attempt in range(2):
+        # The native Boundary recipe does its first rebuild after export and
+        # save. Keep the legacy retry for edits to an existing active part.
+        attempts = 1 if self._owned_part is not None else 2
+        for attempt in range(attempts):
             call(doc, "ClearSelection2", True)
             missing = ""
             for position, (curve, mark) in enumerate(picks):
@@ -1033,7 +1147,7 @@ class Session:
             if not missing:
                 return
             call(doc, "ClearSelection2", True)
-            if attempt == 0:
+            if attempt + 1 < attempts:
                 # What changed, not everything: on a big part forcing every
                 # feature is 25 seconds against under one, and a curve that has
                 # just been made only needs its own regeneration to be findable.
@@ -1534,6 +1648,480 @@ class Session:
         if not saved or not os.path.exists(path):
             raise SolidWorksError(f"SolidWorks would not write {path} (error {errors.value}).")
 
+    # -- native wing tip Boundary -------------------------------------------
+
+    def _same_sw_object(self, left: Any, right: Any) -> bool:
+        return (
+            left is not None and right is not None
+            and int(call(self._app, "IsSame", left, right)) == SW_OBJECT_SAME
+        )
+
+    @staticmethod
+    def _single_sketch_point(sketch: Any) -> Any:
+        points = call(sketch, "GetSketchPoints2") or ()
+        if len(points) != 1 or points[0] is None:
+            raise SolidWorksError("The tip sketch did not contain exactly one point.")
+        return points[0]
+
+    def insert_sketch_point(self, xyz_mm: Sequence[float], name: str) -> str:
+        """Create a 3D sketch with a single point and return its feature name."""
+        doc = self._boundary_part()
+        coords = _xyz_metres(xyz_mm)
+        manager = call(doc, "SketchManager")
+        if call(manager, "ActiveSketch") is not None:
+            raise SolidWorksError("A sketch is already open in the Boundary part.")
+        before = int(call(doc, "GetFeatureCount"))
+        call(doc, "ClearSelection2", True)
+        call(manager, "Insert3DSketch", False)
+        if call(manager, "ActiveSketch") is None:
+            raise SolidWorksError("SolidWorks did not open a 3D sketch for the tip.")
+        try:
+            if call(manager, "CreatePoint", *coords) is None:
+                raise SolidWorksError("SolidWorks would not create the tip sketch point.")
+        finally:
+            self._boundary_part()
+            call(manager, "Insert3DSketch", False)
+            call(doc, "ClearSelection2", True)
+
+        if int(call(doc, "GetFeatureCount")) != before + 1:
+            raise SolidWorksError("SolidWorks did not add exactly one tip sketch feature.")
+        feature = call(call(doc, "Extension"), "GetLastFeatureAdded")
+        if feature is None or call(feature, "GetTypeName2") != "3DProfileFeature":
+            raise SolidWorksError("SolidWorks did not identify the added 3D tip sketch.")
+        feature.Name = name
+        if call(feature, "Name") != name:
+            raise SolidWorksError(f"SolidWorks would not name the tip sketch {name}.")
+        self._single_sketch_point(call(feature, "GetSpecificFeature2"))
+        return name
+
+    def _guide_edges(self, name: str) -> Sequence[Any]:
+        guide = self._curve_feature(name)
+        if call(guide, "GetTypeName2") != CURVE_TYPE_NAME:
+            raise SolidWorksError(f"Expected a curve imported from file for guide {name}.")
+        return call(call(guide, "GetSpecificFeature2"), "GetSegments") or ()
+
+    def _pick_guide_vertex(
+        self, guides: Sequence[str], xyz_mm: Sequence[float],
+    ) -> Tuple[Optional[str], Optional[float]]:
+        for name in guides:
+            for edge in self._guide_edges(name):
+                for member in ("GetStartVertex", "GetEndVertex"):
+                    vertex = call(edge, member)
+                    if vertex is None:
+                        continue
+                    pos = [float(value) * MM_PER_METRE for value in call(vertex, "GetPoint")[:3]]
+                    error = math.dist(pos, xyz_mm)
+                    if math.isfinite(error) and error <= TIP_TOLERANCE_MM:
+                        self._boundary_part()
+                        if call(vertex, "Select4", True, _null_dispatch()):
+                            return name, error
+        return None, None
+
+    def tie_point_to_guide_end(
+        self, sketch: str, guides: Sequence[str], xyz_mm: Sequence[float],
+    ) -> Dict[str, Any]:
+        """Tie the sketch point to a guide vertex selected as an entity."""
+        _xyz_metres(xyz_mm)
+        requested = [float(value) for value in xyz_mm]
+        doc = self._boundary_part()
+        feature = self._curve_feature(sketch)
+        native_sketch = call(feature, "GetSpecificFeature2")
+        point = self._single_sketch_point(native_sketch)
+        manager = call(doc, "SketchManager")
+        if call(manager, "ActiveSketch") is not None:
+            raise SolidWorksError("A sketch is already open in the Boundary part.")
+
+        record: Dict[str, Any] = {"status_before": int(call(native_sketch, "GetConstrainedStatus"))}
+        call(doc, "ClearSelection2", True)
+        if not call(feature, "Select2", False, 0):
+            raise SolidWorksError("Cannot select the tip sketch for editing.", diagnostics=record)
+        call(doc, "EditSketch")
+        if not self._same_sw_object(call(manager, "ActiveSketch"), native_sketch):
+            raise SolidWorksError("The tip sketch did not enter edit mode.", diagnostics=record)
+        try:
+            call(doc, "ClearSelection2", True)
+            point_pick = bool(call(point, "Select4", False, _null_dispatch()))
+            vertex_guide, vertex_error = self._pick_guide_vertex(guides, requested)
+            selection = call(doc, "SelectionManager")
+            selected = int(call(selection, "GetSelectedObjectCount2", -1))
+            second_type = int(call(selection, "GetSelectedObjectType3", 2, -1)) if selected >= 2 else -1
+            record.update(
+                vertex_guide=vertex_guide, vertex_error_mm=vertex_error,
+                selected=selected, second_type=second_type, point_pick=point_pick,
+                vertex_pick=vertex_guide is not None,
+            )
+            if not point_pick:
+                raise SolidWorksError("Cannot select the sketch point for the tip relation.", diagnostics=record)
+            if vertex_guide is None or selected != 2 or second_type != SW_SELECT_VERTEX:
+                raise SolidWorksError("No guide end vertex was selected as an entity for the tip relation.",
+                                      diagnostics=record)
+            record["method"] = "relation"
+            self._boundary_part()
+            call(doc, "SketchAddConstraints", "sgCOINCIDENT")
+        except SolidWorksError as exc:
+            if exc.diagnostics is not None:
+                raise
+            raise SolidWorksError(str(exc), diagnostics=record) from exc
+        except Exception as exc:
+            raise SolidWorksError(str(exc), diagnostics=record) from exc
+        finally:
+            self._boundary_part()
+            call(doc, "ClearSelection2", True)
+            call(manager, "Insert3DSketch", True)
+            status = int(call(native_sketch, "GetConstrainedStatus"))
+            point = self._single_sketch_point(native_sketch)
+            actual = [float(call(point, axis)) * MM_PER_METRE for axis in ("X", "Y", "Z")]
+            error = math.dist(actual, requested)
+            record.update(
+                status_after=status, tip_mm=actual, expected_mm=requested,
+                error_mm=error, passed=(
+                    status == SW_SKETCH_FULLY_DEFINED and math.isfinite(error)
+                    and error <= TIP_TOLERANCE_MM and record.get("method") == "relation"
+                ),
+            )
+        if not record["passed"]:
+            raise SolidWorksError(
+                "Tip sketch failed the constraint or position check.", diagnostics=record,
+            )
+        return record
+
+    def _guide_end(self, name: str, tip: Sequence[float]) -> Dict[str, Any]:
+        edges = self._guide_edges(name)
+        if len(edges) != 1:
+            raise SolidWorksError(f"Expected one native guide edge for {name}.")
+        edge = edges[0]
+        curve = call(edge, "GetCurve")
+        if curve is None:
+            raise SolidWorksError(f"Native guide edge {name} has no curve.")
+        bounds = call(edge, "GetCurveParams3")
+        low = float(call(bounds, "UMinValue"))
+        high = float(call(bounds, "UMaxValue"))
+        if not (math.isfinite(low) and math.isfinite(high) and low < high):
+            raise SolidWorksError(f"Invalid native guide parameter bounds for {name}.")
+
+        start = tuple(float(value) for value in (call(curve, "Evaluate2", low, 1) or ())[:6])
+        end = tuple(float(value) for value in (call(curve, "Evaluate2", high, 1) or ())[:6])
+        if len(start) < 6 or len(end) < 6 or not all(map(math.isfinite, start + end)):
+            raise SolidWorksError(f"Invalid native guide endpoint evaluation for {name}.")
+        start_mm = [value * MM_PER_METRE for value in start[:3]]
+        end_mm = [value * MM_PER_METRE for value in end[:3]]
+        start_error = math.dist(start_mm, tip)
+        end_error = math.dist(end_mm, tip)
+        at_min = start_error < end_error
+        error = min(start_error, end_error)
+        if error > TIP_TOLERANCE_MM or max(start_error, end_error) <= TIP_TOLERANCE_MM:
+            raise SolidWorksError(f"One endpoint of guide {name} must meet the tip sketch point.")
+        tangent = tuple(-value for value in start[3:6]) if at_min else end[3:6]
+        norm = math.sqrt(sum(value * value for value in tangent))
+        if not math.isfinite(norm) or norm <= 0:
+            raise SolidWorksError(f"Invalid native guide tangent for {name}.")
+        return {
+            "tip_xyz_mm": start_mm if at_min else end_mm,
+            "error_mm": error, "curve_parameter": low if at_min else high,
+            "at_minimum_parameter": at_min, "arrival_unit": [value / norm for value in tangent],
+        }
+
+    def guide_end_tangents(
+        self, pairs: Sequence[Mapping[str, Any]], xyz_mm: Sequence[float],
+    ) -> Dict[str, Any]:
+        """Read actual endpoint tangents and the angle between opposing arrivals."""
+        self._boundary_part()
+        _xyz_metres(xyz_mm)
+        ends: Dict[str, Dict[str, Any]] = {}
+        rows = []
+        for pair in pairs:
+            first, second, gated = pair["first"], pair["second"], pair["gated"]
+            for name in (first, second):
+                if name not in ends:
+                    ends[name] = self._guide_end(name, xyz_mm)
+            one, two = (ends[name]["arrival_unit"] for name in (first, second))
+            dot = -sum(a * b for a, b in zip(one, two))
+            angle = math.degrees(math.acos(max(-1.0, min(1.0, dot))))
+            rows.append({
+                "first": first, "second": second, "gated": gated, "angle_deg": angle,
+                "limit_deg": GUIDE_TANGENT_LIMIT_DEG if gated else None,
+                "passed": angle <= GUIDE_TANGENT_LIMIT_DEG if gated else None,
+            })
+        return {"guide_ends": ends, "tangent_pairs": rows}
+
+    def _boundary_selection(
+        self,
+        doc: Any,
+        direction1: Sequence[Mapping[str, Any]],
+        direction2: Sequence[Mapping[str, Any]],
+        picks: Mapping[str, Sequence[float]],
+    ) -> Dict[str, Any]:
+        manager = call(doc, "SelectionManager")
+        extension = call(doc, "Extension")
+        expected: List[Tuple[str, int]] = []
+        selected = []
+        tip_point = None
+        tip_name = None
+        for direction, items in enumerate((direction1, direction2), start=1):
+            for index, item in enumerate(items, start=1):
+                mark = direction + BOUNDARY_MARK_STRIDE * index
+                append = bool(expected)
+                if "point" in item:
+                    tip_name = "tip_point" if item["point"] is True else item["point"]
+                    sketch = call(self._curve_feature(tip_name), "GetSpecificFeature2")
+                    tip_point = self._single_sketch_point(sketch)
+                    data = call(manager, "CreateSelectData")
+                    data.Mark = mark
+                    selected.append(bool(call(tip_point, "Select4", append, data)))
+                    expected.append((tip_name, mark))
+                else:
+                    curve = item["curve"]
+                    x, y, z = _xyz_metres(picks.get(curve, (0.0, 0.0, 0.0)))
+                    selected.append(bool(call(
+                        extension, "SelectByID2", curve, "REFERENCECURVES", x, y, z,
+                        append, mark, _null_dispatch(), 0,
+                    )))
+                    expected.append((curve, mark))
+
+        rows = []
+        count = int(call(manager, "GetSelectedObjectCount2", -1))
+        for index in range(1, count + 1):
+            obj = call(manager, "GetSelectedObject6", index, -1)
+            kind = int(call(manager, "GetSelectedObjectType3", index, -1))
+            mark = int(call(manager, "GetSelectedObjectMark", index))
+            if kind == SW_SELECT_SKETCH_POINT:
+                actual = tip_name if self._same_sw_object(obj, tip_point) else None
+            else:
+                actual = _try(obj, "Name")
+            wanted, wanted_mark = expected[index - 1] if index <= len(expected) else (None, -1)
+            rows.append({
+                "i": index, "mark": mark, "type": kind, "name": actual,
+                "expected_name": wanted, "expected_mark": wanted_mark,
+                "matches": actual == wanted and mark == wanted_mark,
+            })
+        all_ok = all(selected)
+        return {
+            "selection": rows,
+            "selection_complete": all_ok and count == len(expected) and all(row["matches"] for row in rows),
+            "select_all_ok": all_ok,
+            "select_failed_at": -1 if all_ok else selected.index(False),
+            "selected": count,
+        }
+
+    def insert_boundary(
+        self,
+        direction1: Sequence[Mapping[str, Any]],
+        direction2: Sequence[Mapping[str, Any]],
+        name: str,
+        picks: Mapping[str, Sequence[float]],
+    ) -> Dict[str, Any]:
+        """Insert the pinned solid Boundary recipe and verify the feature."""
+        doc = self._boundary_part()
+        manager = call(doc, "FeatureManager")
+        count1, count2 = len(direction1), len(direction2)
+        record: Dict[str, Any] = {}
+        call(doc, "ClearSelection2", True)
+        try:
+            record.update(self._boundary_selection(doc, direction1, direction2, picks))
+            if not record["selection_complete"]:
+                raise SolidWorksError("Boundary selection failed or read back incomplete.", diagnostics=record)
+            self._boundary_part()
+            before = int(call(doc, "GetFeatureCount"))
+            for direction, count in enumerate((count1, count2)):
+                for index in range(count):
+                    call(manager, "SetNetBlendCurveData", direction, index, 0, 0.0, 1.0, True)
+            for direction in range(2):
+                call(manager, "SetNetBlendDirectionData", direction, BOUNDARY_GLOBAL_INFLUENCE, 0, False, False)
+            self._boundary_part()
+            record.update(call_started=True, call_completed=False)
+            started = time.perf_counter()
+            returned = call(
+                manager, "InsertNetBlend2", 1, count1, count2, False, 0.0001,
+                True, False, True, True, False, -1, -1, False, -1, False, False, -1,
+                False, -1, False, False,
+            )
+            record.update(seconds=time.perf_counter() - started, call_completed=True,
+                          returned_non_null=returned is not None)
+            added = int(call(doc, "GetFeatureCount")) - before
+            record["features_added"] = added
+            if added == 0:
+                record["feature"] = {"returned": False}
+                raise SolidWorksError("SolidWorks would not build the Boundary", diagnostics=record)
+            if added != 1:
+                raise SolidWorksError(f"Unexpected Boundary feature count change: {added}.", diagnostics=record)
+
+            feature = call(call(doc, "Extension"), "GetLastFeatureAdded")
+            if feature is None or call(feature, "GetTypeName2") != BOUNDARY_TYPE_NAME:
+                raise SolidWorksError("Cannot identify the Boundary after one feature was added.", diagnostics=record)
+            self._boundary_part()
+            feature.Name = name
+            actual = str(call(feature, "Name"))
+            code, warning = _feature_error(feature)
+            record["feature"] = {
+                "returned": True, "name": actual, "type": BOUNDARY_TYPE_NAME,
+                "error": code, "warning": warning,
+            }
+            if actual != name:
+                raise SolidWorksError(f"SolidWorks would not name the Boundary {name}.", diagnostics=record)
+            if code:
+                raise SolidWorksError(f"SolidWorks built the Boundary with error {code}.", diagnostics=record)
+            return record
+        except SolidWorksError:
+            raise
+        except Exception as exc:
+            raise SolidWorksError(str(exc), diagnostics=record) from exc
+        finally:
+            # Clear only our document, and only while it still owns the UI.
+            self._boundary_part()
+            call(doc, "ClearSelection2", True)
+
+    def boundary_counts(self, name: str) -> Dict[str, Any]:
+        """Read direction settings using the driver's selection-access scope."""
+        doc = self._boundary_part()
+        feature = self._curve_feature(name)
+        if call(feature, "GetTypeName2") != BOUNDARY_TYPE_NAME:
+            raise SolidWorksError(f"{name} is not a Boundary feature.")
+        definition = call(feature, "GetDefinition")
+        if definition is None or not call(definition, "AccessSelections", doc, _null_dispatch()):
+            raise SolidWorksError(f"Cannot read the Boundary definition for {name}.")
+        record: Dict[str, Any] = {}
+        try:
+            for direction in range(2):
+                label = f"d{direction + 1}"
+                prop = label.upper()
+                count = int(call(definition, "GetCurvesCount", direction))
+                record[f"{label}_count"] = count
+                record[f"{label}_types"] = [
+                    self._boundary_curve_type(item)
+                    for item in (call(definition, f"{prop}Curves") or ())
+                ]
+                record[f"{label}_tangency"] = [
+                    int(call(definition, "GetGuideTangencyType", direction, index))
+                    for index in range(count)
+                ]
+                record[f"{label}_influence"] = int(call(definition, f"{prop}CurveInfluence"))
+            record.update(
+                merge_tangent_faces=bool(call(definition, "MergeTangentFaces")),
+                merge_result=bool(call(definition, "MergeResult")),
+                trim_by_d1=bool(call(definition, "TrimByD1")),
+            )
+        finally:
+            call(definition, "ReleaseSelectionAccess")
+        return record
+
+    @staticmethod
+    def _boundary_curve_type(item: Any) -> str:
+        # Translate the selected COM interfaces to the pinned driver's .NET
+        # class names. Python's late-bound wrapper has the same class for all.
+        if item is None:
+            return "null"
+        if _try(item, "GetTypeName2") is not None:
+            return "FeatureClass"
+        if _try(item, "GetSketch") is not None:
+            return "SketchPointClass"
+        if _try(item, "GetCurve") is not None:
+            return "EdgeClass"
+        return "unknown"
+
+    def boundary_features(self) -> List[str]:
+        """Feature name, type and error, in top-level tree order."""
+        feature = call(self._boundary_part(), "FirstFeature")
+        rows = []
+        while feature is not None:
+            kind = call(feature, "GetTypeName2")
+            if kind in (BOUNDARY_TYPE_NAME, LOFT_TYPE_NAME, LOFT_SURFACE_TYPE_NAME):
+                code, warning = _feature_error(feature)
+                suffix = "|warn" if warning else ""
+                rows.append(f"{call(feature, 'Name')}|{kind}|{code}{suffix}")
+            feature = call(feature, "GetNextFeature")
+        return rows
+
+    def body_census(self) -> Dict[str, Any]:
+        doc = self._boundary_part()
+        census: Dict[str, Any] = {}
+        for kind, label in ((SOLID_BODY, "solid"), (SHEET_BODY, "sheet")):
+            bodies = []
+            for body in call(doc, "GetBodies2", kind, False) or ():
+                faults = call(body, "Check3")
+                bodies.append({
+                    "name": str(call(body, "Name")),
+                    "faces": int(call(body, "GetFaceCount")),
+                    "edges": int(call(body, "GetEdgeCount")),
+                    "vertices": int(call(body, "GetVertexCount")),
+                    "faults": int(call(faults, "Count")) if faults is not None else -1,
+                })
+            census[label] = bodies
+        return census
+
+    def whats_wrong(self) -> List[Dict[str, Any]]:
+        extension = call(self._boundary_part(), "Extension")
+        if int(call(extension, "GetWhatsWrongCount")) <= 0:
+            return []
+        outs = [VARIANT(pythoncom.VT_BYREF | pythoncom.VT_VARIANT, None) for _ in range(3)]
+        returned = call(extension, "GetWhatsWrong", *outs)
+        ok, features, codes, warnings = returned if isinstance(returned, tuple) else (
+            returned, *(out.value for out in outs),
+        )
+        if not ok or not features:
+            raise SolidWorksError("SolidWorks would not read back the What's Wrong census.")
+        codes, warnings = codes or (), warnings or ()
+        return [
+            {
+                "feature": call(feature, "Name") if feature is not None else None,
+                "code": int(codes[index]) if index < len(codes) else None,
+                "warning": bool(warnings[index]) if index < len(warnings) else None,
+            }
+            for index, feature in enumerate(features)
+        ]
+
+    def save_copy(self, path: str) -> Dict[str, Any]:
+        """Write the native part as an unused-path silent copy."""
+        return self._save_boundary_artifact(path, "SaveAs3", (".sldprt",))
+
+    def export_artifact(self, path: str) -> Dict[str, Any]:
+        """Write a STEP copy with the pinned driver's file evidence."""
+        return self._save_boundary_artifact(path, "ok", (".step", ".stp"))
+
+    def _save_boundary_artifact(
+        self, path: str, result_key: str, extensions: Sequence[str],
+    ) -> Dict[str, Any]:
+        doc = self._boundary_part()
+        path = os.path.abspath(path)
+        record: Dict[str, Any] = {"path": path, "passed": False}
+        if os.path.splitext(path)[1].lower() not in extensions:
+            raise SolidWorksError(f"Unexpected Boundary artifact extension in {path}.", diagnostics=record)
+        if os.path.lexists(path):
+            raise SolidWorksError(f"Output already exists: {path}", diagnostics=record)
+        before = call(doc, "GetPathName")
+        errors, warnings = _out_long(), _out_long()
+        started = time.perf_counter()
+        try:
+            returned = call(
+                call(doc, "Extension"), "SaveAs3", path, 0, SAVE_SILENT | SAVE_AS_COPY,
+                _null_dispatch(), _null_dispatch(), errors, warnings,
+            )
+            ok, error, warning = returned if isinstance(returned, tuple) else (
+                returned, errors.value, warnings.value,
+            )
+            exists = os.path.isfile(path)
+            path_unchanged = before == call(doc, "GetPathName")
+            record.update({
+                result_key: bool(ok), "errors": int(error), "warnings": int(warning),
+                "seconds": time.perf_counter() - started, "exists": exists,
+                "doc_path_unchanged": path_unchanged,
+            })
+            if exists:
+                digest = hashlib.sha256()
+                with open(path, "rb") as saved:
+                    record["bytes"] = os.fstat(saved.fileno()).st_size
+                    for chunk in iter(lambda: saved.read(1024 * 1024), b""):
+                        digest.update(chunk)
+                record["sha256"] = digest.hexdigest()
+            if not ok or error or not path_unchanged or record.get("bytes", 0) <= 0:
+                raise SolidWorksError("SaveAs3 did not produce a verified copy.", diagnostics=record)
+            record["passed"] = True
+            return record
+        except Exception as exc:
+            record["error"] = str(exc)
+            if isinstance(exc, SolidWorksError):
+                raise
+            raise SolidWorksError(str(exc), diagnostics=record) from exc
+
     # -- reading what the user clicked --------------------------------------
 
     def editing_sketch(self) -> bool:
@@ -1571,9 +2159,18 @@ class Session:
         return _interpret(manager, count)
 
 
-def connect() -> Session:
-    """Attach to the newest reachable SolidWorks that this app supports."""
-    chosen = choose(find_candidates())
+def connect(*, pid: Optional[int] = None, require_single: bool = False) -> Session:
+    """Attach to an exact running PID, or choose among the supported sessions."""
+    if pid is None and not require_single:
+        chosen = choose(find_candidates())
+    else:
+        unreachable: List[Tuple[str, str]] = []
+        candidates = find_candidates(unreachable, pid=pid, require_single=require_single)
+        if not candidates and pid is not None:
+            if unreachable:
+                raise NotRunning(f"SolidWorks PID {pid} could not be reached: {unreachable[0][1]}")
+            raise NotRunning(f"No running SolidWorks ROT entry matches PID {pid}.")
+        chosen = choose(candidates)
     return Session(chosen.app, chosen.revision, chosen.pid)
 
 

@@ -1,6 +1,6 @@
 # MCP server
 
-**Status: Phases 1 and 2 built on branch `mcp-server`; Phase 3 left to SW-Agent.** This file was the build plan; the README's *MCP server* section is the reference for using it.
+**Status: Phases 1 and 2 built on branch `mcp-server`; Phase 3 left to SW-Agent.** This file was the build plan. The README's *MCP server* section is the reference for using it. The rounded-tip tools are described below.
 
 ## Goal
 
@@ -29,6 +29,7 @@ src/airfoil_converter/mcp/
   tools_section.py # one section: read, finish, export, project records
   tools_wing.py    # wings: define, check, build, loft plan
   tools_profile.py # Phase 2 profile operations
+  tools_tip.py     # opt-in rounded-tip plans and curve bundles
 ```
 
 Each `tools_*.py` exposes `register(server, ctx)` so phases can be built in parallel without touching the same file.
@@ -64,8 +65,35 @@ Core module `src/airfoil_converter/profile.py` (pure Python, unit-tested against
 
 ## Phase 3 — SolidWorks: left to SW-Agent
 
-Decided 2026-11-25: the server stops at curve files and loft plans. It does not push curves into a part or loft them, even where `swcom` is available. SW-Agent owns the SolidWorks bridge (COM, approvals, backups, verification), so the CAD side stays in one place: an agent builds geometry here, then hands the curve files and the `loft_plan` (profiles in order, guides, joins, feature-to-file map) to SW-Agent to import and loft. The window's own SolidWorks link is unchanged.
+Decided 2026-11-25: the ordinary wing tools return curve files and loft plans. Import and loft operations run through the CAD bridge even where `swcom` is available. SW-Agent owns the SolidWorks bridge (COM, approvals, backups, verification), so the CAD side stays in one place: an agent builds geometry here, then hands the curve files and the `loft_plan` (profiles in order, guides, joins, feature-to-file map) to SW-Agent to import and loft. The window's own SolidWorks link is unchanged.
 
+
+## Rounded-tip bundles
+
+Start the server with `--tips` to register both tools. Install it with
+`python -m pip install -e ".[mcp,tip]"` on Python 3.10 or newer. The optional
+`tip` extra supplies NumPy and SciPy. Their imports are deferred to the tip
+tools, so the core, window and ordinary MCP tools keep their dependency rules.
+The tip tools report an installation error if called without the dependencies.
+
+| Tool | Does |
+| --- | --- |
+| `plan_tip(law_source, settings)` | Validate the version 1 cap law source and settings, then return the cap schedule and guide fractions. Writes nothing. |
+| `build_tip(name, wing_stations, law_source, settings, folder=None, project=None, overwrite=False)` | Check the wing-to-cap seam and written geometry, then publish the curves, measurement inputs, Boundary plan, tip point, report and hash manifest inside the workspace. A supplied project is read for feature ownership. |
+
+Each input record can be a JSON object or a path in the workspace or a read
+root. Wing stations use the version 1 `wing-builder-law-stations` format and
+share the law source's complete frame. Both tools enforce the public sharp
+tip limit of two or three steps short of the tip. The one-step acceptance
+case uses an internal build path.
+
+The Windows `airfoil_converter.swboundary` module uses the optional `live`
+extra and attaches independently to an already running SolidWorks process.
+It reads the checked bundle, builds a Boundary in a new part, and writes the
+receipt and native artifacts to a separate output folder. It stops if the
+guide-end coincidence cannot be established or SolidWorks refuses the
+Boundary. See [Wing tips](../README.md#wing-tips) for invocation and the
+measured cases.
 
 ## Testing
 

@@ -1,0 +1,1 @@
+"""Optional rounded-tip geometry."""
