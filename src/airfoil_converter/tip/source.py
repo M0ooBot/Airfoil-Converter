@@ -194,7 +194,12 @@ def read_source(document):
         not isinstance(frame.get(key), str) or not frame[key] for key in ("from", "to")
     ):
         raise ValueError("Frame must give its from and to coordinates")
-    _array(frame.get("matrix"), "frame matrix", (3, 3))
+    matrix = _array(frame.get("matrix"), "frame matrix", (3, 3))
+    # A rigid frame preserves the millimetre lengths used by the guide gates.
+    if np.any(np.abs(matrix) > 1.0 + 1e-8) or not np.allclose(
+        matrix @ matrix.T, np.eye(3), rtol=0.0, atol=1e-8
+    ):
+        raise ValueError("Frame matrix must have orthonormal axes")
     _array(frame.get("origin_mm"), "frame origin_mm", (3,))
     span = _array(document.get("span"), "span", (3,))
     chord = _array(document.get("chord"), "chord", (3,))

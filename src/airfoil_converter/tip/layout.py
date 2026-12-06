@@ -290,12 +290,13 @@ def cap_section_reference(law, span):
     return to_part(law, np.vstack((upper[::-1], lower[1:])))
 
 
-def distance_to_polyline_spline(points, curve: np.ndarray, samples_per_span: int = 64) -> np.ndarray:
+def distance_to_polyline_spline(points, curve: np.ndarray, samples_per_span: int = 64, *, with_spans=False):
     """Each point's distance to the natural cubic spline through `curve` parametrised by chord
     length (the curve SolidWorks draws through a Curve Through XYZ Points), in mm.
 
     Closest points start from the nearest of a dense sampling and are refined by Newton steps on
-    the spline, all points at once."""
+    the spline, all points at once. With with_spans, also return each closest
+    point's zero-based span on the input curve."""
     from scipy.interpolate import CubicSpline
     from scipy.spatial import cKDTree
 
@@ -306,15 +307,32 @@ def distance_to_polyline_spline(points, curve: np.ndarray, samples_per_span: int
     d1, d2 = spline.derivative(1), spline.derivative(2)
     dense_t = np.concatenate([np.linspace(a, b, samples_per_span, endpoint=False)
                               for a, b in zip(t[:-1], t[1:])] + [t[-1:]])
+    def refine(targets, seeds):
+        u = seeds.copy()
+        for _ in range(50):
+            r = spline(u) - targets
+            g1, g2 = d1(u), d2(u)
+            grad = np.einsum("ij,ij->i", r, g1)
+            hess = np.einsum("ij,ij->i", g1, g1) + np.einsum("ij,ij->i", r, g2)
+            step = np.where(hess > 0, grad / np.where(hess > 0, hess, 1.0), 0.0)
+            u = np.clip(u - step, t[0], t[-1])
+            if np.abs(step).max() < 1e-14 * t[-1]:
+                break
+        return u, np.linalg.norm(spline(u) - targets, axis=1)
+
     _, nearest = cKDTree(spline(dense_t)).query(points)
-    u = dense_t[nearest]
-    for _ in range(50):
-        r = spline(u) - points
-        g1, g2 = d1(u), d2(u)
-        grad = np.einsum("ij,ij->i", r, g1)
-        hess = np.einsum("ij,ij->i", g1, g1) + np.einsum("ij,ij->i", r, g2)
-        step = np.where(hess > 0, grad / np.where(hess > 0, hess, 1.0), 0.0)
-        u = np.clip(u - step, t[0], t[-1])
-        if np.abs(step).max() < 1e-14 * t[-1]:
-            break
-    return np.linalg.norm(spline(u) - points, axis=1)
+    seeds = dense_t[nearest]
+    u, distances = refine(points, seeds)
+    if with_spans:
+        # For a closed profile either end can win the sampling tie at the
+        # trailing edge. Refine from both ends before assigning these spans.
+        ends = np.flatnonzero((seeds <= t[1]) | (seeds >= t[-2]))
+        if len(ends) and np.linalg.norm(curve[0] - curve[-1]) <= 1e-9:
+            for start in (t[0], t[-1]):
+                trial_u, trial_distances = refine(points[ends], np.full(len(ends), start))
+                better = trial_distances < distances[ends]
+                u[ends[better]] = trial_u[better]
+                distances[ends[better]] = trial_distances[better]
+        spans = np.clip(np.searchsorted(t, u, side="right") - 1, 0, len(t) - 2)
+        return distances, spans
+    return distances

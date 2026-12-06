@@ -221,3 +221,23 @@ def test_failed_node_refinement_requires_measurements():
     del document["sides"][0]["node_refinement"]["tangent_after_deg"]
     with pytest.raises(ValueError, match="tangent_after_deg"):
         read_source(document)
+
+
+@pytest.mark.parametrize("matrix", [
+    [[1, 0.2, 0], [0, 1, 0], [0, 0, 1]],
+    [[2, 0, 0], [0, 1, 0], [0, 0, 1]],
+    [[1, 0, 0], [0, 1, 0], [0, 0, 0]],
+])
+def test_source_rejects_nonrigid_frame(matrix):
+    document = _document()
+    document["frame"]["matrix"] = matrix
+    with pytest.raises(ValueError, match="orthonormal axes"):
+        read_source(document)
+
+
+@pytest.mark.parametrize("direction", [1, -1])
+def test_source_preserves_rigid_frame_with_either_handedness(direction):
+    document = _document()
+    document["frame"]["matrix"] = [[0, -1, 0], [1, 0, 0], [0, 0, direction]]
+    document["frame"]["origin_mm"] = [1, 2, 3]
+    assert read_source(document).frame == document["frame"]

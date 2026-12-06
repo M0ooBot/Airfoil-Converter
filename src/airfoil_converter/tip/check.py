@@ -24,6 +24,7 @@ MAX_LAST_STATION_LIMIT_MM = 5e-6
 CAP_SECTION_REFERENCE = 1921
 PARENT_PROFILE_NODES = 481
 WINGLET_PROFILE_NODES = 241
+WING_DRAWN_LIMIT_MM = 1e-4
 _ROW = re.compile(rb"-?\d+\.\d{10}mm(?:\t-?\d+\.\d{10}mm){2}")
 
 
@@ -132,7 +133,7 @@ def last_station_gate(guides, guide_specs, limit):
     return gate
 
 
-def _wing_reference(raw_station, parent, law, frame, nose_guard_bypassed):
+def _place_wing_profile(raw_station, nose_guard_bypassed):
     """Place the unthinned profile from the law station in the part frame."""
     station = LawStation.from_dict(raw_station)
     if station.profile is None:
@@ -144,6 +145,11 @@ def _wing_reference(raw_station, parent, law, frame, nose_guard_bypassed):
                for x, y in canonical.points]
     placed = _place(outline, station.chord / true_chord, station.chord, station.leading_edge,
                     station.chord_direction, station.up_direction, station.twist, station.pivot)
+    return placed, ux, uy
+
+
+def _wing_reference(raw_station, parent, law, frame, nose_guard_bypassed):
+    placed, ux, uy = _place_wing_profile(raw_station, nose_guard_bypassed)
     points = np.asarray(placed.points)
     normal = np.asarray(placed.normal)
     normal /= np.linalg.norm(normal)
@@ -184,7 +190,7 @@ def _section_measurement(span, law, number, name, curve, line, wing, parent, fra
     else:
         reference, normal, _, _ = wing
     samples_per_span = 8 if is_cap or parent else 64
-    bar = 5e-4 if is_cap else 1e-4
+    bar = 5e-4 if is_cap else WING_DRAWN_LIMIT_MM
     locations = {"section": name, "station": number, "s_mm": float(span),
                  "region": "cap" if is_cap else "wing_and_winglet"}
     if is_cap:
@@ -395,7 +401,7 @@ def check_curves(folder, law, wing_stations, wing_s, cap_s, *, guide_specs, tang
         )
     sections = report["sections"]
     gates["written_sections"] = _record_worst(sections, "written", 1e-5 if parent else 1e-6)
-    wing_drawn = _record_worst(sections[:wing_count], "drawn", 1e-4)
+    wing_drawn = _record_worst(sections[:wing_count], "drawn", WING_DRAWN_LIMIT_MM)
     cap_drawn = _record_worst(sections[wing_count:], "drawn", 5e-4)
     bad_ends = [row["section"] for row in sections if not row["drawn_end_spans_pass"]]
     gates["drawn_sections"] = {"passes": wing_drawn["passes"] and cap_drawn["passes"] and not bad_ends,
