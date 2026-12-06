@@ -382,8 +382,9 @@ def _xyz_metres(point_mm: Sequence[float]) -> Tuple[float, ...]:
     return coords
 
 
-def find_candidates(out_unreachable: "Optional[List[Tuple[str, str]]]" = None) -> List[Candidate]:
-    """Every reachable session, interrogated. Never launches SolidWorks.
+def find_candidates(out_unreachable: "Optional[List[Tuple[str, str]]]" = None, *,
+                    pid: Optional[int] = None, require_single: bool = False) -> List[Candidate]:
+    """Probe running sessions, optionally limited by PID or an unambiguous ROT.
 
     ``Dispatch("SldWorks.Application")`` would *start* a copy of SolidWorks, so
     the table is the only way in: nothing here creates anything.
@@ -396,6 +397,7 @@ def find_candidates(out_unreachable: "Optional[List[Tuple[str, str]]]" = None) -
     found: List[Candidate] = []
     unreachable: List[Tuple[str, str]] = [] if out_unreachable is None else out_unreachable
 
+    targets = []
     for moniker in table.EnumRunning():
         try:
             name = moniker.GetDisplayName(context, None)
@@ -403,7 +405,18 @@ def find_candidates(out_unreachable: "Optional[List[Tuple[str, str]]]" = None) -
             continue
         if not is_solidworks_moniker(name):
             continue
+        session_pid = pid_from_moniker(name)
+        if pid is None or session_pid == pid:
+            targets.append((name, moniker, session_pid))
 
+    if len(targets) > 1:
+        if pid is not None:
+            raise SolidWorksError(f"Multiple SolidWorks ROT entries match PID {pid}.")
+        if require_single:
+            pids = ", ".join(str(value) for value in sorted({target[2] for target in targets}))
+            raise SolidWorksError(f"Multiple SolidWorks sessions are registered (PIDs {pids}). Use --pid.")
+
+    for name, moniker, session_pid in targets:
         # One unresponsive session — sitting on a modal dialog, say — must not
         # sink the whole scan. It is skipped, but never silently: a session
         # that vanishes without explanation is the hardest kind of bug to
@@ -419,7 +432,7 @@ def find_candidates(out_unreachable: "Optional[List[Tuple[str, str]]]" = None) -
         found.append(
             Candidate(
                 moniker=name,
-                pid=pid_from_moniker(name),
+                pid=session_pid,
                 revision=revision,
                 has_active_doc=has_doc,
                 app=app,
@@ -2146,9 +2159,18 @@ class Session:
         return _interpret(manager, count)
 
 
-def connect() -> Session:
-    """Attach to the newest reachable SolidWorks that this app supports."""
-    chosen = choose(find_candidates())
+def connect(*, pid: Optional[int] = None, require_single: bool = False) -> Session:
+    """Attach to an exact running PID, or choose among the supported sessions."""
+    if pid is None and not require_single:
+        chosen = choose(find_candidates())
+    else:
+        unreachable: List[Tuple[str, str]] = []
+        candidates = find_candidates(unreachable, pid=pid, require_single=require_single)
+        if not candidates and pid is not None:
+            if unreachable:
+                raise NotRunning(f"SolidWorks PID {pid} could not be reached: {unreachable[0][1]}")
+            raise NotRunning(f"No running SolidWorks ROT entry matches PID {pid}.")
+        chosen = choose(candidates)
     return Session(chosen.app, chosen.revision, chosen.pid)
 
 

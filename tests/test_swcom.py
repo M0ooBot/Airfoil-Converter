@@ -1640,3 +1640,69 @@ def test_boundary_census_reads_native_faults_and_whats_wrong(boundary_session):
 
     doc.GetWhatsWrong = get_whats_wrong
     assert sw.whats_wrong() == [{"feature": "station", "code": 47, "warning": True}]
+
+
+@pytest.fixture
+def two_running_sessions(monkeypatch):
+    from types import SimpleNamespace
+
+    class ComError(Exception):
+        pass
+
+    class Moniker:
+        def __init__(self, pid):
+            self.pid = pid
+
+        def GetDisplayName(self, context, left):
+            return f"SolidWorks_PID_{self.pid}"
+
+    class Rot:
+        def __init__(self):
+            self.monikers = [Moniker(100), Moniker(200)]
+            self.bound = []
+            self.inaccessible = set()
+
+        def EnumRunning(self):
+            return self.monikers
+
+        def GetObject(self, moniker):
+            self.bound.append(moniker.pid)
+            if moniker.pid in self.inaccessible:
+                raise ComError("Access denied")
+            return SimpleNamespace(RevisionNumber="34.1.1", ActiveDoc=object())
+
+    rot = Rot()
+    monkeypatch.setattr(swcom, "is_available", lambda: True)
+    monkeypatch.setattr(swcom, "pythoncom", SimpleNamespace(
+        com_error=ComError, GetRunningObjectTable=lambda: rot, CreateBindCtx=lambda _: None,
+    ))
+    monkeypatch.setattr(swcom, "_dispatch", lambda app: app)
+    return rot
+
+
+def test_connect_exact_pid_binds_only_target(two_running_sessions):
+    assert swcom.connect(pid=200).pid == 200
+    assert two_running_sessions.bound == [200]
+
+
+def test_connect_exact_pid_fails_without_fallback(two_running_sessions):
+    two_running_sessions.inaccessible.add(200)
+    with pytest.raises(swcom.NotRunning, match="PID 200.*Access denied"):
+        swcom.connect(pid=200)
+    assert two_running_sessions.bound == [200]
+    with pytest.raises(swcom.NotRunning, match="ROT entry matches PID 999"):
+        swcom.connect(pid=999)
+    assert two_running_sessions.bound == [200]
+
+
+def test_connect_boundary_default_refuses_ambiguity_without_binding(two_running_sessions):
+    with pytest.raises(swcom.SolidWorksError, match="PIDs 100, 200.*--pid"):
+        swcom.connect(require_single=True)
+    assert not two_running_sessions.bound
+    # The prior API still selects a reachable session when callers ask it to.
+    assert swcom.connect().pid == 100
+    assert two_running_sessions.bound == [100, 200]
+    two_running_sessions.bound.clear()
+    two_running_sessions.monikers.pop()
+    assert swcom.connect(require_single=True).pid == 100
+    assert two_running_sessions.bound == [100]

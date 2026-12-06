@@ -240,10 +240,12 @@ def test_refuses_colliding_or_nested_output_before_touching_solidworks(tmp_path)
 def test_cli_verifies_bundle_before_attach_and_preserves_input(tmp_path, monkeypatch):
     bundle, plan, _ = _bundle(tmp_path)
     sw = FakeSession()
-    monkeypatch.setattr(swcom, "connect", lambda: sw)
+    sw.pid = 9012
+    monkeypatch.setattr(swcom, "connect", lambda **kwargs: sw)
     out = tmp_path / "result"
     snapshot = {path.name: path.read_bytes() for path in bundle.iterdir()}
     assert swboundary.main([str(bundle), "--out", str(out)]) == 0
+    assert json.loads((out / swboundary.RECEIPT).read_bytes())["solidworks_pid"] == 9012
     assert {path.name: path.read_bytes() for path in bundle.iterdir()} == snapshot
     curve = bundle / plan["files"][plan["imports"][0]]
     curve.write_bytes(b"tampered")
@@ -263,7 +265,7 @@ def test_cli_imports_verified_snapshot_if_bundle_changes_after_validation(tmp_pa
     sw = FakeSession()
     insert_curve = sw.insert_curve
 
-    def connect():
+    def connect(**kwargs):
         curve.write_bytes(b"edited after validation")
         return sw
 
@@ -288,7 +290,7 @@ def test_cli_keeps_receipt_if_attachment_fails(tmp_path, monkeypatch):
     out = tmp_path / "result"
     out.mkdir()
 
-    def connect():
+    def connect(**kwargs):
         raise swcom.NotRunning("SolidWorks session unavailable")
 
     monkeypatch.setattr(swcom, "connect", connect)
@@ -300,3 +302,25 @@ def test_cli_keeps_receipt_if_attachment_fails(tmp_path, monkeypatch):
     assert receipt["manifest_sha256"] == manifest
     assert receipt["ops"] == []
     assert {path.name for path in out.iterdir()} == {swboundary.RECEIPT}
+
+
+def test_cli_requests_exact_pid_and_records_it_before_document_creation(tmp_path, monkeypatch):
+    bundle, _, _ = _bundle(tmp_path)
+    out = tmp_path / "result"
+    sw = FakeSession()
+    sw.pid = 1234
+
+    def connect(*, pid, require_single):
+        assert pid == sw.pid and require_single
+        return sw
+
+    def fail_new_part():
+        raise swcom.SolidWorksError("Part creation failed")
+
+    monkeypatch.setattr(swcom, "connect", connect)
+    monkeypatch.setattr(sw, "new_part", fail_new_part)
+    assert swboundary.main([str(bundle), "--out", str(out), "--pid", "1234"]) == 1
+    receipt = json.loads((out / swboundary.RECEIPT).read_bytes())
+    assert receipt["stage"] == "create_part"
+    assert receipt["requested_pid"] == receipt["solidworks_pid"] == 1234
+    assert receipt["error"] == "Part creation failed"

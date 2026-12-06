@@ -6,6 +6,7 @@ import argparse
 import json
 import math
 import sys
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 from tempfile import mkdtemp
@@ -184,7 +185,8 @@ def _verify_artifact(path: Path, record: Mapping[str, Any]) -> None:
 
 
 def _run(attach: Callable[[], SolidWorks], plan: dict, bundle: Path, folder: Path,
-         manifest_sha256: str, curves: Mapping[str, bytes]) -> dict:
+         manifest_sha256: str, curves: Mapping[str, bytes], *,
+         requested_pid: Optional[int] = None) -> dict:
     source = plan["source"]
     receipt = {
         "format": "wing-builder-single-boundary-receipt",
@@ -203,6 +205,8 @@ def _run(attach: Callable[[], SolidWorks], plan: dict, bundle: Path, folder: Pat
         "ops": [],
         "log": [],
     }
+    if requested_pid is not None:
+        receipt["requested_pid"] = requested_pid
     path = folder / RECEIPT
     pending = folder / (RECEIPT + ".pending")
     # Reserve the receipt with exclusive creation before creating a SolidWorks part.
@@ -225,6 +229,10 @@ def _run(attach: Callable[[], SolidWorks], plan: dict, bundle: Path, folder: Pat
     try:
         receipt["stage"] = "attach"
         sw = attach()
+        pid = getattr(sw, "pid", None)
+        if pid is not None:
+            receipt["solidworks_pid"] = pid
+        checkpoint("attached to SolidWorks")
         receipt["stage"] = "stage_curves"
         staged = Path(mkdtemp(prefix="curves-", dir=folder))
         snapshot = receipt["curve_snapshot"] = {"path": str(staged), "sha256": {}}
@@ -380,12 +388,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bundle", type=Path, help="directory containing the verified tip bundle")
     parser.add_argument("--out", type=Path, required=True, help="new or empty output directory")
+    parser.add_argument("--pid", type=int, help="exact running SolidWorks process ID")
     args = parser.parse_args(argv)
+    if args.pid is not None and args.pid <= 0:
+        parser.error("--pid must be a positive process ID")
     try:
         bundle = args.bundle.resolve()
         plan, digest, curves = _load_bundle(bundle)
         folder = _reserve_output(bundle, args.out)
-        _run(swcom.connect, plan, bundle, folder, digest, curves)
+        attach = partial(swcom.connect, pid=args.pid, require_single=True)
+        _run(attach, plan, bundle, folder, digest, curves, requested_pid=args.pid)
     except Exception as exc:
         print(f"Boundary build failed: {exc}", file=sys.stderr)
         return 1
