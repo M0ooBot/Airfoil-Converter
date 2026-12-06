@@ -41,7 +41,9 @@ def _settings(d1_count: int, d2_count: int) -> dict:
             "sketch_dimension": 3,
             "relation": "sgCOINCIDENT",
             "vertex_selection": "entity",
-            "fallback": "three_driving_dimensions",
+            # No fallback: three driving dimensions failed their SolidWorks proof
+            # (2026-12-06), so a missed vertex pick stops the build instead.
+            "fallback": None,
             "tolerance_mm": 1e-5,
             "constrained_status": 3,
         },
