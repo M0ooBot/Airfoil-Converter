@@ -155,3 +155,47 @@ anything; SolidWorks runs.
 ## Progress
 
 Log each step below with commit hashes and the numbers it produced.
+
+### Steps 1-3 (builder, 2026-12-07)
+
+Commit ad491e5 (code, tests, README *Inner offset*). Re-cap code was never written; the cap sections are offset like
+the wing's (ruling 2 as revised in 49cd843).
+
+- `tip/offset.py`: the outer skin model (wing: written sections plus a natural cubic through every point index
+  along the span, chord-length, i.e. dense guides; cap: `MorphLaw.evaluate`; blunt strip: straight lines), the
+  in-plane offset (each skin point moved d along its 3D normal, its foot slid along the span until the moved point
+  lies in the plane), trimming (the offset polyline split at every self and mutual crossing, pieces kept only where
+  the global distance to the skin is at least d, chained), the inner tip (bisection along the cap span for the last
+  plane still holding an inner section) and end sections down to 1.5 mm chord. Model agreement: exact at the
+  stations by construction; windowed section splines within 1.3e-10 mm of the full ones; wing model vs cap law
+  in the first cap gap about 2e-4 mm.
+- `tip/inner.py`: records → `build_law` (same fractions as the outer) → sections cut at their foremost point into
+  `_upper`/`_lower` halves joined as `_sNN_joined`; guides end on `inner_tip_point`; plan with prefix
+  `inner_`; written-curve checks; wall readings; `offset-report.json`.
+- `build.build_tip_offset` → (outer files, inner files, refusal); outer bytes identical to `build_tip` (test, and
+  the r1b manifest of a plain `build_tip` run before the refactor). MCP `build_tip` takes
+  `offset: {"inward_mm", "folder"}`; `swboundary` inventory accepts `offset-report.json` (its recipe still expects
+  `tip_point`/`tip_boundary`: step 4).
+- Tests: `tests/test_tip_offset.py`, 15 tests; full suite 1111 passed, 6 deselected (520 s under load; the
+  offset file alone about 4 min, most of it one straight-wing build).
+
+Flared r1b (inputs rebuilt from Wing-Builder-flared-offset `runs/flared-wing`; bundles in
+`~/scratch-wb/tip-offset/r1b-<d>/`; outer manifest 300c0d75…, differs from the as-built 0341541f… in cap curve last
+digits, numpy 2.5.5 / scipy 1.18.1 here):
+
+| | d = 0.8 | d = 1.2 |
+| --- | --- | --- |
+| Inner TE | sharp (turn 169.3–179.0°) | sharp (169.1–179.0°) |
+| Sections | 63: 34 wing, 26 cap, 3 end | 60: 34 wing, 24 cap, 2 end |
+| Dropped | cap stations 61–64 (< 2 d), 1 end section (guide row 7.7e-3 mm from tip) | cap 59–64, 2 end sections |
+| Nose creases | wing s20–s34 32.8–58.1°; cap 42–178.9° (two corners 1–9 µm apart on cap s35–s52) | every section, wing 38.1–109.7°, cap/end 109.7–178.9° |
+| Inner tip | s = 20.8868 mm, 0.80000002 mm from outer | s = 20.0974 mm, 1.20000002 mm from outer |
+| Wall at written points | 0.79986–0.80008 (p1/p99 0.7999984/0.8000003); outside trim zones ±1.0e-4 | 1.19964–1.20009 (p1/p99 1.1999996/1.2000002); outside trim zones ±1.2e-5 |
+| Between sections (inner model) | 0.79981–0.80034, p1/p99 0.79993/0.80010, extremes at the end sections' noses | 1.19962–1.20048, p1/p99 1.19991/1.20018 |
+| From outer wing / cap | min 0.79682 (nose, stations 23–24) / 0.79773 (cap nose, s 8.9) | min 1.19498 (nose, stations 5–6) / 1.19975 |
+| Seam (wall at s34, s35) | 1.8e-5 | 6.6e-6 |
+| Flags | creased_nose, double_nose_crease | creased_nose |
+
+Open: SolidWorks acceptance of creased profiles (up to 110° on the d = 1.2 wing) and of the closing inner end (guides
+converge on the tip within 0.01–0.25 mm of span from 3–17 mm chords); the inner guides keep 1 % although the Wing
+tab starts offset guides at 2 %; blunt inner trailing edges are refused, never built.
