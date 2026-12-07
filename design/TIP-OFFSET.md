@@ -199,3 +199,75 @@ digits, numpy 2.5.5 / scipy 1.18.1 here):
 Open: SolidWorks acceptance of creased profiles (up to 110° on the d = 1.2 wing) and of the closing inner end (guides
 converge on the tip within 0.01–0.25 mm of span from 3–17 mm chords); the inner guides keep 1 % although the Wing
 tab starts offset guides at 2 %; blunt inner trailing edges are refused, never built.
+
+### Review fixes (builder, 2026-12-07)
+
+Commit 0d83f83 answers the review of ad491e5..a99344b (code, tests, README *Inner offset*).
+
+1. **Blunt trailing edge.** A blunt outer edge's strip is offset too (a third branch in the trimmed polyline), so
+   small offsets give a blunt inner strip instead of no section. A blunt inner body is built when its strip at the
+   cap attachment is at least 0.6 % of the inner attachment chord (three-curve profiles: halves and the strip line;
+   sections stop where the strip narrows under 0.011 mm, as the outer cap's do); narrower is refused, naming the
+   smallest offset that closes the edge, found by bisection on the real 3D offset (`offset.te_is_sharp`) at the
+   three sections the in-plane estimate rates hardest. r1b: d = 0.05 refused (strip 0.5077 mm, 0.535 % of
+   94.90 mm), d = 0.25 refused (0.1369 mm, 0.145 %), both naming 0.3238 mm (solved at outer station 33); d = 0.35
+   builds sharp (TE turn 148.2–171.4°, 64 sections); 0.8 and 1.2 sharp.
+2. **Drawn wall.** Sections are no longer re-sampled by `build_law` (it rounded creases over: 1.19437 at
+   d = 1.2). Each is written from its own offset points in halves cut at the nose crease nearest its foremost point
+   (within 0.25 mm), or uncreased at the foremost point with points of the outline's curve crowded round it, with a
+   point at every guide's chord fraction, thinned to 0.01 mm. The gates measure the natural cubic through every
+   written half (4 samples a span), every guide (8 a span), the drawn model between sections (each half its own
+   surface; 8 rows between guide points, 48 round the nose) and the outer skin to that model. Records still go to
+   `stations.json` (plane and outline per section), not through `build_law`.
+3. **Gates refuse.** A failing gate (drawn wall outside d ± 0.005 mm, thicker allowed within 0.25 mm of a
+   trimming corner; guides, between-sections and from-outer under d − 0.005 mm; touching; written-curve checks)
+   refuses the bundle with the reading in the message; no bundle says ready unless all pass.
+4. **Tangent pairs.** The inner body closes on a ridge: its last sections shrink along their own chord, nose end
+   aft and tail end forward, so guides from the two ends meet at the tip from opposite sides; guides near the tip's
+   own chord fraction arrive across the ridge from the two skins. Chosen: (le, te) gated, (upper 1 %, upper 95 %)
+   gated, (upper and lower nearest the tip's fraction) measured only. r1b: 0.018° and 0.019° off opposite at 0.8,
+   0.023° and 0.025° at 1.2; the measured pair 135–136° off (not meant to be opposite).
+5. **MCP.** The inner folder may not be, lie in, or contain the outer one (refused before anything is written; an
+   offset now needs an explicit folder). On any inner failure the result says the outer bundle was published; a
+   refused offset removes the files of an inner bundle an earlier build left (those still matching its manifest)
+   and the manifest. `build_tip_offset` turns other ValueErrors on the inner path into a refusal. `swboundary`
+   loads an inner bundle (prefix `inner_` on the tip point and Boundary, three-curve joins); its executor is
+   unchanged (step 4).
+6. **Closing end.** Past the last section each guide runs on through the closing body's own sections (chords 2/3,
+   1/3, then halving of the last section's), at its chord fraction, until the next row would land within 0.012 mm
+   of the inner tip, as `guides.guide_approach` does for the outer; sections with a guide point within 0.012 mm of
+   the tip or 0.01 mm of the section before's are dropped. Last segments before: up to 2.27 mm, 82–89.6° off the
+   span (d = 1.2); after: 0.016–0.080 mm (0.8) and 0.016–0.094 mm (1.2), 41.5–90° off the span; approach rows
+   through closing sections down to 0.16 / 0.19 mm chord.
+7. **Refinement.** A section is added halfway between two whose drawn blend strays more than 0.02 d off the wall
+   or under d − 0.005 mm (6 passes, gaps over 1 mm). r1b 0.8: two added (wing gaps 18–19 and 20–21, worst 0.0055
+   and 0.0053 mm off); 1.2: none.
+8. **Creases and checks.** Crease records carry the side (upper, lower, or upper/lower where the two skins'
+   offsets cross); corners under 1° are not listed as creases. The law-free gates of `check.py` run on the inner
+   bundle (counts and joins, guide tip rows, guide rows on their sections, successive steps, profile planarity,
+   strip width when blunt); the law-based ones (written/drawn sections and guides against the law, last station on
+   law, guide end tangent, cross-tip pairs and arrival angle to law targets, last approach move, LE side changes)
+   have no inner law and are listed as not applicable in the report.
+9. **Versions.** `offset-report.json` records Python, NumPy and SciPy. The r1b builds below ran with Python 3.13.15,
+   NumPy 2.4.6 and SciPy 1.18.0 (Wing Builder's lock): the outer manifest is then 0341541f…, the as-built r1b's.
+
+Also: the wing model's agreement with the written outer sections is measured and reported (2.2e-4 mm on r1b,
+limit 1e-3). Tests: `tests/test_tip_offset.py`, 21 (one, the full blunt build, marked slow, with a quick
+section-level counterpart); `-m 'not slow'` suite 1116 passed, 7 deselected, 577–610 s with r1b builds or the review's
+analyse.py running beside it (unloaded about 7 minutes).
+
+Flared r1b after the fixes (bundles in `~/scratch-wb/tip-offset/r1b-<d>/`):
+
+| | d = 0.8 | d = 1.2 |
+| --- | --- | --- |
+| Sections | 65: 36 wing (2 added), 26 cap, 3 end | 60: 34 wing, 24 cap, 2 end |
+| Dropped | cap 61–64 (< 2 d); 1 end (guide 0.0077 mm from tip) | cap 59–64; 2 end |
+| Cuts | 45 at a crease, 20 at the foremost point | 60 at a crease |
+| Creases | wing s21–s36 32.8–58.1° (lower); cap 42.4–173.1° (lower, upper/lower) | every section; wing 38.1–109.7°, cap/end 109.7–178.9° |
+| Inner tip | s = 20.88683 mm, 0.80000002 mm from outer | s = 20.09743 mm, 1.20000002 mm from outer |
+| Drawn sections | 0.799378–0.801886 (outside trim zones ±2.9e-4) | 1.199801–1.200391 (±1.3e-5) |
+| Drawn guides | 0.798031–0.804046 | 1.199860–1.200120 |
+| Between sections | 0.797822–0.813766 | 1.199718–1.200484 |
+| From outer, min | wing 0.799506, cap 0.799373 | wing 1.199819, cap 1.199877 |
+| Last section | end, chord 3.84 mm | end, chord 4.51 mm |
+| Reviewer's analyse.py, drawn splines min | 0.799337 | 1.199793 |
