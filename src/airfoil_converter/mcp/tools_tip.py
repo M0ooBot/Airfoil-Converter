@@ -359,24 +359,36 @@ def _nested(first: str, second: str) -> bool:
     return os.path.commonpath([first, second]) in (first, second)
 
 
-def _retire_inner(ctx: ServerContext, out: str, base: str) -> List[str]:
-    """Remove a previous inner bundle's own files (those still matching its manifest) and its manifest, so a bundle
-    built at another offset cannot be picked up after this offset was refused."""
-    if not os.path.isdir(out):
+def _retire_inner(ctx: ServerContext, out: str, base: str, project: Optional[str] = None) -> List[str]:
+    """Remove a previous inner bundle's own files and its manifest, so a bundle built at another offset cannot be
+    picked up after this offset was refused. As _publish_tip does, a file is ours only if it still matches the
+    manifest, and a file a project record names is never touched; when a project owns one of the bundle's
+    features, every curve stays and only the manifest goes."""
+    if not out or not os.path.isdir(out):
         return []
     with ctx.lock:
         prior = _previous(ctx, out, base)
-        manifest = Path(out) / _MANIFEST
         if not prior:
             return []
+        proj = None
+        if project is not None:
+            proj = ctx.open_project(ctx.writable(project, "project"), read_only=True)
+        features = [Path(leaf).stem for leaf in prior if leaf.endswith(".sldcrv")]
+        try:
+            protected = {os.path.realpath(p) for p in _project_targets(ctx, out, proj, features)}
+        except InputError:
+            protected = None
         removed = []
         for leaf, digest in prior.items():
             path = Path(out) / leaf
+            if protected is None or os.path.realpath(path) in protected:
+                continue
             ctx.check_targets([str(path)])
             body = _read_existing(path)
             if body is not None and writer.sha256_hex(body) == digest:
                 path.unlink()
                 removed.append(leaf)
+        manifest = Path(out) / _MANIFEST
         ctx.check_targets([str(manifest)])
         manifest.unlink()
         removed.append(_MANIFEST)
@@ -409,11 +421,12 @@ def build(ctx: ServerContext, name: str, wing_stations: ObjectArg, law_source: O
             outer_out = ctx.output_folder(folder if folder is not None else default, make=False)
             if "folder" in offset:
                 inner_folder = offset["folder"]
-            elif folder is not None:
-                inner_folder = folder.rstrip("/\\") + "-inner"
+            elif folder is not None and os.path.normpath(folder) not in (os.curdir, os.sep):
+                inner_folder = os.path.normpath(folder) + "-inner"
             else:
                 raise Refused("An offset needs its own folder: give folder for the outer bundle (its inner "
-                              "bundle goes beside it with -inner appended) or offset.folder outside the outer one.")
+                              "bundle goes beside it with -inner appended; not the workspace itself) or "
+                              "offset.folder outside the outer one.")
             inner_out = ctx.output_folder(inner_folder, make=False)
             if _nested(inner_out, outer_out):
                 raise Refused(f"The inner bundle's folder {ctx.show(inner_out)} must not be the outer bundle's "
@@ -435,14 +448,14 @@ def build(ctx: ServerContext, name: str, wing_stations: ObjectArg, law_source: O
     inner_base = wing_base("inner_" + wing_base(name))
     published_note = f"The outer bundle was published in {result['folder']}."
     if inner is None:
-        retired = _retire_inner(ctx, inner_out, inner_base)
+        retired = _retire_inner(ctx, inner_out, inner_base, project)
         result["offset"] = {"inward_mm": offset["inward_mm"], "refused": f"{refusal} {published_note}",
                             "retired_inner_files": retired}
         return result
     try:
         published = _publish_tip(ctx, inner_base, inner, inner_folder, project, overwrite, reserved=sources)
     except (Refused, PathError, InputError, OSError) as exc:
-        retired = _retire_inner(ctx, inner_out, inner_base)
+        retired = _retire_inner(ctx, inner_out, inner_base, project)
         result["offset"] = {"inward_mm": offset["inward_mm"],
                             "refused": f"The inner bundle was not published: {exc} {published_note}",
                             "retired_inner_files": retired}

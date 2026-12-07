@@ -8,7 +8,6 @@ import pytest
 np = pytest.importorskip("numpy")
 interpolate = pytest.importorskip("scipy.interpolate")
 
-from airfoil_converter import geometry as g
 from airfoil_converter import writer
 from airfoil_converter.tip import build, inner, offset
 
@@ -124,26 +123,28 @@ def test_straight_wing_inner_root_is_the_plain_2d_offset(straight):
     assert abs(_outline_distance(np.column_stack((rows[:, 0] - 2.0, rows[:, 2] + 3.0)), 100.0) - 1.0).max() < 1e-3
 
 
-def test_halves_are_cut_at_the_crease_or_the_foremost_point(straight):
-    *_, files = straight
+def test_halves_are_cut_at_the_offset_nose_or_where_upper_meets_lower(straight):
+    _, _, outer, files = straight
     plan = _plan(files)
     report = json.loads(files[inner.OFFSET_REPORT])
     le = _curve(files, "inner_Test tip_le")
+    outer_le = _curve(outer, "Test tip_le")
     creases = {c["section"]: c for c in report["creases"]}
     for n, join in enumerate(plan["joins"]):
         upper, lower = (_curve(files, name) for name in join["curves"])
         assert np.array_equal(upper[-1], lower[0]) and np.array_equal(upper[0], lower[-1])
         assert np.array_equal(le[n], upper[-1])
-        joined = np.vstack([upper, lower[1:]])
-        te = joined[0]
-        far = inner._dense(joined, 64)
-        foremost = far[np.argmax(np.linalg.norm(far - te, axis=1))]
-        cut = report["sections"][n]["cut"]
-        if cut["how"] == "crease":
-            assert creases.get(n + 1, {}).get("is_cut", True)
-            assert np.linalg.norm(le[n] - foremost) <= inner.CUT_RADIUS_MM
+        section = report["sections"][n]
+        if section["cut"]["how"] == "crease":
+            # where the trimmed upper and lower offsets meet (listed as a crease from 1 deg)
+            assert any(c["where"] == "nose" and c["side"] == "upper/lower" for c in section["corners"])
+            if n + 1 in creases:
+                assert any(c["is_cut"] and c["side"] == "upper/lower" for c in report["creases"]
+                           if c["section"] == n + 1)
         else:
-            assert np.linalg.norm(le[n] - foremost) < 1e-3
+            assert section["cut"]["how"] == "offset nose"
+            if section["kind"] == "wing":           # the outer leading-edge guide, offset by d
+                assert abs(np.linalg.norm(outer_le - le[n], axis=1).min() - 1.0) < 1e-6
     assert any(s["cut"]["how"] == "crease" for s in report["sections"])     # the closing cap sections crease
 
 
@@ -192,17 +193,59 @@ def test_the_inner_end_closes_like_the_outer(straight):
     *_, files = straight
     report = json.loads(files[inner.OFFSET_REPORT])
     kinds = [s["kind"] for s in report["sections"]]
-    assert kinds[:len(STRAIGHT)] == ["wing"] * len(STRAIGHT) and "cap" in kinds and "end" in kinds
-    assert all(s["chord_mm"] >= offset.END_CHORD_MIN_MM for s in report["sections"])
-    assert report["tip"]["s_mm"] > max(s["cap_s_mm"] for s in report["sections"] if s["cap_s_mm"] is not None)
-    assert report["approach"]["planes"]
-    assert max(seg["length_mm"] for seg in report["approach"]["last_segments"]) < 0.2
+    assert kinds[:len(STRAIGHT)] == ["wing"] * len(STRAIGHT) and "cap" in kinds
+    tip_s = report["tip"]["s_mm"]
+    assert tip_s > max(s["cap_s_mm"] for s in report["sections"] if s["cap_s_mm"] is not None)
+    # the last millimetre before the tip is left to the approach rows
+    assert all(tip_s - s["cap_s_mm"] >= inner.APPROACH_SPAN_MM
+               for s in report["sections"][len(STRAIGHT) + 1:] if s["cap_s_mm"] is not None)
+    planes = report["approach"]["planes"]
+    assert planes and all(b["chord_mm"] < a["chord_mm"] for a, b in zip(planes, planes[1:]))
     assert abs(report["tip"]["distance_to_outer_mm"] - 1.0) < 1e-5
     tip = np.array(json.loads(files["tip-point.json"])["xyz_mm"])
     for guide in _plan(files)["ops"][1]["d2"]:
         rows = _curve(files, guide["curve"])
         assert np.linalg.norm(rows[-2] - tip) >= inner.LAST_STEP_MM
         assert np.array_equal(rows[-1], tip)
+        # smooth arrival: no turn over the limit within a millimetre of the tip
+        turns = inner._turns(rows)
+        near = np.linalg.norm(rows[1:-1] - tip, axis=1) <= inner.ARRIVAL_ZONE_MM
+        assert turns[near].max(initial=0.0) <= report["guide_arrival"]["limit_deg"] + 1e-9
+        # the rows close on the tip: each nearer than the one before from the last section on
+        gaps = np.linalg.norm(rows[len(report["sections"]) - 1:] - tip, axis=1)
+        assert np.all(np.diff(gaps) < 0)
+    arrival = report["guide_arrival"]
+    assert arrival["max_turn_deg"] <= arrival["limit_deg"]
+    assert arrival["limit_deg"] == max(inner.ARRIVAL_TURN_LIMIT_DEG, arrival["outer_for_comparison"]["max_turn_deg"])
+    for name in ("inner_Test tip_le", "inner_Test tip_te"):
+        last = report["guide_arrival"]["per_guide"][name]
+        assert last["last_off_span_deg"] > 80 and last["last_segment_mm"] < 0.2   # along the closing ridge
+
+
+def test_approach_rows_keep_their_place_relative_to_the_tip(straight):
+    *_, files = straight
+    report = json.loads(files[inner.OFFSET_REPORT])
+    approach = report["approach"]
+    planes, f_tip = approach["planes"], approach["tip_fraction_in_last_section"]
+    geometry = json.loads(files["tip-report.json"])["geometry"]
+    fractions = list(geometry["fractions"]) + list(geometry["tip_fractions"])
+    from airfoil_converter.wing import guide_tag
+
+    checked = 0
+    for name, used in approach["rows_used"].items():
+        side = "upper" if "_upper_" in name else "lower" if "_lower_" in name else None
+        if side is None:
+            continue
+        f = next(x for x in fractions if name.endswith("_" + guide_tag(side, x)))
+        rows = _curve(files, name)
+        first = len(report["sections"])
+        for n, ((plane, used_f), row) in enumerate(zip(used, rows[first:-1])):
+            assert abs(used_f - inner._closing_fraction(f, f_tip, planes[plane]["tip_fraction"])) < 1e-12
+            # in that plane (the span runs along y); a gated guide's last row carries its end correction
+            limit = inner.END_MOVE_MM if n == len(used) - 1 else 1e-9
+            assert abs(row[1] - planes[plane]["cap_s_mm"]) < limit
+            checked += 1
+    assert checked > 50
 
 
 def test_inner_tangent_pairs_come_from_the_inner_guides(straight):
@@ -212,8 +255,27 @@ def test_inner_tangent_pairs_come_from_the_inner_guides(straight):
     pairs = plan["ops"][0]["pairs"]
     assert [p["gated"] for p in pairs] == [True, True, False]
     assert pairs[0] == {"first": "inner_Test tip_le", "second": "inner_Test tip_te", "gated": True}
-    readings = {(r["first"], r["second"]): r for r in report["tangent_pairs"]}
-    assert readings[("inner_Test tip_le", "inner_Test tip_te")]["off_opposite_deg"] < 1.0
+    readings = report["tangent_pairs"]
+    from airfoil_converter.swcom import GUIDE_TANGENT_LIMIT_DEG
+
+    assert [r["gated"] for r in readings] == [True, True, False]
+    # the second gated pair: an upper and a lower guide reflected through the tip's chord position
+    from airfoil_converter.wing import guide_tag
+
+    f_tip = report["approach"]["tip_fraction_in_last_section"]
+    geometry = json.loads(files["tip-report.json"])["geometry"]
+    fractions = list(geometry["fractions"]) + list(geometry["tip_fractions"])
+    tag = {f"inner_Test tip_{guide_tag(side, f)}": f for side in ("upper", "lower") for f in fractions}
+    assert "_upper_" in pairs[1]["first"] and "_lower_" in pairs[1]["second"]
+    f_u, f_l = tag[pairs[1]["first"]], tag[pairs[1]["second"]]
+    assert (f_u - f_tip) * (f_l - f_tip) < 0 and abs(f_u + f_l - 2 * f_tip) < 0.05
+    for reading in readings[:2]:
+        assert reading["passes"] and reading["off_opposite_deg"] <= GUIDE_TANGENT_LIMIT_DEG
+        assert all(move <= inner.END_MOVE_MM for move in reading["end_moves_mm"].values())
+    # measured on the written guides, as SolidWorks draws them
+    for pair in pairs[:2]:
+        a, b = (inner._arrival(_curve(files, pair[k])) for k in ("first", "second"))
+        assert offset._angle(a, -b) <= GUIDE_TANGENT_LIMIT_DEG
 
 
 def test_inner_bundle_names_inventory_and_swboundary_load(straight, tmp_path):
@@ -308,7 +370,7 @@ def test_refinement_adds_a_section_where_the_blend_strays(tapered, monkeypatch):
     fractions = inner._guide_layout("x", list(build.layout.SURFACE_GUIDES) + [0.475, 0.525], [0.475, 0.525],
                                     False)[:2]
     drawn = [inner.draw_section(s, *fractions) for s in sections]
-    monkeypatch.setattr(inner, "REFINE_TOL", 1e-9)
+    monkeypatch.setattr(inner, "WALL_LIMIT_MM", 1e-9)
     monkeypatch.setattr(inner, "REFINE_PASSES", 1)
     split = inner._refine({}, sections, drawn, d, model, fractions, lambda m: None)
     assert split and len(sections) > 3
@@ -338,9 +400,10 @@ def test_a_nose_tighter_than_d_creases_and_records_its_side(thin_nose):
     fractions = inner._guide_layout("x", list(build.layout.SURFACE_GUIDES) + [0.475, 0.525], [0.475, 0.525],
                                     False)[:2]
     drawn = inner.draw_section(section, *fractions)
-    assert drawn["cut"]["how"] == "crease"
-    crease = min(noses, key=lambda c: np.linalg.norm(np.array(c["xyz"]) - drawn["nose"]))
-    assert np.linalg.norm(np.array(crease["xyz"]) - drawn["nose"]) < 1e-9
+    meeting = [c for c in noses if c["side"] == "upper/lower"]
+    assert drawn["cut"]["how"] == ("crease" if meeting else "offset nose")
+    if meeting:
+        assert np.linalg.norm(np.array(meeting[0]["xyz"]) - drawn["nose"]) < 1e-9
     for side in ("upper", "lower"):
         dense = inner._dense(drawn[side], 16)
         assert np.abs(skin.distance(dense)["distance"] - 0.4).max() <= inner.WALL_LIMIT_MM
@@ -377,7 +440,7 @@ def test_a_narrow_blunt_inner_strip_is_refused_with_the_smallest_sharp_offset():
     assert files is None and "stays blunt" in refusal and "0.6 %" in refusal
     need = float(refusal.split("closes it to a point is ")[1].split(" mm")[0])
     _, context = build._build_outer("Narrow", stations, source, SETTINGS, work_dir=None)
-    wing_patch, cap, skin = model = offset.outer_model(context["law"], context["build"], context["wing_count"])
+    wing_patch, cap, skin = offset.outer_model(context["law"], context["build"], context["wing_count"])
     placed = context["build"].sections[0]
     plane = offset.Plane(placed.origin, placed.u, placed.v)
     assert offset.te_is_sharp(wing_patch, plane, need + 1e-4, 0.0, skin)
@@ -395,6 +458,9 @@ def test_a_wide_blunt_inner_strip_is_built(blunt_wing):
     assert all(len(join["curves"]) == 3 for join in plan["joins"])
     assert plan["expected_body"] == {"faces": 4, "edges": 6, "vertices": 4}
     assert {"inner_Blunt_te_upper", "inner_Blunt_te_lower"} <= set(plan["files"])
+    upper, lower = _curve(files, "inner_Blunt_te_upper"), _curve(files, "inner_Blunt_te_lower")
+    assert np.linalg.norm(upper[:-1] - lower[:-1], axis=1).min() >= inner.GUIDE_SEPARATION_MM
+    assert report["guide_separation"]["min_mm"] >= inner.GUIDE_SEPARATION_MM
     assert report["written_curves"]["gates"]["trailing_edge_width"]["passes"]
     seam = [s for s in report["sections"] if s["kind"] == "wing"][-1]
     assert seam["strip_mm"] >= offset.STRIP_MIN_FRACTION * seam["chord_mm"]
@@ -462,3 +528,124 @@ def test_mcp_offset_folders_refusals_and_stale_inner(straight, tmp_path, monkeyp
         with pytest.raises(Exception, match="offset"):
             tools_tip.build(ctx, "Test tip", {}, {}, {}, folder="tip", offset=bad)
     assert calls == [1.0, 1.0, 2.0]
+
+
+def test_gate_failures_name_every_failing_gate():
+    passing = {"passes": True, "min_mm": 1.0, "max_mm": 1.0, "min_at": {}}
+    readings = {"touches_or_crosses": False, "least_wall_mm": 1.0, "drawn_sections": dict(passing),
+                "drawn_guides": dict(passing), "between_sections": dict(passing),
+                "from_outer": {"passes": True}}
+    pair = {"gated": True, "passes": True, "first": "a", "second": "b", "off_opposite_deg": 0.0, "limit_deg": 0.1}
+    arrival = {"max_turn_deg": 1.0, "worst_guide": "a"}
+    separation = {"min_mm": 1.0, "guides": ["a", "b"]}
+    checks = {"passes": True, "gates": {}}
+    assert inner.gate_failures(readings, [pair], arrival, 10.0, separation, checks, 1.0) == []
+    readings["between_sections"] = {**passing, "passes": False, "max_mm": 1.01}
+    failing = inner.gate_failures(readings, [{**pair, "passes": False, "off_opposite_deg": 0.5}],
+                                  {"max_turn_deg": 30.0, "worst_guide": "g"}, 10.0,
+                                  {"min_mm": 0.0, "guides": ["te_upper", "te_lower"]}, checks, 1.0)
+    assert len(failing) == 4
+    assert any("between sections" in f for f in failing) and any("tangent pair" in f for f in failing)
+    assert any("turns 30.00 deg" in f for f in failing) and any("share a row" in f for f in failing)
+
+
+def test_guide_separation_finds_coincident_rows():
+    tip = [0.0, 0.0, 0.0]
+    apart = {"a": np.array([[1.0, 0, 0], [0.5, 0, 0], tip]), "b": np.array([[1.0, 1, 0], [0.5, 0.5, 0], tip])}
+    assert inner.guide_separation(apart)["min_mm"] == pytest.approx(0.5)
+    shared = {"a": apart["a"], "b": np.array([[1.0, 1, 0], [0.5, 0, 0], tip])}
+    reading = inner.guide_separation(shared)
+    assert reading["min_mm"] == 0.0 and set(reading["guides"]) == {"a", "b"}
+
+
+def test_any_failure_on_the_inner_path_still_returns_the_outer_bundle(monkeypatch):
+    from airfoil_converter.tip import inner as inner_module
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(inner_module, "build_inner", broken)
+    stations, source = wing(STRAIGHT[-3:])
+    outer, files, refusal = build.build_tip_offset("t", stations, source, SETTINGS, 1.0, work_dir=None)
+    assert files is None and "RuntimeError: boom" in refusal
+    assert outer == build.build_tip("t", stations, source, SETTINGS, work_dir=None)
+
+
+def test_outer_bundles_still_refuse_an_injected_offset_report(straight, tmp_path):
+    from hashlib import sha256
+
+    from airfoil_converter import swboundary
+
+    _, _, outer, files = straight
+
+    def write(folder, bundle):
+        folder.mkdir()
+        for leaf, data in bundle.items():
+            (folder / leaf).write_bytes(data)
+
+    # an outer bundle that claims to be an inner one by carrying an offset report
+    injected = dict(outer)
+    injected[inner.OFFSET_REPORT] = files[inner.OFFSET_REPORT]
+    sums = json.loads(injected[build.MANIFEST])
+    sums[inner.OFFSET_REPORT] = sha256(injected[inner.OFFSET_REPORT]).hexdigest()
+    injected[build.MANIFEST] = json.dumps(sums).encode()
+    write(tmp_path / "injected", injected)
+    with pytest.raises(ValueError):
+        swboundary._load_bundle(tmp_path / "injected")
+    # (three-curve joins: tests/test_swboundary.py, on a blunt outer bundle)
+
+
+def test_mcp_inner_publish_failure_and_project_owned_stale_files(straight, tmp_path, monkeypatch):
+    pytest.importorskip("mcp")
+    from airfoil_converter import store
+    from airfoil_converter.mcp import tools_tip
+    from airfoil_converter.mcp.server import ServerContext
+
+    _, _, outer, files = straight
+    state = {"inner": files}
+
+    def build_tip_offset(name, stations, source, settings, inward, *, work_dir, supported):
+        return outer, state["inner"], None if state["inner"] else "refused for the test"
+
+    monkeypatch.setattr(tools_tip, "_core", lambda: type("Core", (), {
+        "build_tip_offset": staticmethod(build_tip_offset)})())
+    ctx = ServerContext.create(str(tmp_path))
+    assert tools_tip.build(ctx, "Test tip", {}, {}, {}, folder="tip", offset={"inward_mm": 1.0})["offset"]
+    folder = tmp_path / "tip-inner"
+    # an inner bundle that will not publish: the outer still does, and the result says so
+    broken = dict(files)
+    broken[build.MANIFEST] = b"{}"
+    state["inner"] = broken
+    result = tools_tip.build(ctx, "Test tip", {}, {}, {}, folder="tip", offset={"inward_mm": 1.0})
+    assert "not published" in result["offset"]["refused"]
+    assert "outer bundle was published" in result["offset"]["refused"]
+    assert result["folder"] == "tip"
+    # that failure retired the earlier inner bundle; publish it again, edit one curve, claim one for a project
+    state["inner"] = files
+    tools_tip.build(ctx, "Test tip", {}, {}, {}, folder="tip", offset={"inward_mm": 1.0})
+    plan = json.loads(files["boundary-plan.json"])
+    edited, owned = list(plan["files"].values())[:2]
+    (folder / edited).write_bytes(b"edited by hand")
+    part = folder / "part.SLDPRT"
+    part.write_bytes(b"")
+    sidecar = store.Sidecar(exports=[store.ExportRecord(
+        export_id="exp-1", name_index=1, stem="x", source="x.csv", settings={},
+        curves=[store.CurveRecord(role="airfoil", file=str(folder / owned), feature="unrelated")])])
+    store.save(store.sidecar_path(str(part)), sidecar)
+    state["inner"] = None
+    refused = tools_tip.build(ctx, "Test tip", {}, {}, {}, folder="tip", offset={"inward_mm": 2.0},
+                              project=str(part))
+    left = {p.name for p in folder.iterdir()}
+    assert edited in left and owned in left and build.MANIFEST not in left
+    assert edited not in refused["offset"]["retired_inner_files"]
+    assert (folder / edited).read_bytes() == b"edited by hand"
+
+
+def test_closing_fractions_keep_the_ends_and_the_tip():
+    for f_tip, f_here in ((0.5, 0.5), (0.52, 0.47), (0.3, 0.6)):
+        assert inner._closing_fraction(0.0, f_tip, f_here) == 0.0
+        assert inner._closing_fraction(1.0, f_tip, f_here) == pytest.approx(1.0)
+        assert inner._closing_fraction(f_tip, f_tip, f_here) == pytest.approx(f_here)
+        fs = [inner._closing_fraction(f, f_tip, f_here) for f in np.linspace(0, 1, 21)]
+        assert np.all(np.diff(fs) > 0)
+    assert inner._closing_fraction(0.25, 0.5, 0.5) == 0.25        # the last section itself is unchanged

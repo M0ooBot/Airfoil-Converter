@@ -31,9 +31,11 @@ import numpy as np
 from .guides import to_direction, to_part
 
 # SolidWorks built a blunt cap only with a strip of at least this fraction of the attachment chord (Wing Builder
-# flared wing, "Why 0.6 mm"). Blunt inner trailing edges are refused here whatever their strip; the message says how
-# the strip compares.
+# flared wing, "Why 0.6 mm"): a blunt inner body whose strip at the cap attachment is narrower is refused.
 STRIP_MIN_FRACTION = 0.006
+# An offset point is used only if, moved d along the normal of its foot, it lands within this of its plane (the
+# foot's spanwise solve converged, not stopped at the end of the skin).
+PLANE_MISS_LIMIT_MM = 1e-6
 
 
 # ---------------------------------------------------------------- batched natural cubic splines
@@ -689,6 +691,7 @@ def inner_section(patch, plane, d, start, skin, samples=None, valid_tolerance=VA
         xy = np.vstack([e["xy"][::-1] if r else e["xy"] for _, e, r in parts])
         pts = np.vstack([e["point"][::-1] if r else e["point"] for _, e, r in parts])
         where = [(side, q) for side, e, r in parts for q in (e["q"][::-1] if r else e["q"])]
+        chain.miss = np.concatenate([e["miss"][::-1] if r else e["miss"] for _, e, r in parts])
         return xy, pts, where
 
     own = (OuterSkin.WING_UPPER, OuterSkin.WING_LOWER, OuterSkin.WING_STRIP) if isinstance(patch, WingPatch) \
@@ -790,6 +793,10 @@ def inner_section(patch, plane, d, start, skin, samples=None, valid_tolerance=VA
         raise OffsetRefusal("The trimmed inner section does not close; the offsets cross in a way this cannot "
                             f"chain (pieces {spans}, crossings {sorted(nodes.items())}, walk {order})")
     idx = np.concatenate([np.arange(lo, hi) % n for lo, hi in order])
+    plane_miss = float(chain.miss[idx].max())
+    if plane_miss > PLANE_MISS_LIMIT_MM:
+        raise OffsetRefusal(f"An inner section's offset points miss their plane by up to {plane_miss:.3g} mm (limit "
+                            f"{PLANE_MISS_LIMIT_MM:g} mm): their feet ran off the end of the skin model")
     side = np.array([where[i][0] for i in idx])
     loop2, loop3 = xy[idx], pts3[idx]
     jumps = {int(np.flatnonzero(idx == (nodes[hi % n] if cuts else 0))[0]) for lo, hi in order if hi % n in nodes}
@@ -839,7 +846,7 @@ def inner_section(patch, plane, d, start, skin, samples=None, valid_tolerance=VA
         corner["side"] = ("strip" if 2 in corner["skins"] else "upper" if corner["skins"] == [0]
                           else "lower" if corner["skins"] == [1] else "upper/lower")
     corners = [c for c in corners if c["at"] < len(outline2)]
-    misses = max(float(e["miss"].max()) for e in ev)
+    misses = plane_miss
     return {
         "blunt": blunt,
         "outline": outline2,
@@ -854,11 +861,6 @@ def inner_section(patch, plane, d, start, skin, samples=None, valid_tolerance=VA
 
 
 # ---------------------------------------------------------------- the whole inner body
-# End sections follow the inner body's closing end down to this chord (a section's guide points 1 % of the chord
-# apart must stay MIN_STEP apart), each this fraction of the last one's chord, at most END_SECTIONS of them.
-END_CHORD_MIN_MM = 1.5
-END_CHORD_RATIO = 0.6
-END_SECTIONS = 8
 # The tip plane is found to this span tolerance.
 TIP_TOLERANCE_MM = 1e-7
 
@@ -886,7 +888,7 @@ def _lens(cap, skin, d, s, window, samples=201):
         x, y = mine["xy"][:, 0], mine["xy"][:, 1]
         inside = (x >= ox[0]) & (x <= ox[-1])
         level = np.interp(x, ox, oy)
-        above = inside & ((y > level) if mine is upper else (y < level))
+        above = inside & ((y > level) if mine is upper else (y < level)) & (mine["miss"] <= PLANE_MISS_LIMIT_MM)
         found.append(np.flatnonzero(above))
     picks = np.unique(np.concatenate(found))
     if not len(picks):

@@ -12,6 +12,7 @@ foremost point), with a point of its own at every guide's chord fraction, as the
 
 from __future__ import annotations
 
+import json
 import math
 import platform
 
@@ -36,13 +37,10 @@ OFFSET_FORMAT = "airfoil-converter-tip-offset-report"
 WALL_LIMIT_MM = 0.005
 # A drawn point this close to a corner the trimming left is in its trim zone, where the wall may run thick.
 TRIM_ZONE_MM = 0.25
-# A section is added halfway between two whose blend strays more than this fraction of d off the wall, or thinner
-# than d - WALL_LIMIT_MM (wing_offset.REFINE_TOL), unless they stand closer than REFINE_MIN_GAP_MM.
-REFINE_TOL = 0.02
+# A section is added halfway between two whose blend strays more than WALL_LIMIT_MM off the wall, thick or thin
+# (wing_offset refines the same way at its own tolerance), unless they stand closer than REFINE_MIN_GAP_MM.
 REFINE_MIN_GAP_MM = 0.5
-REFINE_PASSES = 6
-# A nose crease within this of a section's foremost point is where the section is cut.
-CUT_RADIUS_MM = 0.25
+REFINE_PASSES = 12
 # Samples per interval between guide points on each half, for the drawn model between sections; the interval
 # from the cut to the first guide, round the nose, gets MODEL_NOSE_SAMPLES crowded toward the cut.
 MODEL_SAMPLES = 8
@@ -53,8 +51,26 @@ DRAWN_SAMPLES = 4
 LAST_STEP_MM = 0.012
 # A corner the trimming leaves that turns less than this is recorded with the section but not as a crease.
 CREASE_MIN_DEG = 1.0
-# Approach rows stop once the closing section is this short.
+# Approach rows stop once the closing section is this short; each closing section's span gap to the tip is this
+# ratio squared of the one before (its chord about this ratio of the one before).
 APPROACH_CHORD_MIN_MM = 0.02
+APPROACH_RATIO = 0.8
+# Sections past the last one this far (in span) before the inner tip are left to the approach rows: their guide
+# points sit at fixed fractions of sections whose middles drift onto the tip, and swing the guides about there.
+APPROACH_SPAN_MM = 1.0
+# Once a blunt body's strip has closed, its corner guides run this fraction of the chord forward of the edge.
+TE_CLOSED_FRACTION = 1e-3
+# Guide arrival: the largest turn between successive segments of a guide within ARRIVAL_ZONE_MM of the tip, at
+# most ARRIVAL_TURN_LIMIT_DEG or the outer bundle's own largest (r1b's outer guides turn up to 15.4 deg there).
+ARRIVAL_ZONE_MM = 1.0
+ARRIVAL_TURN_LIMIT_DEG = 10.0
+# The end correction of a gated pair's guides moves their last approach row at most this far (the outer's
+# TipSettings.end_move_mm default).
+END_MOVE_MM = 5e-4
+# The gated upper/lower reflection pair stands at least this fraction of the chord from the tip.
+REFLECTION_MIN_OFFSET = 0.1
+# Rows of two different guides (the tip apart) must stand at least this far apart.
+GUIDE_SEPARATION_MM = 1e-7
 NOTES = (
     "The inner sections are the outer bundle's sections offset by the true 3D distance d to the outer skin model "
     "(wing: sections and dense guides as drawn; cap: the cap law) and trimmed where the offsets cross.",
@@ -116,15 +132,18 @@ def _fraction_points(half, nose, axis, chord, fractions):
     return found, knots
 
 
-def draw_section(section, upper_fractions, lower_fractions):
-    """The curves to write for one inner section, and the guide points on them.
+def _section_frame(section):
+    """Where a section is cut and its chord frame.
 
-    Cut at the nose crease nearest the foremost point (within CUT_RADIUS_MM), else at the foremost point (the
-    point of the drawn outline furthest from the trailing-edge middle, as split_profile finds a nose); a point at
-    every guide's chord fraction; thinned to MIN_STEP, keeping the ends, the cut, the guide points and any corner
-    clear of them.
+    The cut is where the outline passes from the upper skin's offset to the lower skin's: the offset of the outer
+    section's own nose (the outer leading-edge guide) while that point survives the trimming, else the crease where
+    the trimmed upper and lower offsets meet. Both move smoothly along the span, and one becomes the other exactly
+    when a crease swallows the offset nose, so the leading-edge guide never jumps (a cut at the crease nearest the
+    foremost point jumped to it where a crease was born beside the nose). The chord runs from the cut to the
+    trailing-edge middle; the foremost point (furthest from it, as split_profile finds a nose) is reported.
     """
     P = np.asarray(section["points"], float)
+    skins = np.asarray(section["skins"])
     corners = [dict(c) for c in section["corners"]]
     # points closer than a micrometre (the crossing refinement leaves some) make the splines below ill-conditioned
     keep = np.r_[True, np.linalg.norm(np.diff(P, axis=0), axis=1) > 1e-6]
@@ -134,7 +153,7 @@ def draw_section(section, upper_fractions, lower_fractions):
     index = np.cumsum(keep) - 1
     for c in corners:
         c["at"] = int(index[min(c["at"], len(P) - 1)])
-    P = P[keep]
+    P, skins = P[keep], skins[keep]
     plane = section["plane"]
     blunt = bool(section["blunt"])
     te_mid = 0.5 * (P[0] + P[-1])
@@ -149,30 +168,59 @@ def draw_section(section, upper_fractions, lower_fractions):
             hi = b
         else:
             lo = a
-    t_far = 0.5 * (lo + hi)
-    foremost = curve(t_far)
-    noses = [c for c in corners if c["where"] == "nose"]
-    near = min(noses, key=lambda c: np.linalg.norm(P[c["at"]] - foremost)) if noses else None
-    if near is not None and np.linalg.norm(P[near["at"]] - foremost) <= CUT_RADIUS_MM:
-        cut, how = near["at"], "crease"
+    foremost = curve(0.5 * (lo + hi))
+    first_lower = int(np.flatnonzero(skins == 1)[0])
+    meeting = [c for c in corners if c["where"] == "nose" and c["skins"] == [0, 1]]
+    if meeting:
+        cut, how = min(meeting, key=lambda c: abs(c["at"] - first_lower))["at"], "crease"
     else:
-        # A smooth nose: cut at the foremost point, with points of the whole outline's curve crowded round it, so
-        # each half's natural end (no curvature) does not flatten the nose (offset points along a round nose can
+        # The offset nose: a smooth point, so cut there with points of the whole outline's curve crowded round it,
+        # so each half's natural end (no curvature) does not flatten the nose (offset points along a round nose can
         # stand a tenth of a millimetre apart).
-        i = int(np.searchsorted(knots, t_far) - 1)
+        at = first_lower - 1
+        t_cut = knots[at]
+        i = at
         lo, hi = knots[max(i - 2, 0)], knots[min(i + 3, len(knots) - 1)]
-        near = np.geomspace(g.MIN_STEP, max(t_far - lo, hi - t_far, 2 * g.MIN_STEP), 12)
-        extra = np.r_[t_far - near[t_far - near > lo], t_far, t_far + near[t_far + near < hi]]
+        near = np.geomspace(g.MIN_STEP, max(t_cut - lo, hi - t_cut, 2 * g.MIN_STEP), 12)
+        extra = np.r_[t_cut - near[t_cut - near > lo], t_cut, t_cut + near[t_cut + near < hi]]
         params = np.unique(np.r_[knots, extra])
         P = curve(params)
-        cut = int(np.argmin(np.abs(params - t_far)))
+        cut = int(np.argmin(np.abs(params - t_cut)))
         for c in corners:
             c["at"] = int(np.argmin(np.abs(params - knots[c["at"]])))
-        how = "foremost"
+        how = "offset nose"
     nose = P[cut]
     axis = te_mid - nose
     chord = float(np.linalg.norm(axis))
-    axis = axis / chord
+    return {"P": P, "cut": cut, "how": how, "foremost": foremost, "nose": nose, "axis": axis / chord,
+            "chord": chord, "corners": corners, "plane": plane, "blunt": blunt}
+
+
+def _lens_points(section, requests):
+    """Points of a section at arbitrary chord fractions, keyed: requests maps key to (side, fraction)."""
+    frame = _section_frame(section)
+    P, cut = frame["P"], frame["cut"]
+    out = {}
+    for side in ("upper", "lower"):
+        wanted = {key: f for key, (s, f) in requests.items() if s == side}
+        if not wanted:
+            continue
+        half = P[:cut + 1][::-1] if side == "upper" else P[cut:]
+        found, _ = _fraction_points(half, frame["nose"], frame["axis"], frame["chord"], sorted(set(wanted.values())))
+        for key, f in wanted.items():
+            out[key] = found[f][1]
+    return out, frame
+
+
+def draw_section(section, upper_fractions, lower_fractions):
+    """The curves to write for one inner section, and the guide points on them.
+
+    Cut as _section_frame says; a point at every guide's chord fraction; thinned to MIN_STEP, keeping the ends,
+    the cut, the guide points and any corner clear of them.
+    """
+    frame = _section_frame(section)
+    P, cut, how, foremost, nose, axis, chord, corners, plane, blunt = (frame[k] for k in (
+        "P", "cut", "how", "foremost", "nose", "axis", "chord", "corners", "plane", "blunt"))
     halves, guides, anchors = {}, {}, {}
     corner_at = {c["at"] for c in corners}
     for side, fractions in (("upper", upper_fractions), ("lower", lower_fractions)):
@@ -319,48 +367,42 @@ def _interpolated_plane(first, second, cap):
     return offset.cap_plane(cap, s), "cap", s
 
 
-def _end_sections(geometry, d, model):
-    """Sections after the last outer one that holds an inner section, following the closing end down to
-    offset.END_CHORD_MIN_MM, each END_CHORD_RATIO of the chord before."""
-    wing, cap, skin = model
-    sections = geometry["sections"]
-    tip = geometry["tip"]
-    last = sections[-1]
-    s_in = last["cap_s_mm"]
-    chord = offset.section_chord(last["outline"])
-    gap = tip["s_mm"] - s_in
-    target, added = chord * offset.END_CHORD_RATIO, []
-    while target >= offset.END_CHORD_MIN_MM and len(added) < offset.END_SECTIONS:
-        s = tip["s_mm"] - gap * (target / chord) ** 2
-        plane = offset.cap_plane(cap, s)
-        result = offset.inner_section(cap, plane, d, s, skin)
-        if result is None or result["blunt"] != last["blunt"] or (
-                result["blunt"] and result["strip_mm"] < offset.STRIP_END_MM):
-            break
-        got = offset.section_chord(result["outline"])
-        if got < offset.END_CHORD_MIN_MM:
-            break
-        added.append({"kind": "end", "station": None, "cap_s_mm": s, "plane": plane, "start": s, **result})
-        target = got * offset.END_CHORD_RATIO
-    return added
+def _closing_fraction(f, f_tip, f_here):
+    """A guide's fraction on a closing section: it keeps its place between the nose and the tip (or the tip and
+    the tail) in proportion, f_tip being the tip's fraction on the last section and f_here on this one."""
+    if f <= f_tip:
+        return f_here * f / f_tip
+    return f_here + (1.0 - f_here) * (f - f_tip) / (1.0 - f_tip)
 
 
-def _approach(geometry, d, model, drawn_last, guide_keys):
-    """Guide rows past the last section, on the closing inner body's own sections: each guide at its chord
-    fraction, until the next would land within LAST_STEP_MM of the tip; rows closer than MIN_STEP dropped."""
+def _approach(geometry, d, model, drawn_last, names):
+    """Guide rows past the last section, on the closing inner body's own sections, as the outer guides approach
+    their tip through the cap law.
+
+    The closing sections shrink round the tip. Each guide keeps its chord position relative to the tip: a guide
+    at fraction f, the tip at f* on the last section and at f' on a closing one, takes f' f / f* there when it
+    lies nose-side of the tip (f' + (1 - f')(f - f*) / (1 - f*) tail-side), so its distance from the tip shrinks
+    with the section and it closes on the tip along a smooth curve; guides at a fixed fraction would swing past
+    the tip and back as the sections' middles drift onto it. The leading-edge cut and the trailing edge
+    stay the ends; a blunt body's trailing-edge corners take rows only while the strip is at least MIN_STEP wide
+    (then they run on to the tip apart). A row is dropped within MIN_STEP of the guide's last row, and a guide
+    stops within LAST_STEP_MM of the tip.
+    """
     wing, cap, skin = model
     last = geometry["sections"][-1]
-    tip = geometry["tip"]["xyz_mm"]
+    tip = np.asarray(geometry["tip"]["xyz_mm"], float)
     s_last, s_tip = last["cap_s_mm"], geometry["tip"]["s_mm"]
-    rows = {key: [] for key in guide_keys}
-    previous = {key: drawn_last["guides"][key] for key in guide_keys}
-    done = set()
+    f_tip = float((tip - drawn_last["nose"]) @ drawn_last["axis"] / drawn_last["chord_mm"])
+    rows = {key: [] for key in names}
+    used = {key: [] for key in names}
+    previous = {key: drawn_last["guides"][key] for key in names}
+    done, planes = set(), []
     windows = last["q_range"]
-    weights = [2 / 3, 1 / 3]
-    while weights[-1] > 1e-6:
-        weights.append(weights[-1] / 2)
-    planes = []
-    for w in weights:
+    w = 1.0
+    while True:
+        w *= APPROACH_RATIO
+        if w < 1e-6:
+            break
         s = s_tip - (s_tip - s_last) * w * w
         pad = [0.05 * (hi - lo) + 1e-6 for lo, hi in windows]
         samples = [np.linspace(max(lo - p, 0.0), min(hi + p, 1.0), 241) for (lo, hi), p in zip(windows, pad)]
@@ -369,26 +411,44 @@ def _approach(geometry, d, model, drawn_last, guide_keys):
         if result is None or len(result["points"]) < 8:
             break
         windows = result["q_range"]
+        section = {**result, "plane": plane}
+        frame = _section_frame(section)
+        f_here = float((tip - frame["nose"]) @ frame["axis"] / frame["chord"])
+        requests = {}
+        for key in names:
+            if isinstance(key, tuple):
+                requests[key] = (key[0], _closing_fraction(key[1], f_tip, f_here))
+        if last["blunt"] and not (result["blunt"] and result["strip_mm"] >= g.MIN_STEP):
+            # the strip has closed: the corners' guides run on just forward of the edge, each on its own skin
+            f = _closing_fraction(1.0 - TE_CLOSED_FRACTION, f_tip, f_here)
+            requests["te_upper"], requests["te_lower"] = ("upper", f), ("lower", f)
         try:
-            drawn = draw_section({**result, "plane": plane}, *geometry["fractions"])
+            points, frame = _lens_points(section, requests)
         except (offset.OffsetRefusal, ValueError):
-            break                          # a closing section too small to place every guide point on
-        if not result["blunt"]:           # a blunt body's last sections close to a point: both corners there
-            drawn["guides"]["te_upper"] = drawn["guides"]["te_lower"] = drawn["guides"]["te"]
-        planes.append({"cap_s_mm": s, "chord_mm": drawn["chord_mm"]})
-        for key in guide_keys:
-            if key in done:
+            break                          # a closing section too small to place the points on
+        P = frame["P"]
+        points["le"] = frame["nose"]
+        if result["blunt"] and result["strip_mm"] >= g.MIN_STEP:
+            points["te_upper"], points["te_lower"] = P[0], P[-1]
+        elif not last["blunt"]:
+            points["te"] = P[0]
+        planes.append({"cap_s_mm": s, "chord_mm": frame["chord"], "tip_fraction": f_here,
+                       "strip_mm": result["strip_mm"]})
+        for key, point in points.items():
+            if key not in rows or key in done:
                 continue
-            point = drawn["guides"][key]
+            point = point - ((point - plane.origin) @ plane.n) * plane.n
             if np.linalg.norm(point - tip) < LAST_STEP_MM:
                 done.add(key)
                 continue
             if np.linalg.norm(point - previous[key]) >= g.MIN_STEP:
                 rows[key].append(point)
+                used[key].append([len(planes) - 1, requests[key][1] if key in requests else None])
                 previous[key] = point
-        if drawn["chord_mm"] < APPROACH_CHORD_MIN_MM or len(done) == len(guide_keys):
+        if frame["chord"] < APPROACH_CHORD_MIN_MM or len(done) == len(names):
             break
-    return rows, planes
+    geometry["approach_rows_used"] = used
+    return rows, planes, f_tip
 
 
 def _guide_layout(stem, fractions, tip_fractions, blunt):
@@ -413,31 +473,137 @@ def _arrival(points):
     return v / np.linalg.norm(v)
 
 
-def _tangent_pairs(stem, guide_rows, names, upper, tip_fraction, blunt):
-    """The inner tip's tangent pairs, from the inner guides (see the Progress log for the choice)."""
+def _tangent_pairs(guide_rows, names, axis, tip, blunt, span, approach_rows, tip_fraction):
+    """The inner tip's tangent pairs, from the inner guides' own geometry, end-corrected and checked.
+
+    The inner body closes on a ridge: its closing sections shrink along their own chord line onto the tip, the
+    leading-edge cut moving aft and the trailing edge forward. Guides that reach the tip from the two ends of that
+    line are meant to meet it from opposite sides; guides from near the tip's own chord position arrive across the
+    ridge from the two skins and are not. So, for any inner body: gated, (le, te) (te_upper when blunt), the two
+    ends; gated, an upper and a lower guide that are point reflections of each other through the tip: the closing
+    sections are lenses symmetric about their middle, which closes onto the tip, so an upper guide at chord
+    offset -u from the tip and a lower guide at +u arrive from opposite sides (the pair with the least mismatch
+    |f_upper + f_lower - 2 f*|, both at least REFLECTION_MIN_OFFSET of the chord from the tip, f* the tip's
+    fraction; ties go to the pair further from the tip); measured only, the upper and lower guides arriving
+    nearest the tip's chord position.
+
+    Each gated pair's guides get the outer guides' end correction (guides.end_correction): the last approach row
+    is moved, by at most END_MOVE_MM, so the natural cubic SolidWorks draws arrives square to the span along the
+    pair's common direction. The pair is then checked against swcom.GUIDE_TANGENT_LIMIT_DEG.
+    """
+    from ..swcom import GUIDE_TANGENT_LIMIT_DEG
+    from .guides import end_correction
+
     arrive = {key: _arrival(rows) for key, rows in guide_rows.items()}
+    along = {key: float((rows[-2] - tip) @ axis) for key, rows in guide_rows.items()}
+    upper = [k for k in names if isinstance(k, tuple) and k[0] == "upper"]
+    lower = [k for k in names if isinstance(k, tuple) and k[0] == "lower"]
+    candidates = [(abs(u[1] + l[1] - 2 * tip_fraction), -abs(u[1] - tip_fraction), u, l)
+                  for u in upper for l in lower
+                  if min(abs(u[1] - tip_fraction), abs(l[1] - tip_fraction)) >= REFLECTION_MIN_OFFSET
+                  and (u[1] - tip_fraction) * (l[1] - tip_fraction) < 0]
+    if not candidates:
+        raise offset.OffsetRefusal("No upper and lower inner guides stand on opposite sides of the tip")
+    _, _, reflect_upper, reflect_lower = min(candidates)
     te = "te_upper" if blunt else "te"
-    nearest = min(upper, key=lambda f: abs(f - tip_fraction))
-    lower_key = ("lower", nearest) if ("lower", nearest) in names else min(
-        (k for k in names if isinstance(k, tuple) and k[0] == "lower"), key=lambda k: abs(k[1] - tip_fraction))
-    # The inner body closes on a ridge: its last sections shrink along their own chord line, the nose end moving
-    # aft and the tail end forward, so guides from the two ends of that line run into the tip from opposite sides
-    # along the ridge. Guides near the tip's own chord fraction arrive across it instead, from the upper or lower
-    # skin, so no pair of them is meant to be tangent-continuous through the tip.
-    chosen = [("le", te, True,
-               "the leading-edge cut and the trailing edge: the two ends of the closing ridge, opposite"),
-              (("upper", upper[0]), ("upper", upper[-1]), True,
-               "the upper guides nearest the two ends of the ridge, opposite along it"),
-              (("upper", nearest), lower_key, False,
-               "the upper and lower guides nearest the tip's chord fraction arrive across the ridge from the two "
-               "skins, not opposite; measured only")]
+    near_upper = min(upper, key=lambda k: abs(along[k]))
+    near_lower = min(lower, key=lambda k: abs(along[k]))
+    chosen = [("le", te, True, "the leading-edge cut and the trailing edge: the two ends of the closing ridge"),
+              (reflect_upper, reflect_lower, True,
+               "an upper and a lower guide that are point reflections of each other through the tip"),
+              (near_upper, near_lower, False,
+               "the upper and lower guides arriving nearest the tip's chord position, across the ridge from the two "
+               "skins; not meant to be opposite, measured only")]
     pairs, readings = [], []
     for first, second, gated, why in chosen:
+        before = offset._angle(arrive[first], -arrive[second])
+        moves = {}
+        if gated:
+            direction = arrive[first] - arrive[second]
+            direction = direction - (direction @ span) * span
+            direction /= np.linalg.norm(direction)
+            for key, target in ((first, direction), (second, -direction)):
+                if not approach_rows.get(key):
+                    raise offset.OffsetRefusal(f"Guide {names[key][0]} has no approach row to end-correct")
+                rows = guide_rows[key]
+                try:
+                    corrected, span_move, plane_move, _, _ = end_correction(rows, span, target, END_MOVE_MM)
+                except ValueError as error:
+                    raise offset.OffsetRefusal(f"Guide {names[key][0]}: {error}") from error
+                rows[-2] = corrected
+                moves[names[key][0]] = math.hypot(span_move, plane_move)
+            arrive[first], arrive[second] = _arrival(guide_rows[first]), _arrival(guide_rows[second])
         angle = offset._angle(arrive[first], -arrive[second])
         pairs.append({"first": names[first][0], "second": names[second][0], "gated": gated})
         readings.append({"first": names[first][0], "second": names[second][0], "gated": gated,
-                         "off_opposite_deg": angle, "why": why})
+                         "off_opposite_deg": angle, "before_correction_deg": before, "end_moves_mm": moves,
+                         "limit_deg": GUIDE_TANGENT_LIMIT_DEG if gated else None,
+                         "passes": angle <= GUIDE_TANGENT_LIMIT_DEG if gated else None, "why": why})
     return pairs, readings
+
+
+def _turns(rows):
+    seg = np.diff(rows, axis=0)
+    unit = seg / np.linalg.norm(seg, axis=1)[:, None]
+    return np.degrees(np.arccos(np.clip((unit[1:] * unit[:-1]).sum(1), -1.0, 1.0)))   # at rows 1 .. n-2
+
+
+def _truncate_arrival(guide_points, approach, used, names, limit):
+    """Drop a guide's last approach rows while it turns more than limit at the last one, into the tip.
+
+    A guide arriving near the tip's own chord position bends, in the last hundredths of a millimetre, from running
+    along the span to running along the chord, closer than its rows can stand apart (MIN_STEP); its last row then
+    turns sharply into the tip. Without that row the last segment runs straight to the tip from the row before,
+    a few hundredths of a millimetre, across the inside of the bend (the drawn-guide wall reading measures how
+    far). Returns the rows dropped per guide."""
+    dropped = {}
+    for key in names:
+        rows = guide_points[key]
+        while approach[key] and len(rows) >= 3 and _turns(rows[-3:])[0] > limit:
+            rows = np.delete(rows, -2, axis=0)
+            approach[key].pop()
+            used[key].pop()
+            dropped[names[key][0]] = dropped.get(names[key][0], 0) + 1
+        guide_points[key] = rows
+    return dropped
+
+
+def guide_arrival(curves, span, zone=ARRIVAL_ZONE_MM):
+    """How guides arrive at their tip: per guide, the largest turn between successive segments with a vertex
+    within zone mm of the tip, the last segment's length and its angle off the span."""
+    out = {}
+    for name, rows in curves.items():
+        rows = np.asarray(rows, float)
+        seg = np.diff(rows, axis=0)
+        unit = seg / np.linalg.norm(seg, axis=1)[:, None]
+        turns = np.degrees(np.arccos(np.clip((unit[1:] * unit[:-1]).sum(1), -1.0, 1.0)))
+        near = np.linalg.norm(rows[1:-1] - rows[-1], axis=1) <= zone
+        last = seg[-1]
+        out[name] = {"max_turn_deg": float(turns[near].max()) if near.any() else 0.0,
+                     "last_segment_mm": float(np.linalg.norm(last)),
+                     "last_off_span_deg": math.degrees(math.acos(min(1.0, abs(last @ span) / np.linalg.norm(last))))}
+    worst = max(out, key=lambda n: out[n]["max_turn_deg"])
+    return {"per_guide": out, "worst_guide": worst, "max_turn_deg": out[worst]["max_turn_deg"], "zone_mm": zone}
+
+
+def guide_separation(curves):
+    """The least distance between rows of two different guides, their common tip row apart."""
+    from scipy.spatial import cKDTree
+
+    names = list(curves)
+    points = np.vstack([np.asarray(curves[n], float)[:-1] for n in names])
+    owner = np.concatenate([np.full(len(curves[n]) - 1, i) for i, n in enumerate(names)])
+    tree = cKDTree(points)
+    _, near = tree.query(points, k=min(40, len(points)))
+    best = (math.inf, None, None)
+    for i, row in enumerate(near):
+        for j in row[1:]:
+            if owner[j] != owner[i]:
+                gap = float(np.linalg.norm(points[i] - points[j]))
+                if gap < best[0]:
+                    best = (gap, names[owner[i]], names[owner[j]])
+                break
+    return {"min_mm": best[0], "guides": [best[1], best[2]]}
 
 
 def _rows(data):
@@ -538,13 +704,13 @@ def _readings(geometry, sections, drawn, guide_points, d, model_in, note):
     gpoints = np.vstack(gpoints)
     gwall = skin.distance(gpoints)["distance"]
     guide_wall = {**_stats(gwall, lambda i: {"guide": gname[i], "xyz_mm": gpoints[i].tolist()}),
-                  "passes": bool(gwall.min() >= d - WALL_LIMIT_MM)}
+                  "passes": bool(np.abs(gwall - d).max() <= WALL_LIMIT_MM)}
     note("wall on the drawn guides")
     mids, gap_of, row_of = model_in.mid_gaps()
     between = skin.distance(mids)["distance"]
     between_wall = {**_stats(between, lambda i: {"between_sections": [int(gap_of[i]) + 1, int(gap_of[i]) + 2],
                                                  **_section_tag(sections, int(gap_of[i])), "row": int(row_of[i])}),
-                    "passes": bool(between.min() >= d - WALL_LIMIT_MM),
+                    "passes": bool(np.abs(between - d).max() <= WALL_LIMIT_MM),
                     "model": "drawn sections resampled between their guide points, dense guides between sections"}
     note("wall between the sections")
     wing, cap = geometry["wing"], geometry["cap"]
@@ -574,15 +740,15 @@ def _readings(geometry, sections, drawn, guide_points, d, model_in, note):
 
 
 def _refine(geometry, sections, drawn, d, model, fractions, note):
-    """Add a section halfway between two whose drawn blend strays from the wall (REFINE_TOL of d, or thinner than
-    d - WALL_LIMIT_MM), as wing_offset refines; the gaps it splits are returned."""
+    """Add a section halfway between two whose drawn blend strays from the wall by more than WALL_LIMIT_MM, as
+    wing_offset refines; the gaps it splits are returned."""
     wing, cap, skin = model
     split = []
     for _ in range(REFINE_PASSES):
         model_in = InnerModel(drawn)
         mids, gap_of, _ = model_in.mid_gaps()
         wall = skin.distance(mids)["distance"]
-        bad = sorted({int(k) for k in gap_of[(np.abs(wall - d) > REFINE_TOL * d) | (wall < d - WALL_LIMIT_MM)]})
+        bad = sorted({int(k) for k in gap_of[np.abs(wall - d) > WALL_LIMIT_MM]})
         added = 0
         for k in reversed(bad):
             first, second = sections[k], sections[k + 1]
@@ -604,6 +770,18 @@ def _refine(geometry, sections, drawn, d, model, fractions, note):
         if not added:
             break
     return split
+
+
+def _closing(sections, drawn, dropped, s_tip):
+    """Leave the last APPROACH_SPAN_MM before the inner tip to the approach rows (the first cap section stays)."""
+    caps = [n for n, s in enumerate(sections) if s["kind"] != "wing"]
+    late = [n for n in caps[1:] if s_tip - sections[n]["cap_s_mm"] < APPROACH_SPAN_MM]
+    for n in reversed(late):
+        s = sections.pop(n)
+        drawn.pop(n)
+        dropped.append({"station": s["station"], "kind": s["kind"], "cap_s_mm": s["cap_s_mm"],
+                        "reason": f"within {APPROACH_SPAN_MM} mm of the inner tip: the closing end is followed by "
+                                  "the approach rows"})
 
 
 def _spaced(sections, drawn, dropped, tip):
@@ -639,7 +817,6 @@ def model_agreement(outer_build, outer_files, wing_count, wing_patch):
     curves = [c for c in outer_build.curves if c.role == export.ROLE_SECTION][:wing_count]
     for k, curve in enumerate(curves):
         rows = _rows(outer_files[curve.filename])
-        te = outer_files.get(curve.feature + "_te.sldcrv")
         drawn = _dense(rows, 16)
         model = _dense(wing_patch.surface.points[k], 64)
         gap = cKDTree(model).query(drawn)[0]
@@ -648,6 +825,37 @@ def model_agreement(outer_build, outer_files, wing_count, wing_patch):
             "limit_mm": 1e-3, "passes": max(worst) <= 1e-3,
             "note": "the drawn outer wing sections (natural cubic through the written rows) against the model's "
                     "(through every placed point, before thinning)"}
+
+
+def gate_failures(readings, pair_readings, arrival, arrival_limit, separation, checks, d):
+    """Every gate the inner bundle fails, as sentences; an empty list is a ready bundle."""
+    failures = []
+    if readings["touches_or_crosses"]:
+        failures.append(f"the inner body touches or crosses the outer skin (least wall "
+                        f"{readings['least_wall_mm']:.6g} mm)")
+    for key in ("drawn_sections", "drawn_guides", "between_sections"):
+        if not readings[key]["passes"]:
+            failures.append(f"{key.replace('_', ' ')}: wall {readings[key]['min_mm']:.6f} (at "
+                            f"{readings[key]['min_at']}) to {readings[key]['max_mm']:.6f} mm against {d:g} +/- "
+                            f"{WALL_LIMIT_MM} mm")
+    if not readings["from_outer"]["passes"]:
+        failures.append("from the outer skin: wall " + ", ".join(
+            f"{part} {readings['from_outer'][part]['min_mm']:.6f} mm at {readings['from_outer'][part]['min_at']}"
+            for part in ("wing", "cap")) + f" against at least {d - WALL_LIMIT_MM:g} mm")
+    for reading in pair_readings:
+        if reading["gated"] and not reading["passes"]:
+            failures.append(f"tangent pair {reading['first']} / {reading['second']} meets the tip "
+                            f"{reading['off_opposite_deg']:.4f} deg off opposite (limit {reading['limit_deg']} deg)")
+    if arrival["max_turn_deg"] > arrival_limit:
+        failures.append(f"guide {arrival['worst_guide']} turns {arrival['max_turn_deg']:.2f} deg within "
+                        f"{ARRIVAL_ZONE_MM} mm of the tip (limit {arrival_limit:.2f} deg: "
+                        f"{ARRIVAL_TURN_LIMIT_DEG} deg, or the outer guides' own most)")
+    if separation["min_mm"] < GUIDE_SEPARATION_MM:
+        failures.append(f"guides {separation['guides']} share a row ({separation['min_mm']:.3g} mm apart)")
+    if not checks["passes"]:
+        failures.append("written curves: " + ", ".join(
+            f"{k} ({v.get('worst', v.get('misses', v))})" for k, v in checks["gates"].items() if not v["passes"]))
+    return failures
 
 
 def _station_record(section):
@@ -674,15 +882,14 @@ def build_inner(context, outer_files, d, *, progress=None):
     tip_fractions = list(schedule["tip_fractions"])
     upper, lower, names = _guide_layout(stem, fractions, tip_fractions, blunt)
     geometry["fractions"] = (upper, lower)
-    sections = geometry["sections"] + _end_sections(geometry, d, model)
-    geometry["sections"] = sections
-    note("end sections")
+    sections = geometry["sections"]
     drawn = [draw_section(section, upper, lower) for section in sections]
     tip_at = np.asarray(geometry["tip"]["xyz_mm"], float)
+    _closing(sections, drawn, geometry["dropped"], geometry["tip"]["s_mm"])
     _spaced(sections, drawn, geometry["dropped"], tip_at)
     refined = _refine(geometry, sections, drawn, d, model, (upper, lower), note)
     _spaced(sections, drawn, geometry["dropped"], tip_at)
-    approach, approach_planes = _approach(geometry, d, model, drawn[-1], list(names))
+    approach, approach_planes, tip_fraction = _approach(geometry, d, model, drawn[-1], list(names))
     note("approach rows")
     tip3 = np.asarray(geometry["tip"]["xyz_mm"], float)
     tip_row = writer.format_points([tuple(tip3)]).removesuffix(writer.LINE_ENDING)
@@ -702,9 +909,18 @@ def build_inner(context, outer_files, d, *, progress=None):
             parts.append(feature)
         joins.append((tuple(parts), export.wing_feature_name(stem, ROLE_SECTION_JOINED, 1, number)))
     guide_points, guide_files = {}, {}
+    for key in names:
+        guide_points[key] = np.array([item["guides"][key] for item in drawn] + approach[key] + [tip_xyz])
+    span = geometry["cap"].span
+    outer_plan = json.loads(outer_files["boundary-plan.json"])
+    outer_arrival = guide_arrival({g["curve"]: _rows(outer_files[outer_plan["files"][g["curve"]]])
+                                   for g in outer_plan["ops"][1]["d2"]}, span)
+    arrival_limit = max(ARRIVAL_TURN_LIMIT_DEG, outer_arrival["max_turn_deg"])
+    truncated = _truncate_arrival(guide_points, approach, geometry["approach_rows_used"], names, arrival_limit)
+    pairs, pair_readings = _tangent_pairs(guide_points, names, drawn[-1]["axis"], tip3, blunt, span, approach,
+                                          tip_fraction)
     for key, (name, role) in names.items():
-        rows = [item["guides"][key] for item in drawn] + approach[key] + [tip_xyz]
-        guide_points[key] = np.array(rows)
+        rows = guide_points[key]
         curves.append(Curve(role, [tuple(p) for p in rows], False, name, name + ".sldcrv"))
         files[name + ".sldcrv"] = writer.curve_bytes(curves[-1].points[:-1]) + (tip_row + writer.LINE_ENDING).encode()
         guide_files[name] = name + ".sldcrv"
@@ -712,10 +928,8 @@ def build_inner(context, outer_files, d, *, progress=None):
     loft = swloft.LoftPlan(name=stem + swloft.LOFT_SUFFIX, profiles=tuple(j for _, j in joins),
                            guides=tuple(guide_names))
     law_build = profile.LawBuild(curves=curves, joins=joins, plan=loft)
-    # the tip's chord fraction in the last closing section
-    last = drawn[-1]
-    tip_fraction = float((tip3 - last["nose"]) @ last["axis"] / last["chord_mm"])
-    pairs, pair_readings = _tangent_pairs(stem, guide_points, names, upper, tip_fraction, blunt)
+    arrival = guide_arrival({names[k][0]: v for k, v in guide_points.items()}, span)
+    separation = guide_separation({names[k][0]: v for k, v in guide_points.items()})
     tip = {**_record("tip-point", frame, provenance), "name": PREFIX + "tip_point", "row": tip_row,
            "xyz_mm": xyz(tip_row)}
     boundary = plan.boundary_plan(law_build, {k: v for k, v in files.items()}, tip, pairs,
@@ -727,22 +941,7 @@ def build_inner(context, outer_files, d, *, progress=None):
     readings = _readings(geometry, sections, drawn, {names[k][0]: v for k, v in guide_points.items()}, d,
                          model_in, note)
 
-    failures = []
-    if readings["touches_or_crosses"]:
-        failures.append(f"the inner body touches or crosses the outer skin (least wall "
-                        f"{readings['least_wall_mm']:.6g} mm)")
-    for key in ("drawn_sections", "drawn_guides", "between_sections"):
-        if not readings[key]["passes"]:
-            failures.append(f"{key.replace('_', ' ')}: wall {readings[key]['min_mm']:.6f} (at "
-                            f"{readings[key]['min_at']}) to {readings[key]['max_mm']:.6f} mm against {d:g} +/- "
-                            f"{WALL_LIMIT_MM} mm")
-    if not readings["from_outer"]["passes"]:
-        failures.append("from the outer skin: wall " + ", ".join(
-            f"{part} {readings['from_outer'][part]['min_mm']:.6f} mm at {readings['from_outer'][part]['min_at']}"
-            for part in ("wing", "cap")) + f" against at least {d - WALL_LIMIT_MM:g} mm")
-    if not checks["passes"]:
-        failures.append("written curves: " + ", ".join(
-            f"{k} ({v.get('worst', v.get('misses', v))})" for k, v in checks["gates"].items() if not v["passes"]))
+    failures = gate_failures(readings, pair_readings, arrival, arrival_limit, separation, checks, d)
     if failures:
         raise offset.OffsetRefusal("The inner bundle fails its gates: " + "; ".join(failures))
 
@@ -807,7 +1006,14 @@ def build_inner(context, outer_files, d, *, progress=None):
                 "found": "bisection along the cap span for the last plane holding an inner section; the tip is "
                          "the middle of what is left of it there"},
         "approach": {"planes": approach_planes, "rows_per_guide": {names[k][0]: len(v) for k, v in approach.items()},
-                     "last_segments": last_segments},
+                     "last_segments": last_segments, "tip_fraction_in_last_section": tip_fraction,
+                     "rows_used": {names[k][0]: v for k, v in geometry["approach_rows_used"].items()},
+                     "rule": "on a closing section where the tip lies at fraction f', the guide of fraction f takes "
+                             "f' f / f* nose-side of the tip and f' + (1 - f')(f - f*) / (1 - f*) tail-side, f* the "
+                             "tip's fraction on the last section; each row is [approach plane, fraction there]"},
+        "guide_arrival": {**arrival, "limit_deg": arrival_limit, "last_rows_dropped": truncated,
+                          "outer_for_comparison": {k: outer_arrival[k] for k in ("worst_guide", "max_turn_deg")}},
+        "guide_separation": {**separation, "limit_mm": GUIDE_SEPARATION_MM},
         "tangent_pairs": pair_readings,
         "wall": readings,
         "written_curves": checks,

@@ -731,12 +731,14 @@ sections and a guide through every point of them) and from the cap law on the
 cap. Where the nose is tighter than the offset the inner section comes to a
 crease. Cap sections thinner than twice the offset have no inner section; the
 inner body closes on its own tip point, the last point along the span still
-the offset clear of the skin. Its guides follow the closing body's own
-sections on to within 0.012 mm of that point, as the outer guides approach
-theirs. Each section is written from its own offset points in two halves cut at
-its nose crease (or, with no crease, at its foremost point), with a point at
-every guide's chord fraction; a section is added between two whose blend
-strays from the wall.
+the offset clear of the skin. Over its last millimetre its guides follow the
+closing body's own sections on to within 0.012 mm of that point, each keeping
+its chord position relative to the tip, so they close on it smoothly. Each
+section is written from its own offset points in two halves cut at the offset
+of the outer section's nose (or, where a crease has swallowed that, at the
+crease where the upper and lower offsets meet), with a point at every guide's
+chord fraction; a section is added between two whose blend strays more than
+0.005 mm from the wall, thick or thin.
 
 A blunt trailing edge stays blunt for small offsets. The inner strip is built
 when it is at least 0.6 % of the inner attachment chord, the narrowest
@@ -752,7 +754,10 @@ between the sections, and from the outer skin inward, with the outer bundle's
 manifest hash and the NumPy and SciPy that built it. The offset is refused when
 the inner body would touch or cross the outer skin, when a drawn curve strays
 more than 0.005 mm off the wall (thicker is allowed next to a corner the
-trimming left), when its curves fail the written-curve checks, or when a wing
+trimming left), when a gated tangent pair at the inner tip is more than
+0.1° off opposite, when a guide turns more than 10° between segments in its
+last millimetre (or more than the outer guides do there), when two guides
+share a row, when its curves fail the written-curve checks, or when a wing
 section has nothing left inside the offset. A refused offset writes no inner
 bundle, removes an inner bundle an earlier build left in its folder, and says
 that the outer bundle was published.
