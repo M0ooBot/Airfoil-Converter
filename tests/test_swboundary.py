@@ -351,19 +351,44 @@ def _inner_bundle(tmp_path, outer_manifest, *, refusals=(), sharp=True, name="in
 
 
 class TwoBodies(FakeSession):
-    """Each Boundary adds a solid; the inner one can be refused."""
+    """Each Boundary adds a feature and a solid; the inner one can be refused, or added with an error code and no
+    body (SolidWorks' insert_boundary then raises, as swcom's does)."""
 
-    def __init__(self, refuse_inner=False):
+    def __init__(self, refuse_inner=False, errored_inner=False):
         super().__init__()
         self.solids = 0
+        self.features = []
         self.refuse_inner = refuse_inner
+        self.errored_inner = errored_inner
 
     def insert_boundary(self, direction1, direction2, name, picks):
-        refuse = self.refuse_inner and name.startswith("inner_")
-        self.feature_delta = 0 if refuse else 1
+        inner = name.startswith("inner_")
+        if inner and self.errored_inner:
+            self.calls.append(("boundary", direction1, direction2, name, picks))
+            self.features.append((name, 41, False))
+            raise swcom.SolidWorksError("SolidWorks built the Boundary with error 41.", diagnostics={
+                "selection_complete": True, "features_added": 1,
+                "feature": {"returned": True, "name": name, "type": "NetBlend", "error": 41}})
+        self.feature_delta = 0 if inner and self.refuse_inner else 1
         record = super().insert_boundary(direction1, direction2, name, picks)
-        self.solids += self.feature_delta
+        if self.feature_delta:
+            self.features.append((name, 0, True))
+            self.solids += 1
         return record
+
+    def boundary_features(self):
+        self.calls.append(("features",))
+        return [f"{name}|NetBlend|{code}" for name, code, _ in self.features]
+
+    def delete_feature(self, name):
+        self.calls.append(("delete", name))
+        gone = next(f for f in self.features if f[0] == name)
+        self.features.remove(gone)
+        self.solids -= gone[2]
+
+    def rebuild(self, force=False):
+        super().rebuild(force)
+        return all(code == 0 for _, code, _ in self.features)
 
     def body_census(self):
         self.calls.append(("census",))
@@ -411,7 +436,79 @@ def test_a_refused_inner_boundary_keeps_the_outer_and_says_so(tmp_path, monkeypa
     assert (out / "boundary.STEP").read_bytes() == b"step"
 
 
-def test_an_inner_boundary_that_changes_the_part_but_fails_stops_before_export(tmp_path):
+def _main_inner(tmp_path, monkeypatch, sw):
+    bundle, _, manifest = _bundle(tmp_path)
+    inner, _ = _inner_bundle(tmp_path, manifest)
+    sw.pid = 5
+    monkeypatch.setattr(swcom, "connect", lambda **kwargs: sw)
+    out = tmp_path / "result"
+    code = swboundary.main([str(bundle), "--inner", str(inner), "--out", str(out)])
+    return code, json.loads((out / swboundary.RECEIPT).read_bytes()), out
+
+
+def _outer_alone(receipt, out, sw):
+    """The outer was exported, saved and rebuilt alone, with nothing of the inner failure on its own rows."""
+    assert receipt["completed"] is True and "error" not in receipt
+    assert all("error" not in row for row in receipt["ops"])
+    assert receipt["ops"][-1]["census_changed"] is False
+    assert len(receipt["ops"][-1]["bodies"]["solid"]) == 1
+    assert (out / "boundary.STEP").read_bytes() == b"step"
+    assert sw.features == [("tip_boundary", 0, True)]
+
+
+def test_a_faulty_inner_body_is_deleted_and_the_outer_exported_alone(tmp_path, monkeypatch):
+    sw = TwoBodies()
+    census = sw.body_census
+
+    def faulty():
+        bodies = census()
+        if sw.solids == 2:
+            bodies["solid"][1]["faults"] = 1
+        return bodies
+
+    sw.body_census = faulty
+    code, receipt, out = _main_inner(tmp_path, monkeypatch, sw)
+    assert code == 3
+    inner = receipt["inner"]
+    assert inner["outcome"] == "refused" and "faulty bodies: As built 1 (1 faults)" in inner["error"]
+    assert inner["deleted_features"] == ["inner_tip_boundary"]
+    assert inner["ops"][-1]["error"] == inner["error"]
+    assert len(inner["bodies_after"]["solid"]) == 1
+    _outer_alone(receipt, out, sw)
+
+
+def test_an_inner_feature_added_with_an_error_code_is_deleted_before_export(tmp_path, monkeypatch):
+    sw = TwoBodies(errored_inner=True)
+    code, receipt, out = _main_inner(tmp_path, monkeypatch, sw)
+    assert code == 3
+    inner = receipt["inner"]
+    assert inner["outcome"] == "refused" and "error 41" in inner["error"]
+    assert inner["ops"][-1]["feature"]["error"] == 41 and inner["ops"][-1]["error"] == inner["error"]
+    assert inner["deleted_features"] == ["inner_tip_boundary"]
+    order = [call[0] for call in sw.calls]
+    assert order.index("delete") < order.index("step") < order.index("rebuild")
+    _outer_alone(receipt, out, sw)
+
+
+def test_a_raw_com_error_while_importing_inner_curves_keeps_the_outer(tmp_path, monkeypatch):
+    sw = TwoBodies()
+    insert_curve = sw.insert_curve
+
+    def com_error(path, name):
+        if name.startswith("inner_"):
+            raise RuntimeError("(-2147352567, 'Exception occurred.')")    # stands in for pywintypes.com_error
+        return insert_curve(path, name)
+
+    sw.insert_curve = com_error
+    code, receipt, out = _main_inner(tmp_path, monkeypatch, sw)
+    assert code == 3
+    inner = receipt["inner"]
+    assert inner["outcome"] == "refused" and inner["error"].startswith("RuntimeError: ")
+    assert inner["import_count"] == 0 and inner["deleted_features"] == []
+    _outer_alone(receipt, out, sw)
+
+
+def test_an_inner_failure_that_leaves_the_bodies_changed_exports_nothing(tmp_path):
     bundle, _, manifest = _bundle(tmp_path)
     inner, _ = _inner_bundle(tmp_path, manifest)
     sw = TwoBodies()
@@ -424,12 +521,13 @@ def test_an_inner_boundary_that_changes_the_part_but_fails_stops_before_export(t
         return bodies
 
     sw.body_census = faulty
+    sw.delete_feature = lambda name: sw.calls.append(("delete", name))      # SolidWorks keeps the body
     out = tmp_path / "result"
     with pytest.raises(swcom.SolidWorksError, match="nothing was exported"):
         swboundary.build_boundary(sw, bundle / swboundary.PLAN, out, inner=inner)
     receipt = json.loads((out / swboundary.RECEIPT).read_bytes())
     assert receipt["completed"] is False and receipt["inner"]["outcome"] == "refused"
-    assert "fault-free" in receipt["inner"]["error"]
+    assert all("error" not in row for row in receipt["ops"])        # not on the outer's rows
     assert not any(call[0] in ("step", "native") for call in sw.calls)
 
 

@@ -60,8 +60,8 @@ APPROACH_RATIO = 0.8
 APPROACH_SPAN_MM = 1.0
 # Once a blunt body's strip has closed, its corner guides run this fraction of the chord forward of the edge.
 TE_CLOSED_FRACTION = 1e-3
-# Guide arrival: the largest turn between successive segments of a guide within ARRIVAL_ZONE_MM of the tip, at
-# most ARRIVAL_TURN_LIMIT_DEG or the outer bundle's own largest (r1b's outer guides turn up to 15.4 deg there).
+# Guide arrival: the largest turn between successive segments of a guide within ARRIVAL_ZONE_MM of the tip must be
+# at most max(ARRIVAL_TURN_LIMIT_DEG, the outer guides' own largest turn there); r1b's outer guides turn 15.4 deg.
 ARRIVAL_ZONE_MM = 1.0
 ARRIVAL_TURN_LIMIT_DEG = 10.0
 # The end correction of a gated pair's guides moves their last approach row at most this far (the outer's
@@ -848,8 +848,8 @@ def gate_failures(readings, pair_readings, arrival, arrival_limit, separation, c
                             f"{reading['off_opposite_deg']:.4f} deg off opposite (limit {reading['limit_deg']} deg)")
     if arrival["max_turn_deg"] > arrival_limit:
         failures.append(f"guide {arrival['worst_guide']} turns {arrival['max_turn_deg']:.2f} deg within "
-                        f"{ARRIVAL_ZONE_MM} mm of the tip (limit {arrival_limit:.2f} deg: "
-                        f"{ARRIVAL_TURN_LIMIT_DEG} deg, or the outer guides' own most)")
+                        f"{ARRIVAL_ZONE_MM} mm of the tip (limit {arrival_limit:.2f} deg = max({ARRIVAL_TURN_LIMIT_DEG} "
+                        "deg, the outer guides' largest turn there))")
     if separation["min_mm"] < GUIDE_SEPARATION_MM:
         failures.append(f"guides {separation['guides']} share a row ({separation['min_mm']:.3g} mm apart)")
     if not checks["passes"]:

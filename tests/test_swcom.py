@@ -1607,11 +1607,22 @@ def test_a_second_boundary_goes_in_the_same_part_and_both_read_back(boundary_ses
     sw, _, doc, _ = boundary_session
     sw.new_part()
     _build_tip(sw)
-    args = ([{"curve": "station"}, {"point": "tip_point"}], [{"curve": "guide"}])
-    outer = sw.insert_boundary(*args, "tip_boundary", {"station": (25, -50, 77.5)})
-    inner = sw.insert_boundary(*args, "inner_tip_boundary", {"station": (25, -50, 77.5)})
+    outer = sw.insert_boundary([{"curve": "station"}, {"point": "tip_point"}], [{"curve": "guide"}],
+                               "tip_boundary", {"station": (25, -50, 77.5)})
+    # the inner bundle's own curves and tip sketch, by their inner_ names
+    doc.features["inner_station"] = _BoundaryFeature("inner_station", swcom.CURVE_TYPE_NAME)
+    doc.features["inner_guide"] = _BoundaryFeature("inner_guide", swcom.CURVE_TYPE_NAME)
+    doc.features["inner_tip_point"] = _BoundaryFeature("inner_tip_point", "3DProfileFeature", doc.sketch)
+    doc.calls.clear()
+    inner = sw.insert_boundary([{"curve": "inner_station"}, {"point": "inner_tip_point"}],
+                               [{"curve": "inner_guide"}], "inner_tip_boundary", {"inner_station": (24, -50, 77.5)})
     assert outer["features_added"] == inner["features_added"] == 1
     assert inner["feature"]["name"] == "inner_tip_boundary" and inner["feature"]["error"] == 0
+    assert inner["selection_complete"] is True
+    assert [(row["name"], row["expected_name"]) for row in inner["selection"]] == [
+        ("inner_station", "inner_station"), ("inner_tip_point", "inner_tip_point"), ("inner_guide", "inner_guide")]
+    assert ("pick", "inner_station", 0.024, -0.05, 0.0775, False, 8193) in doc.calls
+    assert ("pick", "inner_guide", 0.0, 0.0, 0.0, True, 8194) in doc.calls
     for name in ("tip_boundary", "inner_tip_boundary"):
         assert sw.boundary_counts(name)["merge_result"] is False
     solid = lambda name: SimpleNamespace(Name=name, GetFaceCount=3, GetEdgeCount=4, GetVertexCount=3,  # noqa: E731

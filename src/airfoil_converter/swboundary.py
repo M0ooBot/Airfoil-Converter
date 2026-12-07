@@ -251,6 +251,7 @@ def _build_inner(sw: SolidWorks, plan: dict, curves: Mapping[str, bytes], folder
         leaf = plan["files"][name]
         _require(_read_file(staged / leaf) == curves[leaf], f"Staged inner curve changed: {leaf}")
         actual = sw.insert_curve(str(staged / leaf), name)
+        _require(_read_file(staged / leaf) == curves[leaf], f"Staged inner curve changed during import: {leaf}")
         if actual != name:
             raise swcom.SolidWorksError(f"Curve name read back as {actual!r}, expected {name!r}.")
         record["import_count"] += 1
@@ -280,7 +281,12 @@ def _build_inner(sw: SolidWorks, plan: dict, curves: Mapping[str, bytes], folder
     row = {"op": "boundary", "name": boundary["name"]}
     record["ops"].append(row)
     d1 = boundary["d1"][:-1] + [{"point": point}]
-    row.update(sw.insert_boundary(d1, boundary["d2"], boundary["name"], plan["picks"]))
+    try:
+        row.update(sw.insert_boundary(d1, boundary["d2"], boundary["name"], plan["picks"]))
+    except swcom.SolidWorksError as exc:
+        if getattr(exc, "diagnostics", None) is not None:
+            row.update(exc.diagnostics)
+        raise
     if row.get("selection_complete") is not True:
         raise swcom.SolidWorksError("Inner Boundary selection failed or read back incomplete.")
     if row.get("features_added") == 0:
@@ -297,11 +303,31 @@ def _build_inner(sw: SolidWorks, plan: dict, curves: Mapping[str, bytes], folder
             != plan["settings"]["boundary_readback"]["curve_influence"]
             or readback.get("merge_result") is not False):
         raise swcom.SolidWorksError("The inner Boundary definition did not match the plan.")
-    solids = census.get("solid", [])
-    if len(solids) != 2 or census.get("sheet") or any(body.get("faults") for body in solids):
-        raise swcom.SolidWorksError(f"Expected two fault-free solid bodies and no sheets after the inner Boundary; "
-                                    f"the part holds {len(solids)} solids and {len(census.get('sheet', []))} sheets.")
+    solids, sheets = census.get("solid", []), census.get("sheet", [])
+    faulty = [f"{body.get('name')} ({body.get('faults')} faults)" for body in solids if body.get("faults")]
+    if len(solids) != 2 or sheets or faulty:
+        raise swcom.SolidWorksError(
+            "After the inner Boundary the part should hold the outer and the inner solid, both fault-free, and no "
+            f"sheets; it holds {len(solids)} solids, {len(sheets)} sheets"
+            + (f", and faulty bodies: {', '.join(faulty)}" if faulty else "") + ".")
     return census
+
+
+def _remove_inner_features(sw: SolidWorks, outer_features: Sequence[str], record: dict,
+                           checkpoint: Callable[[str], None]) -> None:
+    """Delete every Boundary feature the failed inner phase added (rows of boundary_features not there before).
+
+    Deleted rather than suppressed: a suppressed failed feature stays in the tree, keeps its error in the saved
+    part and comes back with an unsuppress; deleting leaves the part as the outer build left it, plus the inner
+    curves and tip sketch, which make no body. The receipt lists what was deleted."""
+    before = set(outer_features)
+    added = [row.split("|", 1)[0] for row in sw.boundary_features() if row not in before]
+    deleted = record["deleted_features"] = []
+    for name in added:
+        sw.delete_feature(name)
+        deleted.append(name)
+    if deleted:
+        checkpoint(f"deleted the failed inner feature(s) {', '.join(deleted)}")
 
 
 def _run(attach: Callable[[], SolidWorks], plan: dict, bundle: Path, folder: Path,
@@ -450,21 +476,29 @@ def _run(attach: Callable[[], SolidWorks], plan: dict, bundle: Path, folder: Pat
                 "manifest_sha256": idigest, "bundle_dir": str(inner_bundle),
                 "inward_offset_mm": ireport["inward_offset_mm"], "outcome": "pending", "ops": [],
             }
-            outer_bodies = as_built
+            # An inner failure is the inner's: it is recorded on the inner's rows, never on the outer's.
+            row, diagnostics_key = None, None
+            outer_bodies, outer_features = as_built, sw.boundary_features()
             try:
                 as_built = _build_inner(sw, iplan, icurves, folder, record, checkpoint)
-            except (swcom.SolidWorksError, ValueError) as exc:
+            except Exception as exc:          # SolidWorks refusals, failed checks, raw COM errors alike
                 record["outcome"] = "refused"
-                record["error"] = str(exc)
+                record["error"] = f"{exc}" if isinstance(exc, (swcom.SolidWorksError, ValueError)) \
+                    else f"{type(exc).__name__}: {exc}"
+                if record["ops"]:
+                    record["ops"][-1]["error"] = record["error"]
                 if getattr(exc, "diagnostics", None) is not None:
                     record["diagnostics"] = exc.diagnostics
+                _remove_inner_features(sw, outer_features, record, checkpoint)
                 after = record["bodies_after"] = sw.body_census()
-                if _body_signature(after) != _body_signature(outer_bodies):
-                    # the inner Boundary went in but failed its checks: the part no longer holds the outer alone
+                if (_body_signature(after) != _body_signature(outer_bodies)
+                        or sw.boundary_features() != outer_features):
                     raise swcom.SolidWorksError(
-                        f"The inner Boundary failed ({exc}) after changing the part's bodies; nothing was exported. "
-                        "Build the outer bundle alone to get its body.") from exc
-                checkpoint(f"the inner Boundary was refused ({exc}); the outer body stays and is exported alone")
+                        f"The inner Boundary failed ({record['error']}) and the part's bodies or Boundary features "
+                        "are no longer the outer's alone after removing it; nothing was exported. Build the outer "
+                        "bundle alone to get its body.") from exc
+                checkpoint(f"the inner Boundary was refused ({record['error']}); the outer body stays alone and "
+                           "is exported and saved")
             else:
                 record["outcome"] = "built"
                 receipt["netblend_features"] = sw.boundary_features()

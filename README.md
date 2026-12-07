@@ -720,10 +720,13 @@ Both bundles are validated first; the inner one must name the outer one's
 manifest in its `offset-report.json` and record no refusal, and an inner
 bundle given alone is refused. The outer Boundary is built as above, then the
 inner curves, tip point and Boundary go into the same part with no merge, and
-the part must hold exactly two fault-free solids. One STEP holds both. If the
-inner Boundary is refused before it changes the part's bodies, the outer body
-is exported and saved alone, the receipt's `inner` says why and the command
-exits with 3; if it changed the bodies and still failed, nothing is exported.
+the part must hold exactly two fault-free solids. One STEP holds both. If
+anything in the inner phase fails (a refusal, a failed check, a COM error),
+the receipt's `inner` records it and any Boundary feature the inner phase
+added is deleted (not suppressed, so the saved part carries no failed
+feature). If the part then holds the outer body alone, as before the inner
+phase, that is exported, saved and rebuilt and the command exits with 3;
+otherwise nothing is exported.
 
 **Keep Edit Feature closed on the Boundary.** Keep the rollback bar below it
 and leave `tip_point` alone once the Boundary exists. SolidWorks can spend
@@ -771,8 +774,9 @@ manifest hash and the NumPy and SciPy that built it. The offset is refused when
 the inner body would touch or cross the outer skin, when a drawn curve strays
 more than 0.005 mm off the wall (thicker is allowed next to a corner the
 trimming left), when a gated tangent pair at the inner tip is more than
-0.1° off opposite, when a guide turns more than 10° between segments in its
-last millimetre (or more than the outer guides do there), when two guides
+0.1° off opposite, when a guide turns between segments in its last
+millimetre by more than the larger of 10° and the outer guides' own largest
+turn there, when two guides
 share a row, when its curves fail the written-curve checks, or when a wing
 section has nothing left inside the offset. A refused offset writes no inner
 bundle, removes an inner bundle an earlier build left in its folder, and says

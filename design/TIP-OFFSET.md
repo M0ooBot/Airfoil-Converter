@@ -354,3 +354,24 @@ Flared r1b now (Python 3.13.15, NumPy 2.4.6, SciPy 1.18.0; outer manifest 034154
 | From outer, min | wing 0.798542, cap 0.799319 | wing 1.198267, cap 1.199550 |
 | Largest turn, last mm | 6.55° (outer 15.4°) | 10.94° (outer 15.4°) |
 | Gated pairs | le/te, upper_10/lower_95: 0.0000° | le/te, upper_7p5/lower_95: 0.0000° |
+
+### Final review fixes (builder, 2026-12-07)
+
+No geometry change: the r1b bundles are byte-identical (outer 0341541f…, inner 0.8 b74981a3…, 1.2 600c1f89…).
+
+1. **Inner failures in `swboundary --inner`.** Anything raised in the inner phase (a SolidWorks refusal, a failed
+   check, a raw COM error from `InsertCurveFile`) is recorded on the inner's rows and `inner.outcome`, never on
+   the outer's. Every Boundary feature the inner phase added (`boundary_features` before and after) is then
+   **deleted**, not suppressed: a suppressed failed feature would stay in the saved part with its error and come
+   back on an unsuppress, while deleting leaves the outer's part plus the inner curves and tip sketch, which make
+   no body; `inner.deleted_features` lists them. If the bodies and Boundary features are then the outer's alone,
+   the outer is exported, saved and force-rebuilt as before and the command exits 3; otherwise nothing is
+   exported. Fake-COM tests: a feature added with error code 41, a faulty inner body, a raw COM error while
+   importing inner curves, a failure whose deletion leaves the bodies changed, and (test_swcom) a second Boundary
+   selected through `_boundary_selection` by its `inner_` names.
+2. **Nits.** Staged inner curve bytes are re-checked after each import, as the outer's are; the faulty-body
+   message names the faulty bodies; the arrival limit is written as max(10°, the outer guides' largest turn).
+
+The Wing Builder STEP check (`runs/flared-wing/offset/check_offset.py`) was reworked in the same round: ON counts
+as inside, the exact least skin gap and both wall directions are gated in a ±0.012 mm band outside the trim zones,
+and the wall is compared with the model's readings.
