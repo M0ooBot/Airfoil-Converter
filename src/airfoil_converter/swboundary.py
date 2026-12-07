@@ -94,13 +94,16 @@ def _load_bundle(folder: Path) -> tuple[dict, str, dict[str, bytes]]:
         report = documents["tip-report.json"]
         _require(report["passes"] is True and report["outcome"] == "ready",
                  "The tip report does not describe a ready bundle.")
-        _validate_recipe(plan, documents["tip-point.json"], contents)
+        _validate_recipe(plan, documents["tip-point.json"], contents,
+                         prefix="inner_" if "offset-report.json" in documents else "")
     except (AttributeError, KeyError, TypeError, IndexError) as exc:
         raise ValueError(f"Malformed Boundary bundle: {exc}") from exc
     return plan, sha256(manifest).hexdigest(), {leaf: contents[leaf] for leaf in files.values()}
 
 
-def _validate_recipe(plan: dict, tip: dict, contents: Mapping[str, bytes]) -> None:
+def _validate_recipe(plan: dict, tip: dict, contents: Mapping[str, bytes], prefix: str = "") -> None:
+    """Check the plan is the supported recipe. An inner (offset) bundle prefixes its tip point and Boundary with
+    "inner_" and may join three curves per profile (halves and a blunt trailing-edge line)."""
     imports = plan["imports"]
     joins = plan["joins"]
     tangents, boundary, export, save, rebuild = plan["ops"]
@@ -109,9 +112,9 @@ def _validate_recipe(plan: dict, tip: dict, contents: Mapping[str, bytes]) -> No
              and d1[-1]["point"] is True, "Expected profiles, a final tip point, and guides.")
     profiles = [item["curve"] for item in d1[:-1]]
     guides = [item["curve"] for item in d2]
-    _require(plan["settings"] == _settings(len(d1), len(d2)), "Unsupported Boundary settings.")
+    _require(plan["settings"] == _settings(len(d1), len(d2), prefix), "Unsupported Boundary settings.")
     _require(tangents == {"op": "tangents", "name": "tangents", "pairs": tangents["pairs"]}
-             and boundary == {"op": "boundary", "name": "tip_boundary",
+             and boundary == {"op": "boundary", "name": prefix + "tip_boundary",
                               "d1": [{"curve": n} for n in profiles] + [{"point": True}],
                               "d2": [{"curve": n} for n in guides], "type": 1, "solid": True,
                               "merge": False, "marks": "indexed", "d1Tan": []}
@@ -126,19 +129,19 @@ def _validate_recipe(plan: dict, tip: dict, contents: Mapping[str, bytes]) -> No
              and all(type(pair["gated"]) is bool and pair["first"] != pair["second"]
                      and {pair["first"], pair["second"]} <= set(guides) for pair in pairs),
              "Invalid Boundary tangent pairs.")
-    names = [*imports, "tip_point", "tip_boundary", *(join["name"] for join in joins)]
+    names = [*imports, prefix + "tip_point", prefix + "tip_boundary", *(join["name"] for join in joins)]
     _require(len({name.casefold() for name in names}) == len(names),
              "Boundary feature names must be distinct.")
     sections = profiles
     if joins:
         _require(profiles == [join["name"] for join in joins]
-                 and all(len(join["curves"]) == 2 for join in joins),
+                 and all(len(join["curves"]) == 2 or (prefix and len(join["curves"]) == 3) for join in joins),
                  "Invalid Boundary composite joins.")
         sections = [name for join in joins for name in join["curves"]]
     _require(imports == sections + guides and len(set(imports)) == len(imports)
              and set(imports) == set(plan["files"]), "Invalid Boundary curve inventory or order.")
     tip_row = plan["tip_row"].encode("ascii")
-    _require(plan["tipCoincident"] is True and tip["name"] == "tip_point"
+    _require(plan["tipCoincident"] is True and tip["name"] == prefix + "tip_point"
              and tip["row"] == plan["tip_row"] and tip["xyz_mm"] == plan["tip"]
              and _mm_row(tip_row) == plan["tip"], "Invalid coincident tip point.")
     picks = plan["picks"]

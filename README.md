@@ -716,10 +716,11 @@ minutes re-solving the curves.
 ### Inner offset
 
 `build_tip` can also write the inner body of a shell: give it
-`"offset": {"inward_mm": 1.2}` (and optionally a `"folder"`; the default is
-the outer folder with `-inner` appended). From Python,
-`tip.build.build_tip_offset(...)` returns the outer bundle, byte for byte
-what `build_tip` writes, and the inner one.
+`"offset": {"inward_mm": 1.2}` and a `folder`; the inner bundle goes beside it,
+in the same folder name with `-inner` appended, or in `offset.folder`. The two
+folders must be apart: neither may be the other or lie inside it. From Python,
+`tip.build.build_tip_offset(...)` returns the outer bundle, byte for byte what
+`build_tip` writes, the inner one, and the reason when the offset is refused.
 
 Every section of the outer bundle, wing and cap alike, is offset as the Wing
 tab offsets a rib: each point of the skin is moved the offset along its
@@ -727,22 +728,34 @@ normal, in 3D, the move is slid along the span until it lands in the
 section's plane, and the offset is trimmed where it crosses itself or the
 other skin. The skin is modelled as SolidWorks draws it on the wing (its
 sections and a guide through every point of them) and from the cap law on the
-cap. A blunt trailing edge closes to a sharp inner one; an offset too small for
-that is refused with the smallest one that works. Where the nose is tighter
-than the offset the inner section comes to a crease. Cap sections thinner than
-twice the offset have no inner section; the inner body closes on its own tip
-point, the last point along the span still the offset clear of the skin, and
-every inner guide ends there. Sections are written in halves cut at their
-foremost point and joined, as the Wing tab writes an offset wing.
+cap. Where the nose is tighter than the offset the inner section comes to a
+crease. Cap sections thinner than twice the offset have no inner section; the
+inner body closes on its own tip point, the last point along the span still
+the offset clear of the skin. Its guides follow the closing body's own
+sections on to within 0.012 mm of that point, as the outer guides approach
+theirs. Each section is written from its own offset points in two halves cut at
+its nose crease (or, with no crease, at its foremost point), with a point at
+every guide's chord fraction; a section is added between two whose blend
+strays from the wall.
+
+A blunt trailing edge stays blunt for small offsets. The inner strip is built
+when it is at least 0.6 % of the inner attachment chord, the narrowest
+SolidWorks has built; a narrower one is refused with the smallest offset that
+closes the edge to a point, solved in 3D.
 
 The inner bundle names everything `inner_...` (`inner_tip_point`,
 `inner_tip_boundary`) so it can be built in the same part as the outer one.
-Its `offset-report.json` lists every section, every crease with its turn
-angle, the dropped cap sections, the inner tip, and the wall measured at every
-written point and between the sections in both directions, with the outer
-bundle's manifest hash. An offset is refused when the inner body would touch
-or cross the outer skin, when its trailing edge stays blunt, or when a wing
-section has nothing left inside the offset.
+Its `offset-report.json` lists every section and how it was cut, every crease
+with its side and turn angle, the dropped sections, the inner tip, the tip's
+tangent pairs and the wall: on the natural cubics through every written curve,
+between the sections, and from the outer skin inward, with the outer bundle's
+manifest hash and the NumPy and SciPy that built it. The offset is refused when
+the inner body would touch or cross the outer skin, when a drawn curve strays
+more than 0.005 mm off the wall (thicker is allowed next to a corner the
+trimming left), when its curves fail the written-curve checks, or when a wing
+section has nothing left inside the offset. A refused offset writes no inner
+bundle, removes an inner bundle an earlier build left in its folder, and says
+that the outer bundle was published.
 
 ### Measured shapes
 

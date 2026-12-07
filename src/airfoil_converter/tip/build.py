@@ -346,6 +346,8 @@ def build_tip_offset(name, wing_stations, law_source, settings, inward_offset_mm
         inner = build_inner(context, files, inward_offset_mm, progress=progress)
     except OffsetRefusal as refusal:
         return files, None, str(refusal)
+    except ValueError as error:   # any other refusal on the inner path leaves the outer bundle standing
+        return files, None, f"The inner bundle could not be built: {error}"
     return files, inner, None
 
 

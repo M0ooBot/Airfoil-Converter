@@ -80,6 +80,15 @@ def _settings(d1_count: int, d2_count: int, prefix: str = "") -> dict:
     }
 
 
+def expected_body(pieces: int) -> dict:
+    """The solid a Boundary through profiles joined from n curves makes: n skin faces and the root face, n root
+    edges and n seams, n corners and the tip; (3, 4, 3) for a blunt section and its trailing-edge line. A single
+    closed profile (pieces 0) gives the skin and the root, the root loop and its one vertex."""
+    if not pieces:
+        return {"faces": 2, "edges": 1, "vertices": 1}
+    return {"faces": pieces + 1, "edges": 2 * pieces, "vertices": pieces + 1}
+
+
 def boundary_plan(
     build: LawBuild,
     curve_files: Mapping[str, bytes],
@@ -148,7 +157,7 @@ def boundary_plan(
 
     direction1 = [{"curve": name} for name in profiles] + [{"point": True}]
     direction2 = [{"curve": name} for name in guides]
-    faces, edges, vertices = (3, 4, 3) if joins else (2, 1, 1)
+    faces, edges, vertices = expected_body(len(joins[0]["curves"]) if joins else 0).values()
     return {
         "format": PLAN_FORMAT,
         "version": 1,

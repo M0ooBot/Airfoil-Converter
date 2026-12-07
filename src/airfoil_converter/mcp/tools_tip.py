@@ -354,14 +354,44 @@ def _offset_option(offset: Any) -> Dict[str, Any]:
     return offset
 
 
+def _nested(first: str, second: str) -> bool:
+    first, second = os.path.realpath(first), os.path.realpath(second)
+    return os.path.commonpath([first, second]) in (first, second)
+
+
+def _retire_inner(ctx: ServerContext, out: str, base: str) -> List[str]:
+    """Remove a previous inner bundle's own files (those still matching its manifest) and its manifest, so a bundle
+    built at another offset cannot be picked up after this offset was refused."""
+    if not os.path.isdir(out):
+        return []
+    with ctx.lock:
+        prior = _previous(ctx, out, base)
+        manifest = Path(out) / _MANIFEST
+        if not prior:
+            return []
+        removed = []
+        for leaf, digest in prior.items():
+            path = Path(out) / leaf
+            ctx.check_targets([str(path)])
+            body = _read_existing(path)
+            if body is not None and writer.sha256_hex(body) == digest:
+                path.unlink()
+                removed.append(leaf)
+        ctx.check_targets([str(manifest)])
+        manifest.unlink()
+        removed.append(_MANIFEST)
+    return removed
+
+
 def build(ctx: ServerContext, name: str, wing_stations: ObjectArg, law_source: ObjectArg,
           settings: ObjectArg, folder: Optional[str] = None, project: Optional[str] = None,
           overwrite: bool = False, offset: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Build under the public supported envelope and publish in the workspace.
 
     With offset, also build the inner body offset inward by offset["inward_mm"] and publish it in
-    offset["folder"] (default: the outer folder with "-inner" appended, or "<name>-inner" in the default
-    location). A refused offset publishes only the outer bundle and says why.
+    offset["folder"] (default: the outer folder with "-inner" appended). The two folders must be apart, neither
+    inside the other. A refused offset publishes only the outer bundle, says why, and retires an inner bundle
+    left in the inner folder by an earlier build.
     """
     sources: List[str] = []
     if offset is not None:
@@ -372,16 +402,22 @@ def build(ctx: ServerContext, name: str, wing_stations: ObjectArg, law_source: O
         options = _input(ctx, settings, "tip settings", sources)
         if folder is not None:
             ctx.output_folder(folder, make=False)
-        inner_folder = None
+        inner_folder = inner_out = None
         if offset is not None:
+            default = (os.path.dirname(ctx.writable(project, "project")) if project is not None
+                       else ctx.workspace)
+            outer_out = ctx.output_folder(folder if folder is not None else default, make=False)
             if "folder" in offset:
                 inner_folder = offset["folder"]
             elif folder is not None:
                 inner_folder = folder.rstrip("/\\") + "-inner"
             else:
-                default = os.path.dirname(ctx.writable(project, "project")) if project is not None else ctx.workspace
-                inner_folder = os.path.join(default, wing_base(name) + "-inner")
-            ctx.output_folder(inner_folder, make=False)
+                raise Refused("An offset needs its own folder: give folder for the outer bundle (its inner "
+                              "bundle goes beside it with -inner appended) or offset.folder outside the outer one.")
+            inner_out = ctx.output_folder(inner_folder, make=False)
+            if _nested(inner_out, outer_out):
+                raise Refused(f"The inner bundle's folder {ctx.show(inner_out)} must not be the outer bundle's "
+                              f"folder {ctx.show(outer_out)}, inside it, or contain it.")
     core = _core()
     inner = refusal = None
     with tempfile.TemporaryDirectory(prefix=".tip-build-", dir=ctx.workspace) as stage:
@@ -394,13 +430,24 @@ def build(ctx: ServerContext, name: str, wing_stations: ObjectArg, law_source: O
         except ValueError as exc:
             raise Refused(str(exc)) from None
     result = _publish_tip(ctx, name, bundle, folder, project, overwrite, reserved=sources)
-    if offset is not None:
-        if inner is None:
-            result["offset"] = {"inward_mm": offset["inward_mm"], "refused": refusal}
-        else:
-            published = _publish_tip(ctx, "inner_" + wing_base(name), inner, inner_folder, project, overwrite,
-                                     reserved=sources)
-            result["offset"] = {"inward_mm": offset["inward_mm"], **published}
+    if offset is None:
+        return result
+    inner_base = wing_base("inner_" + wing_base(name))
+    published_note = f"The outer bundle was published in {result['folder']}."
+    if inner is None:
+        retired = _retire_inner(ctx, inner_out, inner_base)
+        result["offset"] = {"inward_mm": offset["inward_mm"], "refused": f"{refusal} {published_note}",
+                            "retired_inner_files": retired}
+        return result
+    try:
+        published = _publish_tip(ctx, inner_base, inner, inner_folder, project, overwrite, reserved=sources)
+    except (Refused, PathError, InputError, OSError) as exc:
+        retired = _retire_inner(ctx, inner_out, inner_base)
+        result["offset"] = {"inward_mm": offset["inward_mm"],
+                            "refused": f"The inner bundle was not published: {exc} {published_note}",
+                            "retired_inner_files": retired}
+        return result
+    result["offset"] = {"inward_mm": offset["inward_mm"], **published}
     return result
 
 
