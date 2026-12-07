@@ -7,8 +7,8 @@ Status: ready for execution. Specified 2026-12-07 against the fork `M0ooBot/Airf
 The Converter's wing offset (`wing_offset.py`, the Wing tab) makes a true offset of a wing lofted through exported
 ribs. It knows nothing about the round-cap path that Wing Builder now drives: law stations in, a morph cap, one
 native SolidWorks Boundary out (`tip/`, `mcp/tools_tip.py`, `swboundary.py`). This work gives that path an
-**inward offset**: from the same inputs as `build_tip` plus a distance d, write a second bundle for the **inner
-body**, and have `swboundary` build it as a **second solid in the same part** as the outer Boundary, ready for
+**inward offset**, done the way the Wing tab offset works today, applied to every cross-section of the tip
+bundle: from the same inputs as `build_tip` plus a distance d, write a second bundle for the **inner body**, and have `swboundary` build it as a **second solid in the same part** as the outer Boundary, ready for
 Combine/Subtract into a shell of wall d.
 
 Scope: wing + round cap only. Winglets are out of scope (they must not break; they need not be offset).
@@ -16,11 +16,14 @@ Scope: wing + round cap only. Winglets are out of scope (they must not break; th
 ## Designer rulings (2026-12-07, not reopened)
 
 1. **Inward only.** No outward offset in this work.
-2. **Re-cap the offset wing.** Offset the wing stations exactly (true 3D wall d); at the cap attachment, grow a
-   **fresh morph cap** (the existing `MorphLaw`) on the inner attachment section, sized so its tip sits d inside
-   the outer cap. The wall through the cap is about d, **measured and reported**, not exact. A true normal offset of
-   the cap was rejected: the 0.4 mm rim folds into a crease for any d > 0.4 mm, and creases are what SolidWorks'
-   Boundary refuses.
+2. **Offset every cross-section, cap included, the way the Wing tab offset does today** (designer, 2026-12-07,
+   replacing an earlier "re-cap" ruling: "less new stuff"). The bundle's wing sections and cap sections are all
+   treated as ribs: each is offset by the true 3D distance d to the outer skin and trimmed where the offset surfaces
+   cross. No new cap law, no second `MorphLaw`, no recorded cap-law source. Sections thinner than 2 d vanish; the
+   inner body ends where its sections run out. Where a cap section's nose radius is below d its inner offset comes
+   to a crease, as deep inward offsets do on the Wing tab today; record it, do not smooth it away. Whether
+   SolidWorks' Boundary accepts the creased inner cap is the open question this work answers. A re-capped inner tip
+   (a fresh morph cap on the inner wing) is the fallback **only if** SolidWorks refuses; it is not built now.
 3. **Second solid, same part.** `swboundary` builds the outer Boundary and then the inner one in the same new part,
    no merge, two solid bodies.
 
@@ -78,30 +81,34 @@ Scope: wing + round cap only. Winglets are out of scope (they must not break; th
 - Emit the inner stations as a `wing-builder-law-stations`-shaped record so the existing tip machinery
   (`build_law`, layout, checks, plan) consumes it unchanged.
 
-### 2. Inner cap
+### 2. Inner cap: the cap sections offset the same way
 
-- Build a cap-law source for the inner attachment section (the inner section in the outer seam plane), kind
-  `recorded`, with the jets `MorphLaw` reads (point, span slope, span curvature at every parameter it asks for). The
-  jets must be the inner wing's own one-sided spanwise derivatives at the seam, consistent with the inner guide
-  curves SolidWorks will draw there, so the seam stays as smooth as the outer one. Report how they were derived and
-  check the seam with the same `_check_wing_seam`-style gates the outer bundle uses.
-- `MorphLaw.from_source(inner_source, reach_inner, rho)` with rho = the outer `tip_rim_radius_mm` unless the
-  designer overrides it. Choose `reach_inner` so the inner tip point lies at distance d from the outer cap surface
-  (solve, don't guess).
-- **Measure the cap wall.** Sample the inner cap surface densely and take the 3D distance to the outer surface
-  (cap and wing), also the reverse direction over the outer cap. Report the minimum, maximum, 1st and 99th percentile
-  and where the extremes sit (rim, nose, TE corner, tip). **Refuse** if the inner body touches or crosses the outer
-  anywhere or the minimum cap wall is below 0.9 d; **flag** (do not refuse) a maximum above 1.5 d. The wall over the
-  wing part must be d within 0.005 mm in the model (≥ d inside the TE trim zone), excluding nothing else.
-- If the sizing by tip distance leaves the cap wall clearly worse than it could be (a thin spot on the rim or TE
-  corner that another reach would fix), stop and report the numbers rather than inventing a new sizing rule.
+- The cap sections of the outer bundle (from `layout`/`cap_station`, the same ones the outer Boundary uses) are
+  offset exactly like the wing sections in step 1, against the same skin model, which now includes the cap. Model the
+  cap skin from the cap law the outer bundle is built from (it is analytic), not from the written polylines alone.
+- Cap sections thinner than 2 d (no inner section left) are dropped. Add sections between the last surviving one and
+  the end if the inner body's end needs them to be followed (as `wing_offset` refines), within its section cap.
+- **Inner tip point**: the outermost point of the inner body along the span (where its sections shrink to nothing,
+  where the upper and lower offsets meet). All inner guides end on it, as the outer guides end on the outer tip point,
+  so the existing tip-point recipe (guides' common end vertex) applies unchanged. Say how it is found and how far it
+  is from the outer surface.
+- Inner guides at the same chord fractions as the outer ones, through every inner section, ending on the inner tip
+  point. Where an inward offset has trimmed a section's nose or tail, cut and place the guide points as the Wing tab
+  offset does (*How the offset is worked out*: sections cut at their foremost point, halves where creased).
+- **Readings, not new rules**: wall over wing and cap between sections (model surfaces, both directions), with min,
+  max, 1st/99th percentile and where the extremes sit; every crease (station, side, turn angle); where sections were
+  dropped; the inner tip's distance to the outer skin. **Refuse** only if the inner body touches or crosses the outer.
+  Wall at every written inner section point must be d within 0.005 mm (≥ d inside a trim zone); between sections,
+  report.
+- If the cap cannot be offset this way at all (e.g. the inner sections cannot be cut consistently for the guides),
+  stop and report what breaks and where, with numbers. Do not switch to the re-cap fallback on your own.
 
 ### 3. Inner bundle
 
 - A complete bundle of today's format in its own folder, built by the same code path as the outer one, with every
   curve and feature name prefixed `inner_` (no collisions with the outer bundle in one part): curves, the
   Boundary (`inner_tip_boundary`), the tip sketch. Add an `offset-report.json` (format
-  `airfoil-converter-tip-offset-report`, version 1) with d, the derived reach, the seam check, the wall readings,
+  `airfoil-converter-tip-offset-report`, version 1) with d, the wall readings, creases, dropped sections, the inner tip point,
   flags and refusals, plus the outer bundle's manifest SHA-256 so the two cannot be mismatched. List it in the
   manifest; extend `swboundary`'s inventory check to accept it.
 - Python API: `tip.build` gains the option (e.g. `inward_offset_mm`) or a sibling function; MCP: `build_tip` gains
@@ -136,13 +143,13 @@ Scope: wing + round cap only. Winglets are out of scope (they must not break; th
 ## Acceptance (offline, before the hand-off)
 
 - Full Converter suite green; outer bundle byte-identical with and without the offset.
-- Flared r1b at d = 0.8 and 1.2: inner bundles ready; wing wall d ± 0.005 mm in the model; cap wall readings
-  reported; seam checks pass; preview images looked at (the inner body visibly inside, no pinch, no crossing).
+- Flared r1b at d = 0.8 and 1.2: inner bundles ready; wall d ± 0.005 mm at every inner section point in the
+  model (wing and cap); between-section wall, creases and dropped sections reported; seam checks pass; preview images looked at (the inner body visibly inside, no pinch, no crossing).
 - Each step reviewed by a fresh subagent given the code and this spec (not your conclusions) before building on it.
 
 ## Not in this plan
 
-Outward offset; winglet offsets; the Wing tab window; changes to Wing Builder's wing law or cap law; merging
+Outward offset; the re-capped inner tip (fallback, only if SolidWorks refuses the offset cap); winglet offsets; the Wing tab window; changes to Wing Builder's wing law or cap law; merging
 anything; SolidWorks runs.
 
 ## Progress
