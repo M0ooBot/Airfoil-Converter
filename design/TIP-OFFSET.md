@@ -375,3 +375,16 @@ No geometry change: the r1b bundles are byte-identical (outer 0341541f…, inner
 The Wing Builder STEP check (`runs/flared-wing/offset/check_offset.py`) was reworked in the same round: ON counts
 as inside, the exact least skin gap and both wall directions are gated in a ±0.012 mm band outside the trim zones,
 and the wall is compared with the model's readings.
+
+### Follow-ups for after the designer's run at b1ef60d (review 4; no code change now)
+
+The designer runs `swboundary --inner` at b1ef60d, so these wait:
+
+- **Compare feature names, not rows.** `_remove_inner_features` and the "outer's alone again" test compare whole
+  `boundary_features()` rows (`name|type|code[|warn]`); a change in the outer feature's error or warning flag after
+  the inner phase would read as a foreign feature or a changed part. Compare names (and types) only, and report
+  the outer's code separately.
+- **Messages.** The inner refusal text is embedded in sentences that add their own period, giving "..": strip a
+  trailing period before embedding. When the run fails after the outer STEP was already exported (a failed save
+  or rebuild), `main` prints "Boundary build failed" and exits 1 without saying the STEP exists; say which
+  artifacts were written and that they are not verified.
