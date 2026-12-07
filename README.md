@@ -709,6 +709,22 @@ survives a forced rebuild. A missing common guide-end vertex stops the build
 at the tip sketch. A SolidWorks refusal stops the build and is recorded in
 the receipt.
 
+To build an inner (offset) bundle with its outer one, give the inner bundle
+with `--inner`:
+
+```
+python -m airfoil_converter.swboundary C:\work\wing\tip-bundle --inner C:\work\wing\tip-bundle-inner --out C:\work\wing\tip-result
+```
+
+Both bundles are validated first; the inner one must name the outer one's
+manifest in its `offset-report.json` and record no refusal, and an inner
+bundle given alone is refused. The outer Boundary is built as above, then the
+inner curves, tip point and Boundary go into the same part with no merge, and
+the part must hold exactly two fault-free solids. One STEP holds both. If the
+inner Boundary is refused before it changes the part's bodies, the outer body
+is exported and saved alone, the receipt's `inner` says why and the command
+exits with 3; if it changed the bodies and still failed, nothing is exported.
+
 **Keep Edit Feature closed on the Boundary.** Keep the rollback bar below it
 and leave `tip_point` alone once the Boundary exists. SolidWorks can spend
 minutes re-solving the curves.

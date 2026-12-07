@@ -1,4 +1,8 @@
-"""Build one native SolidWorks Boundary from an Airfoil Converter tip bundle."""
+"""Build one native SolidWorks Boundary from an Airfoil Converter tip bundle.
+
+With --inner, an inner (offset) bundle built from that bundle has its Boundary built in the same part after the
+outer one: two solid bodies, no merge, one STEP. An inner bundle is never built on its own.
+"""
 
 from __future__ import annotations
 
@@ -27,7 +31,8 @@ SIDECARS = {
     "tip-report.json": "airfoil-converter-tip-report",
 }
 # Written beside the others in an inner (offset) bundle only.
-OPTIONAL_SIDECARS = {"offset-report.json": "airfoil-converter-tip-offset-report"}
+OFFSET_REPORT = "offset-report.json"
+OPTIONAL_SIDECARS = {OFFSET_REPORT: "airfoil-converter-tip-offset-report"}
 OUTPUTS = ("boundary.STEP", "boundary.SLDPRT", "boundary-rebuilt.SLDPRT")
 
 
@@ -62,8 +67,10 @@ def _read_file(path: Path) -> bytes:
     return path.read_bytes()
 
 
-def _load_bundle(folder: Path) -> tuple[dict, str, dict[str, bytes]]:
-    """Verify the file inventory, provenance, and the supported recipe before CAD."""
+def _load_bundle(folder: Path, with_documents: bool = False):
+    """Verify the file inventory, provenance, and the supported recipe before CAD.
+
+    Returns the plan, the manifest's SHA-256 and the curve bytes (and the parsed sidecars with_documents)."""
     manifest = _read_file(folder / MANIFEST)
     sums = json.loads(manifest)
     plan_bytes = _read_file(folder / PLAN)
@@ -98,7 +105,44 @@ def _load_bundle(folder: Path) -> tuple[dict, str, dict[str, bytes]]:
                          prefix="inner_" if "offset-report.json" in documents else "")
     except (AttributeError, KeyError, TypeError, IndexError) as exc:
         raise ValueError(f"Malformed Boundary bundle: {exc}") from exc
-    return plan, sha256(manifest).hexdigest(), {leaf: contents[leaf] for leaf in files.values()}
+    loaded = plan, sha256(manifest).hexdigest(), {leaf: contents[leaf] for leaf in files.values()}
+    return (*loaded, documents) if with_documents else loaded
+
+
+INNER_PREFIX = "inner_"
+
+
+def load_pair(outer: Path, inner: Optional[Path]):
+    """Load the outer bundle and, with inner, the inner (offset) bundle built from it.
+
+    A bundle carrying an offset report is an inner bundle and is built only beside its outer one: the report must
+    name this outer bundle's manifest, be ready and record no refusal, and no feature name may be in both.
+    """
+    plan, digest, curves, documents = _load_bundle(outer, with_documents=True)
+    if OFFSET_REPORT in documents:
+        raise ValueError(f"{outer} is an inner (offset) bundle. Build it beside its outer bundle: "
+                         "pass the outer bundle and --inner with this one.")
+    if inner is None:
+        return (plan, digest, curves), None
+    iplan, idigest, icurves, idocs = _load_bundle(inner, with_documents=True)
+    report = idocs.get(OFFSET_REPORT)
+    _require(report is not None, f"{inner} is not an inner (offset) bundle: it has no {OFFSET_REPORT}.")
+    try:
+        _require(report["outer_manifest_sha256"] == digest,
+                 "The inner bundle was built from another outer bundle (its offset report names outer manifest "
+                 f"{report['outer_manifest_sha256'][:12]}..., this outer bundle's is {digest[:12]}...).")
+        _require(report.get("refusals") == [] and idocs["tip-report.json"]["passes"] is True,
+                 "The inner bundle's offset report records a refusal.")
+        _require(isinstance(report["inward_offset_mm"], (int, float)) and report["inward_offset_mm"] > 0,
+                 "The inner bundle's offset report has no inward offset.")
+    except (KeyError, TypeError) as exc:
+        raise ValueError(f"Malformed offset report: {exc}") from exc
+    outer_names = {n.casefold() for n in [*plan["imports"], "tip_point", "tip_boundary",
+                                          *(j["name"] for j in plan["joins"])]}
+    inner_names = {n.casefold() for n in [*iplan["imports"], INNER_PREFIX + "tip_point",
+                                          INNER_PREFIX + "tip_boundary", *(j["name"] for j in iplan["joins"])]}
+    _require(not outer_names & inner_names, "The outer and inner bundles share feature names.")
+    return (plan, digest, curves), (iplan, idigest, icurves, report)
 
 
 def _validate_recipe(plan: dict, tip: dict, contents: Mapping[str, bytes], prefix: str = "") -> None:
@@ -165,10 +209,11 @@ def _body_signature(census: Mapping[str, Any]) -> tuple:
     )
 
 
-def _reserve_output(bundle: Path, folder: Path) -> Path:
+def _reserve_output(bundle: Path, folder: Path, inner: Optional[Path] = None) -> Path:
     target = folder.resolve()
-    _require(target != bundle and bundle not in target.parents,
-             "The output directory must be outside the input bundle.")
+    for source in (bundle, inner):
+        _require(source is None or (target != source and source not in target.parents),
+                 "The output directory must be outside the input bundle.")
     target.mkdir(parents=True, exist_ok=True)
     _require(not any(target.iterdir()), f"Output directory must be empty: {target}")
     return target
@@ -191,9 +236,79 @@ def _verify_artifact(path: Path, record: Mapping[str, Any]) -> None:
         raise swcom.SolidWorksError(f"Artifact bytes differ from the recorded copy: {path}")
 
 
+def _build_inner(sw: SolidWorks, plan: dict, curves: Mapping[str, bytes], folder: Path, record: dict,
+                 checkpoint: Callable[[str], None]) -> dict:
+    """Import the inner bundle's curves into the part holding the outer Boundary, tie its tip, insert its Boundary
+    (no merge), and check the part now holds exactly two fault-free solids. Returns the census."""
+    staged = Path(mkdtemp(prefix="inner-curves-", dir=folder))
+    snapshot = record["curve_snapshot"] = {"path": str(staged), "sha256": {}}
+    for leaf, data in curves.items():
+        with (staged / leaf).open("xb") as handle:
+            handle.write(data)
+        snapshot["sha256"][leaf] = sha256(data).hexdigest()
+    record["import_count"] = 0
+    for name in plan["imports"]:
+        leaf = plan["files"][name]
+        _require(_read_file(staged / leaf) == curves[leaf], f"Staged inner curve changed: {leaf}")
+        actual = sw.insert_curve(str(staged / leaf), name)
+        if actual != name:
+            raise swcom.SolidWorksError(f"Curve name read back as {actual!r}, expected {name!r}.")
+        record["import_count"] += 1
+    record["join_count"] = 0
+    for join in plan["joins"]:
+        actual = sw.insert_composite_curve(join["curves"], join["name"])
+        if actual != join["name"]:
+            raise swcom.SolidWorksError(f"Composite name read back as {actual!r}, expected {join['name']!r}.")
+        record["join_count"] += 1
+    checkpoint(f"imported {record['import_count']} inner curves and joined {record['join_count']}")
+    tangents, boundary = plan["ops"][:2]
+    guides = [item["curve"] for item in boundary["d2"]]
+    tip = plan["tip"]
+    point_settings = plan["settings"]["tip_constraint"]
+    point = sw.insert_sketch_point(tip, point_settings["name"])
+    if point != point_settings["name"]:
+        raise swcom.SolidWorksError("Inner tip sketch name did not match the plan.")
+    constraint = record["tip_constraint"] = sw.tie_point_to_guide_end(point, guides, tip)
+    if (constraint.get("method") != "relation" or constraint.get("passed") is not True
+            or constraint.get("status_after") != point_settings["constrained_status"]
+            or not math.dist(constraint["tip_mm"], tip) <= point_settings["tolerance_mm"]):
+        raise swcom.SolidWorksError("The inner tip sketch failed the constraint or position check.")
+    checkpoint("tied the inner tip with a coincident relation")
+    row = {"op": "tangents", "name": INNER_PREFIX + "tangents"}
+    record["ops"].append(row)
+    row.update(sw.guide_end_tangents(tangents["pairs"], constraint["tip_mm"]))
+    row = {"op": "boundary", "name": boundary["name"]}
+    record["ops"].append(row)
+    d1 = boundary["d1"][:-1] + [{"point": point}]
+    row.update(sw.insert_boundary(d1, boundary["d2"], boundary["name"], plan["picks"]))
+    if row.get("selection_complete") is not True:
+        raise swcom.SolidWorksError("Inner Boundary selection failed or read back incomplete.")
+    if row.get("features_added") == 0:
+        raise swcom.SolidWorksError("SolidWorks would not build the inner Boundary")
+    feature = row.get("feature", {})
+    if (row.get("features_added") != 1 or feature.get("name") != boundary["name"]
+            or feature.get("type") != "NetBlend" or feature.get("error") != 0):
+        raise swcom.SolidWorksError("The inner Boundary feature failed its type, count, or error check.")
+    readback = row["readback"] = sw.boundary_counts(boundary["name"])
+    row["whats_wrong"] = sw.whats_wrong()
+    census = row["bodies"] = sw.body_census()
+    if (readback.get("d1_count") != len(d1) or readback.get("d2_count") != len(boundary["d2"])
+            or [readback.get("d1_influence"), readback.get("d2_influence")]
+            != plan["settings"]["boundary_readback"]["curve_influence"]
+            or readback.get("merge_result") is not False):
+        raise swcom.SolidWorksError("The inner Boundary definition did not match the plan.")
+    solids = census.get("solid", [])
+    if len(solids) != 2 or census.get("sheet") or any(body.get("faults") for body in solids):
+        raise swcom.SolidWorksError(f"Expected two fault-free solid bodies and no sheets after the inner Boundary; "
+                                    f"the part holds {len(solids)} solids and {len(census.get('sheet', []))} sheets.")
+    return census
+
+
 def _run(attach: Callable[[], SolidWorks], plan: dict, bundle: Path, folder: Path,
          manifest_sha256: str, curves: Mapping[str, bytes], *,
-         requested_pid: Optional[int] = None) -> dict:
+         requested_pid: Optional[int] = None, inner: Optional[tuple] = None,
+         inner_bundle: Optional[Path] = None) -> dict:
+    """Build the outer Boundary and, given inner (its loaded bundle), the inner Boundary in the same part."""
     source = plan["source"]
     receipt = {
         "format": "wing-builder-single-boundary-receipt",
@@ -329,6 +444,32 @@ def _run(attach: Callable[[], SolidWorks], plan: dict, bundle: Path, folder: Pat
         receipt["netblend_features"] = sw.boundary_features()
         checkpoint("read the Boundary feature and its as-built bodies")
 
+        if inner is not None:
+            iplan, idigest, icurves, ireport = inner
+            record = receipt["inner"] = {
+                "manifest_sha256": idigest, "bundle_dir": str(inner_bundle),
+                "inward_offset_mm": ireport["inward_offset_mm"], "outcome": "pending", "ops": [],
+            }
+            outer_bodies = as_built
+            try:
+                as_built = _build_inner(sw, iplan, icurves, folder, record, checkpoint)
+            except (swcom.SolidWorksError, ValueError) as exc:
+                record["outcome"] = "refused"
+                record["error"] = str(exc)
+                if getattr(exc, "diagnostics", None) is not None:
+                    record["diagnostics"] = exc.diagnostics
+                after = record["bodies_after"] = sw.body_census()
+                if _body_signature(after) != _body_signature(outer_bodies):
+                    # the inner Boundary went in but failed its checks: the part no longer holds the outer alone
+                    raise swcom.SolidWorksError(
+                        f"The inner Boundary failed ({exc}) after changing the part's bodies; nothing was exported. "
+                        "Build the outer bundle alone to get its body.") from exc
+                checkpoint(f"the inner Boundary was refused ({exc}); the outer body stays and is exported alone")
+            else:
+                record["outcome"] = "built"
+                receipt["netblend_features"] = sw.boundary_features()
+                checkpoint("built the inner Boundary in the same part: two solid bodies")
+
         row = start_op(export)
         diagnostics_key = "export"
         exported = row["export"] = sw.export_artifact(str(folder / export["leaf"]))
@@ -382,13 +523,16 @@ def _run(attach: Callable[[], SolidWorks], plan: dict, bundle: Path, folder: Pat
     return receipt
 
 
-def build_boundary(sw: SolidWorks, plan: Path, folder: Path) -> dict:
-    """Build from a bundle's boundary-plan.json and write the receipt under folder."""
+def build_boundary(sw: SolidWorks, plan: Path, folder: Path, inner: Optional[Path] = None) -> dict:
+    """Build from a bundle's boundary-plan.json and write the receipt under folder; with inner (an inner bundle's
+    folder), build its Boundary in the same part after the outer one."""
     plan = Path(plan)
     _require(plan.name == PLAN, f"Expected {PLAN}: {plan}")
     bundle = plan.parent.resolve()
-    verified, digest, curves = _load_bundle(bundle)
-    return _run(lambda: sw, verified, bundle, _reserve_output(bundle, Path(folder)), digest, curves)
+    inner_bundle = Path(inner).resolve() if inner is not None else None
+    (verified, digest, curves), loaded_inner = load_pair(bundle, inner_bundle)
+    out = _reserve_output(bundle, Path(folder), inner_bundle)
+    return _run(lambda: sw, verified, bundle, out, digest, curves, inner=loaded_inner, inner_bundle=inner_bundle)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -396,19 +540,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("bundle", type=Path, help="directory containing the verified tip bundle")
     parser.add_argument("--out", type=Path, required=True, help="new or empty output directory")
     parser.add_argument("--pid", type=int, help="exact running SolidWorks process ID")
+    parser.add_argument("--inner", type=Path,
+                        help="an inner (offset) bundle built from this one: its Boundary goes in the same part")
     args = parser.parse_args(argv)
     if args.pid is not None and args.pid <= 0:
         parser.error("--pid must be a positive process ID")
     try:
         bundle = args.bundle.resolve()
-        plan, digest, curves = _load_bundle(bundle)
-        folder = _reserve_output(bundle, args.out)
+        inner_bundle = args.inner.resolve() if args.inner is not None else None
+        (plan, digest, curves), inner = load_pair(bundle, inner_bundle)
+        folder = _reserve_output(bundle, args.out, inner_bundle)
         attach = partial(swcom.connect, pid=args.pid, require_single=True)
-        _run(attach, plan, bundle, folder, digest, curves, requested_pid=args.pid)
+        receipt = _run(attach, plan, bundle, folder, digest, curves, requested_pid=args.pid, inner=inner,
+                       inner_bundle=inner_bundle)
     except Exception as exc:
         print(f"Boundary build failed: {exc}", file=sys.stderr)
         return 1
     print(folder / RECEIPT)
+    if inner is not None and receipt["inner"]["outcome"] != "built":
+        print(f"The inner Boundary was refused: {receipt['inner'].get('error')}. The outer body was built, "
+              "exported and saved alone.", file=sys.stderr)
+        return 3
     return 0
 
 

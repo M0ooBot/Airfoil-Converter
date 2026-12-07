@@ -271,3 +271,86 @@ Flared r1b after the fixes (bundles in `~/scratch-wb/tip-offset/r1b-<d>/`):
 | From outer, min | wing 0.799506, cap 0.799373 | wing 1.199819, cap 1.199877 |
 | Last section | end, chord 3.84 mm | end, chord 4.51 mm |
 | Reviewer's analyse.py, drawn splines min | 0.799337 | 1.199793 |
+
+### Second review fixes and step 4 (builder, 2026-12-07)
+
+1. **Distinct trailing-edge guides (A1).** A blunt inner body's `te_upper` and `te_lower` guides take approach
+   rows at the strip's two corners only while the strip is at least MIN_STEP (0.01 mm) wide; once it has closed
+   they run on just forward of the edge, each on its own skin, to the tip. New gate: the least distance between
+   rows of two different guides (the tip row apart) must be at least 1e-7 mm (`guide_separation` in the report).
+   r1b: 6.5e-7 mm (0.8, upper_01/lower_01 at the nose cut) and 1.35e-6 mm (1.2); the outer bundle's own
+   te_upper/te_lower meet in their last four rows, so this is a gate the inner holds and the outer does not.
+2. **Tangent pairs from the geometry, end-corrected and checked (A2).** Rule, for any inner body: the closing
+   sections are lenses that shrink along their own chord line onto the tip, symmetric about their middle. Gated:
+   (le, te) (te_upper when blunt), the two ends of that line; and an upper and a lower guide that are point
+   reflections of each other through the tip (the pair with the least |f_upper + f_lower − 2 f*|, both at least
+   0.1 of the chord from the tip, f* the tip's fraction on the last section; ties to the pair further out).
+   Measured only: the upper and lower guides arriving nearest the tip's chord position, which cross the ridge
+   from the two skins. Each gated pair gets the outer guides' end correction (`guides.end_correction`, move at most
+   5e-4 mm), and a gated pair more than `swcom.GUIDE_TANGENT_LIMIT_DEG` (0.1°) off opposite on the written guides
+   refuses the bundle. r1b 0.8: le/te 0.0122° → 0.0000°, upper_10/lower_95 0.0145° → 0.0000°, moves 2e-6 mm;
+   1.2: 0.0210°/0.0242° → 0.0000°, moves 5e-6 mm. (The first try paired upper guides from the two ends: both arrive
+   tilted up, so they are not opposite: 6.2° on the synthetic blunt wing, end moves of 0.006–0.031 mm on r1b.)
+3. **Guide arrival (A3).** The fixed-fraction end sections are gone. The last 1 mm before the inner tip is left
+   to approach rows on the closing body's own sections (chords about 0.8 of the one before, down to 0.12 /
+   0.19 mm), and each guide keeps its place relative to the tip in proportion: at fraction f, the tip at f* on the
+   last section and f' on a closing one, it takes f' f / f* nose-side and f' + (1 − f')(f − f*)/(1 − f*)
+   tail-side. A fixed fraction swung the guides near the tip's chord position past the tip and back as the
+   sections' middles drifted onto it. Reading and gate: the largest turn between successive segments with a vertex
+   within 1 mm of the tip, at most max(10°, the outer bundle's own largest). A guide whose last row still turns
+   more than that into the tip drops trailing approach rows (none on r1b). Before → after, largest turn near the
+   tip: 0.8 34.13° (lower_52p5) → 6.55° (lower_50); 1.2 20.9° (lower_52p5) → 10.94° (lower_52p5); the outer
+   guides reach 15.4° (flared_lower_50). Last segments 0.014–0.060 mm (0.8) and 0.012–0.094 mm (1.2). The le, te
+   and 1–2 % guides still arrive 89.99° off the span with turns under 0.09°: they run along the closing ridge in
+   the tip's tangent plane, as the outer's arrive square to the span by construction.
+4. **The cut follows the outer nose (found while fixing A7).** Sections were cut at a nose crease within 0.25 mm of
+   the foremost point, else at the foremost point; where a lower-side crease was born 0.094 mm from the foremost
+   point (r1b 0.8, x = −320) the leading-edge guide jumped, the blend strayed 0.0055 mm thin and 0.0126 mm thick,
+   and refinement made it worse. Now the cut is where the outline passes from the upper skin's offset to the
+   lower's: the offset of the outer section's nose while it survives the trimming, else the crease where the
+   trimmed upper and lower offsets meet. One becomes the other exactly when a crease swallows the offset nose, so
+   the guide never jumps; a crease on one skin stays inside its half. r1b now needs no refinement at all.
+5. **Any inner failure keeps the outer (A4).** `build_tip_offset` turns any exception on the inner path into a
+   refusal naming its type; tested with a broken `build_inner`.
+6. **Stale inner removal (A5)** keeps a file that no longer matches the manifest and every file a project record
+   names (the same `_project_targets` rule `_publish_tip` uses; if the project owns any feature, all curves stay
+   and only the manifest goes). Tested with an edited and a project-owned inner curve, and with an inner bundle
+   whose publication fails.
+7. **Plane miss gated (A6).** An offset point whose foot did not converge into its plane by 1e-6 mm refuses the
+   section; such points are also left out of the tip search's lens.
+8. **Refinement and thick walls (A7).** A section is added between two whose blend strays more than 0.005 mm,
+   thick or thin (12 passes, gaps over 1 mm); between-section and drawn-guide readings fail beyond d ± 0.005 mm.
+9. **Nits (A8).** STRIP_MIN_FRACTION's comment, the unused `te`, and an outer folder of "." (or the root) now
+   needs offset.folder.
+10. **Step 4: `swboundary --inner`.** `load_pair` validates both bundles; the inner must carry an offset report
+   naming this outer manifest, ready, with no refusals, and no feature name may be in both; an inner bundle given
+   alone, a mismatched one, or an output folder inside either bundle is refused before SolidWorks. The outer
+   Boundary is built as before, then the inner curves (from their own verified snapshot), tip point (tied to the
+   inner guides' common end), tangent reading and Boundary (no merge) go into the same part, with the read-back
+   checked and exactly two fault-free solids and no sheets required. One STEP, save, forced rebuild and census
+   follow as before; the receipt gains `inner` (manifest, outcome, ops, snapshot). If the inner Boundary is
+   refused without changing the part's bodies, the outer is exported and saved alone, the receipt says why and
+   the command exits 3; if it changed the bodies and still failed, nothing is exported (exit 1). Without
+   `--inner` nothing changes. Fake-COM tests: two-body path and order, inner refusal (CLI exit 3), an inner that
+   faults after insertion, mismatched / refused / standalone / self-paired bundles, a three-curve join on an outer
+   bundle (test_swboundary.py); two Boundaries in one part with read-back and census (test_swcom.py).
+
+Tests: `tests/test_tip_offset.py` 28 (the full blunt build still marked slow, 7.7 min; it passed, te_upper and
+te_lower apart), `test_swboundary.py` 18, `test_swcom.py` 97. `-m 'not slow'` suite: 1129 passed, 7 deselected,
+616 s with the slow blunt build running beside it.
+
+Flared r1b now (Python 3.13.15, NumPy 2.4.6, SciPy 1.18.0; outer manifest 0341541f…, the as-built one):
+
+| | d = 0.8 | d = 1.2 |
+| --- | --- | --- |
+| Sections | 57: 34 wing, 23 cap, none added | 55: 34 wing, 21 cap, none added |
+| Dropped | cap 61–64 (< 2 d), 58–60 (last mm) | cap 59–64 (< 2 d), 56–58 (last mm) |
+| Cuts | 34 at the offset nose, 23 at an upper/lower crease | 11 / 44 |
+| Approach | 26 closing sections, chord 30.0 to 0.12 mm | 24, 30.0 to 0.19 mm |
+| Inner tip | s = 20.88683 mm, 0.80000002 mm from outer, f* 0.525 | s = 20.09743 mm, 1.20000002 mm, f* 0.515 |
+| Drawn sections | 0.798469–0.801886 | 1.198489–1.201060 |
+| Drawn guides | 0.799821–0.800114 | 1.199593–1.200105 |
+| Between sections | 0.798551–0.802969 | 1.198409–1.203517 |
+| From outer, min | wing 0.798542, cap 0.799319 | wing 1.198267, cap 1.199550 |
+| Largest turn, last mm | 6.55° (outer 15.4°) | 10.94° (outer 15.4°) |
+| Gated pairs | le/te, upper_10/lower_95: 0.0000° | le/te, upper_7p5/lower_95: 0.0000° |

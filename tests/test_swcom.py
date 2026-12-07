@@ -1359,7 +1359,7 @@ class _BoundaryDoc:
         self.selected.clear()
 
     def FeatureByName(self, name):
-        return self.features.get(name)
+        return self.features.get(name) or next((f for f in self.features.values() if f.Name == name), None)
 
     def GetFeatureCount(self):
         return len(self.features)
@@ -1433,9 +1433,10 @@ class _BoundaryDoc:
     def InsertNetBlend2(self, *args):
         self.calls.append(("InsertNetBlend2", args))
         if not self.refuse:
-            feature = _BoundaryFeature("Boundary1", swcom.BOUNDARY_TYPE_NAME)
+            count = sum(f.GetTypeName2 == swcom.BOUNDARY_TYPE_NAME for f in self.features.values()) + 1
+            feature = _BoundaryFeature(f"Boundary{count}", swcom.BOUNDARY_TYPE_NAME)
             feature.GetDefinition = _BoundaryDefinition(self)
-            self.GetLastFeatureAdded = self.features["tip_boundary"] = feature
+            self.GetLastFeatureAdded = self.features[f"Boundary{count}"] = feature
         return None
 
     def SaveAs3(self, path, version, options, export, advanced, errors, warnings):
@@ -1597,6 +1598,26 @@ def test_boundary_uses_native_picks_indexed_marks_and_feature_count(boundary_ses
             ("InsertNetBlend2", (1, 2, 1, False, 0.0001, True, False, True, True, False,
                                 -1, -1, False, -1, False, False, -1, False, -1, False, False)),
         ]
+
+
+def test_a_second_boundary_goes_in_the_same_part_and_both_read_back(boundary_session):
+    """The inner (offset) Boundary is inserted into the part that already holds the outer one."""
+    from types import SimpleNamespace
+
+    sw, _, doc, _ = boundary_session
+    sw.new_part()
+    _build_tip(sw)
+    args = ([{"curve": "station"}, {"point": "tip_point"}], [{"curve": "guide"}])
+    outer = sw.insert_boundary(*args, "tip_boundary", {"station": (25, -50, 77.5)})
+    inner = sw.insert_boundary(*args, "inner_tip_boundary", {"station": (25, -50, 77.5)})
+    assert outer["features_added"] == inner["features_added"] == 1
+    assert inner["feature"]["name"] == "inner_tip_boundary" and inner["feature"]["error"] == 0
+    for name in ("tip_boundary", "inner_tip_boundary"):
+        assert sw.boundary_counts(name)["merge_result"] is False
+    solid = lambda name: SimpleNamespace(Name=name, GetFaceCount=3, GetEdgeCount=4, GetVertexCount=3,  # noqa: E731
+                                         Check3=SimpleNamespace(Count=0))
+    doc.GetBodies2 = lambda kind, visible: [solid("tip_boundary"), solid("inner_tip_boundary")] if kind == 0 else None
+    assert [body["name"] for body in sw.body_census()["solid"]] == ["tip_boundary", "inner_tip_boundary"]
 
 
 def test_boundary_save_copy_verifies_evidence_and_refuses_overwrite(boundary_session, tmp_path):
