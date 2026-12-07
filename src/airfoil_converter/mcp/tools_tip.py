@@ -23,6 +23,7 @@ _REPORT = "tip-report.json"
 _TIP = "tip-point.json"
 _STATIONS = "stations.json"
 _JSON_FILES = {_PLAN, _REPORT, _TIP, _STATIONS}
+_OFFSET = "offset-report.json"   # an inner (offset) bundle only
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _CURVE = re.compile(r'[^<>:"/\\|?*\x00-\x1f\x7f]+\.sldcrv')
 _DEVICES = re.compile(r"(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])", re.IGNORECASE)
@@ -77,7 +78,7 @@ def _digest_map(body: bytes, base: str) -> Dict[str, str]:
     entries = json.loads(body, object_pairs_hook=unique)
     if not isinstance(entries, dict) or not _JSON_FILES <= entries.keys():
         raise ValueError("The tip manifest is missing required files.")
-    curves = entries.keys() - _JSON_FILES
+    curves = entries.keys() - _JSON_FILES - {_OFFSET}
     if not curves or any(
         not _CURVE.fullmatch(leaf) or not leaf.startswith(base + "_")
         or _DEVICES.fullmatch(leaf.split(".", 1)[0].rstrip(" "))
@@ -105,9 +106,11 @@ def _features(base: str, entries: Dict[str, str], report: bytes, plan: bytes) ->
     files, joins = plan_doc.get("files"), plan_doc.get("joins")
     if (not isinstance(files, dict) or not isinstance(joins, list)
             or any(leaf != f"{feature}.sldcrv" for feature, leaf in files.items())
-            or set(files.values()) != entries.keys() - _JSON_FILES):
+            or set(files.values()) != entries.keys() - _JSON_FILES - {_OFFSET}):
         raise ValueError("The Boundary plan and manifest list different curve files.")
-    names = list(files) + ["tip_point", "tip_boundary"]
+    # An inner bundle names its tip point and Boundary inner_tip_point and inner_tip_boundary.
+    prefix = "inner_" if _OFFSET in entries else ""
+    names = list(files) + [prefix + "tip_point", prefix + "tip_boundary"]
     for join in joins:
         if not isinstance(join, dict) or not isinstance(join.get("name"), str):
             raise ValueError("The Boundary plan has an invalid composite name.")
@@ -311,7 +314,7 @@ def _publish_tip(ctx: ServerContext, name: str, bundle: Dict[str, bytes],
                 retired.append(leaf)
         _commit_bundle(ctx, out, changes, sorted(retired))
 
-    return {
+    result = {
         "name": base,
         "folder": ctx.show(out),
         "manifest": ctx.show(paths[_MANIFEST]),
@@ -319,10 +322,13 @@ def _publish_tip(ctx: ServerContext, name: str, bundle: Dict[str, bytes],
         "tip_report": ctx.show(paths[_REPORT]),
         "tip_point": ctx.show(paths[_TIP]),
         "stations": ctx.show(paths[_STATIONS]),
-        "curve_count": len(entries) - len(_JSON_FILES),
+        "curve_count": len(entries) - len(_JSON_FILES) - (_OFFSET in entries),
         "changed_files": len(changes),
         "retired_curves": len(retired),
     }
+    if _OFFSET in entries:
+        result["offset_report"] = ctx.show(paths[_OFFSET])
+    return result
 
 
 def plan(ctx: ServerContext, law_source: ObjectArg, settings: ObjectArg) -> Dict[str, Any]:
@@ -337,24 +343,65 @@ def plan(ctx: ServerContext, law_source: ObjectArg, settings: ObjectArg) -> Dict
         raise Refused(str(exc)) from None
 
 
+def _offset_option(offset: Any) -> Dict[str, Any]:
+    if not isinstance(offset, dict) or not set(offset) <= {"inward_mm", "folder"} or "inward_mm" not in offset:
+        raise InputError('offset must be an object {"inward_mm": d, "folder": optional folder}.')
+    inward = offset["inward_mm"]
+    if isinstance(inward, bool) or not isinstance(inward, (int, float)) or not inward > 0 or inward == float("inf"):
+        raise InputError("offset inward_mm must be a distance above 0 mm.")
+    if "folder" in offset and not isinstance(offset["folder"], str):
+        raise InputError("offset folder must be a folder path.")
+    return offset
+
+
 def build(ctx: ServerContext, name: str, wing_stations: ObjectArg, law_source: ObjectArg,
           settings: ObjectArg, folder: Optional[str] = None, project: Optional[str] = None,
-          overwrite: bool = False) -> Dict[str, Any]:
-    """Build under the public supported envelope and publish in the workspace."""
+          overwrite: bool = False, offset: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Build under the public supported envelope and publish in the workspace.
+
+    With offset, also build the inner body offset inward by offset["inward_mm"] and publish it in
+    offset["folder"] (default: the outer folder with "-inner" appended, or "<name>-inner" in the default
+    location). A refused offset publishes only the outer bundle and says why.
+    """
     sources: List[str] = []
+    if offset is not None:
+        offset = _offset_option(offset)
     with ctx.lock:
         stations = _input(ctx, wing_stations, "wing stations", sources)
         source = _input(ctx, law_source, "cap law source", sources)
         options = _input(ctx, settings, "tip settings", sources)
         if folder is not None:
             ctx.output_folder(folder, make=False)
+        inner_folder = None
+        if offset is not None:
+            if "folder" in offset:
+                inner_folder = offset["folder"]
+            elif folder is not None:
+                inner_folder = folder.rstrip("/\\") + "-inner"
+            else:
+                default = os.path.dirname(ctx.writable(project, "project")) if project is not None else ctx.workspace
+                inner_folder = os.path.join(default, wing_base(name) + "-inner")
+            ctx.output_folder(inner_folder, make=False)
     core = _core()
+    inner = refusal = None
     with tempfile.TemporaryDirectory(prefix=".tip-build-", dir=ctx.workspace) as stage:
         try:
-            bundle = core.build_tip(name, stations, source, options, work_dir=stage, supported=True)
+            if offset is None:
+                bundle = core.build_tip(name, stations, source, options, work_dir=stage, supported=True)
+            else:
+                bundle, inner, refusal = core.build_tip_offset(
+                    name, stations, source, options, offset["inward_mm"], work_dir=stage, supported=True)
         except ValueError as exc:
             raise Refused(str(exc)) from None
-    return _publish_tip(ctx, name, bundle, folder, project, overwrite, reserved=sources)
+    result = _publish_tip(ctx, name, bundle, folder, project, overwrite, reserved=sources)
+    if offset is not None:
+        if inner is None:
+            result["offset"] = {"inward_mm": offset["inward_mm"], "refused": refusal}
+        else:
+            published = _publish_tip(ctx, "inner_" + wing_base(name), inner, inner_folder, project, overwrite,
+                                     reserved=sources)
+            result["offset"] = {"inward_mm": offset["inward_mm"], **published}
+    return result
 
 
 def register(server: Any, ctx: ServerContext) -> None:
@@ -368,7 +415,7 @@ def register(server: Any, ctx: ServerContext) -> None:
 
     def build_tip(name: str, wing_stations: ObjectArg, law_source: ObjectArg, settings: ObjectArg,
                   folder: Optional[str] = None, project: Optional[str] = None,
-                  overwrite: bool = False) -> Dict[str, Any]:
+                  overwrite: bool = False, offset: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Write the wing and rounded tip curves and a plan for one SolidWorks Boundary.
 
         Pass the wing-builder-law-stations record, cap law source and settings
@@ -377,8 +424,14 @@ def register(server: Any, ctx: ServerContext) -> None:
         project is given. The project is checked for feature ownership and
         stays read-only. A retry can replace its own verified files. Set
         overwrite to replace unmanaged or edited files. Requires the tip extra.
+
+        Optional offset {"inward_mm": d, "folder": ...} also writes the inner
+        body, every section offset inward by d mm, as a second bundle named
+        inner_<name> with offset-report.json (folder default: the outer folder
+        with -inner appended). A refused offset writes no inner bundle and the
+        result says why.
         """
-        return build(ctx, name, wing_stations, law_source, settings, folder, project, overwrite)
+        return build(ctx, name, wing_stations, law_source, settings, folder, project, overwrite, offset)
 
     add_tool(server, plan_tip, read_only=True, idempotent=True)
     add_tool(server, build_tip, destructive=True, idempotent=True)

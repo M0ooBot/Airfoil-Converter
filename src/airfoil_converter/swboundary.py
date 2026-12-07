@@ -26,6 +26,8 @@ SIDECARS = {
     "tip-point.json": "airfoil-converter-tip-point",
     "tip-report.json": "airfoil-converter-tip-report",
 }
+# Written beside the others in an inner (offset) bundle only.
+OPTIONAL_SIDECARS = {"offset-report.json": "airfoil-converter-tip-offset-report"}
 OUTPUTS = ("boundary.STEP", "boundary.SLDPRT", "boundary-rebuilt.SLDPRT")
 
 
@@ -70,7 +72,9 @@ def _load_bundle(folder: Path) -> tuple[dict, str, dict[str, bytes]]:
         files = plan["files"]
         _require(all(isinstance(name, str) and name and _portable_leaf(name, leaf)
                      for name, leaf in files.items()), "Invalid Boundary curve file map.")
-        expected = set(files.values()) | set(SIDECARS)
+        sidecars = {**SIDECARS, **{leaf: kind for leaf, kind in OPTIONAL_SIDECARS.items()
+                                   if isinstance(sums, dict) and leaf in sums}}
+        expected = set(files.values()) | set(sidecars)
         _require(isinstance(sums, dict) and set(sums) == expected
                  and {path.name for path in folder.iterdir()} == expected | {MANIFEST},
                  "Bundle files differ from the manifest inventory.")
@@ -81,9 +85,9 @@ def _load_bundle(folder: Path) -> tuple[dict, str, dict[str, bytes]]:
 
         _require(isinstance(plan["frame"], dict) and plan["frame"]
                  and isinstance(plan["source"], dict), "Invalid Boundary provenance.")
-        documents = {leaf: json.loads(contents[leaf]) for leaf in SIDECARS}
+        documents = {leaf: json.loads(contents[leaf]) for leaf in sidecars}
         for leaf, doc in documents.items():
-            _require(doc["format"] == SIDECARS[leaf] and type(doc["version"]) is int
+            _require(doc["format"] == sidecars[leaf] and type(doc["version"]) is int
                      and doc["version"] == 1 and doc["units"] == "mm"
                      and doc["frame"] == plan["frame"] and doc["source"] == plan["source"],
                      f"Incompatible bundle metadata: {leaf}")

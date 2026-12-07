@@ -324,6 +324,32 @@ def build_tip(name, wing_stations, law_source, settings, *, work_dir, supported=
     generated cap stations for measurement. It is distinct from the input
     wing-builder-law-stations document, which ends at the attachment.
     """
+    return _build_outer(name, wing_stations, law_source, settings, work_dir=work_dir, supported=supported)[0]
+
+
+def build_tip_offset(name, wing_stations, law_source, settings, inward_offset_mm, *, work_dir, supported=False,
+                     progress=None):
+    """The outer bundle exactly as build_tip writes it, and the bundle of its inner body offset inward by
+    inward_offset_mm (every curve and feature named "inner_...", plus offset-report.json).
+
+    Returns (outer files, inner files, refusal). A refused offset gives inner files None and the reason; the
+    outer bundle is unaffected. An outer bundle that cannot be built raises as build_tip does.
+    """
+    from .inner import build_inner
+    from .offset import OffsetRefusal
+
+    if (isinstance(inward_offset_mm, bool) or not isinstance(inward_offset_mm, (int, float))
+            or not isfinite(inward_offset_mm) or inward_offset_mm <= 0):
+        raise ValueError("inward_offset_mm must be a finite distance above 0 mm")
+    files, context = _build_outer(name, wing_stations, law_source, settings, work_dir=work_dir, supported=supported)
+    try:
+        inner = build_inner(context, files, inward_offset_mm, progress=progress)
+    except OffsetRefusal as refusal:
+        return files, None, str(refusal)
+    return files, inner, None
+
+
+def _build_outer(name, wing_stations, law_source, settings, *, work_dir, supported=False):
     law, settings, schedule = _prepare(law_source, settings, supported)
     frame = law.source.frame
     wing_s, wing_records, provenance = _wing_input(wing_stations, frame)
@@ -392,4 +418,9 @@ def build_tip(name, wing_stations, law_source, settings, *, work_dir, supported=
     files["boundary-plan.json"] = _json_bytes(boundary)
     files["tip-report.json"] = _json_bytes(report)
     files[MANIFEST] = _json_bytes({leaf: writer.sha256_hex(data) for leaf, data in files.items()})
-    return files
+    context = {
+        "name": stem, "law": law, "settings": settings, "schedule": schedule, "build": build,
+        "wing_count": len(wing_records), "wing_s": wing_s, "frame": frame, "provenance": provenance,
+        "input_sha256": report["input_sha256"], "specs": specs, "pairs": pairs,
+    }
+    return files, context

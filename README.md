@@ -713,6 +713,37 @@ the receipt.
 and leave `tip_point` alone once the Boundary exists. SolidWorks can spend
 minutes re-solving the curves.
 
+### Inner offset
+
+`build_tip` can also write the inner body of a shell: give it
+`"offset": {"inward_mm": 1.2}` (and optionally a `"folder"`; the default is
+the outer folder with `-inner` appended). From Python,
+`tip.build.build_tip_offset(...)` returns the outer bundle, byte for byte
+what `build_tip` writes, and the inner one.
+
+Every section of the outer bundle, wing and cap alike, is offset as the Wing
+tab offsets a rib: each point of the skin is moved the offset along its
+normal, in 3D, the move is slid along the span until it lands in the
+section's plane, and the offset is trimmed where it crosses itself or the
+other skin. The skin is modelled as SolidWorks draws it on the wing (its
+sections and a guide through every point of them) and from the cap law on the
+cap. A blunt trailing edge closes to a sharp inner one; an offset too small for
+that is refused with the smallest one that works. Where the nose is tighter
+than the offset the inner section comes to a crease. Cap sections thinner than
+twice the offset have no inner section; the inner body closes on its own tip
+point, the last point along the span still the offset clear of the skin, and
+every inner guide ends there. Sections are written in halves cut at their
+foremost point and joined, as the Wing tab writes an offset wing.
+
+The inner bundle names everything `inner_...` (`inner_tip_point`,
+`inner_tip_boundary`) so it can be built in the same part as the outer one.
+Its `offset-report.json` lists every section, every crease with its turn
+angle, the dropped cap sections, the inner tip, and the wall measured at every
+written point and between the sections in both directions, with the outer
+bundle's manifest hash. An offset is refused when the inner body would touch
+or cross the outer skin, when its trailing edge stays blunt, or when a wing
+section has nothing left inside the offset.
+
 ### Measured shapes
 
 | Shape | Supported cases and observations |
