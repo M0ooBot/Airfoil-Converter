@@ -1,5 +1,8 @@
+import ast
 import copy
+from hashlib import sha256
 import json
+from pathlib import Path
 
 import pytest
 
@@ -56,6 +59,40 @@ def test_spline_source_reconstructs_native_and_projects_jets():
     np.testing.assert_allclose(side.sample_jets([0.5], source.span), [expected])
     np.testing.assert_allclose(source.trailing_profile.jets(0.25, source.span),
                                [[2, 0, -0.25], *expected[1:]])
+
+
+def test_canted_spline_source_has_identical_scalar_and_batched_jets():
+    document = _document("spline", blunt=False)
+    angle = np.pi / 7
+    document["span"] = [np.sin(angle), np.cos(angle), 0]
+    document["chord"] = [0, 0, 1]
+    for side in document["sides"]:
+        for coefficients in side["coefficients"]:
+            coefficients[1] = [np.pi, np.e, 0.37]
+            coefficients[2] = [1.1, 1.2, 1.3]
+    source = read_source(document)
+    parameters = np.array([0.0, 0.002731, 0.391, 0.99913, 1.0])
+    for side in source.sides:
+        batch = side.sample_jets(parameters, source.span)
+        np.testing.assert_array_equal([side.jets(u, source.span) for u in parameters], batch)
+        np.testing.assert_array_equal(side.sample_jets(parameters[:, None], source.span)[:, 0], batch)
+
+
+def test_copied_projection_helpers_match_the_wing_builder_d4_digest():
+    path = Path(__file__).resolve().parents[1] / "src/airfoil_converter/tip/source.py"
+    text = path.read_text(encoding="utf-8")
+    lines = text.splitlines(keepends=True)
+    statements = {node.name: node for node in ast.parse(text).body
+                  if isinstance(node, (ast.FunctionDef, ast.ClassDef))}
+    helpers = []
+    for name in ("_project_jets", "_LawSide", "_TrailingFace"):
+        node = statements[name]
+        start = min((item.lineno for item in node.decorator_list), default=node.lineno)
+        helpers.extend(lines[start - 1:node.end_lineno])
+    # Matches Wing Builder's test_converter_boundary_port_drift.py (D4).
+    assert sha256("".join(helpers).encode("utf-8")).hexdigest() == (
+        "b0ad2932a073c5e92cc5e31813039e32e1235164892148352d25cbd53d0a77a4"
+    )
 
 
 def test_recorded_source_replays_exact_floats_and_copies_results():

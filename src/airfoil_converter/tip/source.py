@@ -1,7 +1,7 @@
 """Read the version 1 cap-law source record without a CAD dependency.
 
 _project_jets, _LawSide and _TrailingFace are copied from Wing Builder
-2ade6f6ce6218c1822789e541a97fcf09bb4b5da, src/planeopt/phase0_cap_law_source.py.
+c3773358c3b535c0dc16207fa78055560c585415, src/planeopt/phase0_cap_law_source.py.
 """
 
 from __future__ import annotations
@@ -14,14 +14,17 @@ import numpy as np
 from scipy.interpolate import BSpline
 
 
-def _project_jets(native, span):
+def _project_jets(native, span, *, project_together=False):
     point, first, second = np.moveaxis(native, -2, 0)
-    speed = first @ span
+    if project_together:
+        speed, acceleration = np.moveaxis(native[..., 1:, :] @ span, -1, 0)
+    else:
+        speed, acceleration = first @ span, second @ span
     if np.any(np.abs(speed) < 1e-10):
         raise ValueError("Parent skin has no span derivative at the attachment")
     speed = speed[..., None]
     slope = first / speed
-    curvature = (second - slope * (second @ span)[..., None]) / speed**2
+    curvature = (second - slope * acceleration[..., None]) / speed**2
     return np.stack((point, slope, curvature), axis=-2)
 
 
@@ -34,7 +37,11 @@ class _LawSide:
 
     def sample_jets(self, parameters, span):
         """Point and first and second span derivatives at each cosine-grid parameter."""
-        return _project_jets(self.native(parameters), span)
+        native = self.native(parameters)
+        # Project both derivative rows together for a single parameter so NumPy
+        # uses the same matrix-vector arithmetic as a batch of parameters.
+        single = native.ndim == 2 or native.shape[-3] == 1
+        return _project_jets(native, span, project_together=single)
 
 
 @dataclass(frozen=True)
