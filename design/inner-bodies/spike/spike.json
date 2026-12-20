@@ -4,16 +4,16 @@
   "units": "mm",
   "notes": {
     "start_y": "Pinned cap starts and reaches from the S3F probe (design/INNER-BODIES.md): the aircraft height at which the start plane cuts the line through the sections' leading edges.",
-    "cap_sections_up_to": "Cap sections are written up to this fraction of the reach; past it the guides alone shape the cap. SolidWorks built in250 with three cap sections beside all 36 guides and refused five or more; it refused in265 with two or three and built it with one.",
+    "cap_sections_up_to": "Cap sections are written up to this fraction of the reach: 0.15 gives one, 0.34 three. Past it the guides alone shape the cap. One is the recommended setting: SolidWorks refused in265 with two or three, and a 2.5 mm body built with three did not reopen as the same solid. in150b and in165b were built with three and keep that setting.",
     "guide_row_ratio": "Past s = 0.34 each guide row stands at this times the s before it. The thicker 1.5 and 1.65 mm caps need 0.65 to keep the guides' turn near the tip under the outer guides' own.",
     "fw_v1_sha256": "The FW-v1 files the pinned starts and reaches were worked out on. Any other file is refused."
   },
   "end_station": "fin_s041",
   "close_at_chord": 0.5,
-  "cap_sections_up_to": 0.34,
+  "cap_sections_up_to": 0.15,
   "guide_row_ratio": 0.6,
   "bodies": {
-    "in250b": {
+    "in250c": {
       "depth": 2.5,
       "start_y": 60.160275620218144,
       "reach": 10.376114206553657
@@ -21,20 +21,21 @@
     "in265c": {
       "depth": 2.65,
       "start_y": 60.160275620218144,
-      "reach": 8.819697075570609,
-      "cap_sections_up_to": 0.15
+      "reach": 8.819697075570609
     },
     "in150b": {
       "depth": 1.5,
       "start_y": 80,
       "reach": 9.75801102674536,
-      "guide_row_ratio": 0.65
+      "guide_row_ratio": 0.65,
+      "cap_sections_up_to": 0.34
     },
     "in165b": {
       "depth": 1.65,
       "start_y": 80,
       "reach": 8.587049703535916,
-      "guide_row_ratio": 0.65
+      "guide_row_ratio": 0.65,
+      "cap_sections_up_to": 0.34
     }
   },
   "fw_v1_sha256": {
