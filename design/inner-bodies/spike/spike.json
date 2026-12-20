@@ -1,0 +1,30 @@
+{
+  "format": "inner-bodies-spike",
+  "version": 1,
+  "units": "mm",
+  "note": "Pinned cap starts and reaches from the S3F probe (design/INNER-BODIES.md). start_y is the aircraft height at which the start plane cuts the line through the sections' leading edges.",
+  "end_station": "fin_s041",
+  "close_at_chord": 0.5,
+  "bodies": {
+    "in250": {
+      "depth": 2.5,
+      "start_y": 60.160275620218144,
+      "reach": 10.376114206553657
+    },
+    "in150": {
+      "depth": 1.5,
+      "start_y": 80,
+      "reach": 9.75801102674536
+    },
+    "in165": {
+      "depth": 1.65,
+      "start_y": 80,
+      "reach": 8.587049703535916
+    },
+    "in265": {
+      "depth": 2.65,
+      "start_y": 60.160275620218144,
+      "reach": 8.819697075570609
+    }
+  }
+}
