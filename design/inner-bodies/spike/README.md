@@ -11,11 +11,12 @@ SW-Agent. The FW-v1 repo is only read.
 |---|---|---|---|---|
 | `in250b` | 2.5 mm | 3 | 0.60 | builds; with five or more cap sections it was refused |
 | `in265c` | 2.65 mm | 1 | 0.60 | builds; with two or three cap sections it was refused |
-| `in150b` | 1.5 mm | 3 | 0.65 | not reported yet |
-| `in165b` | 1.65 mm | 3 | 0.65 | not reported yet |
+| `in150b` | 1.5 mm | 3 | 0.65 | builds; its STEP passes `check_step.py` |
+| `in165b` | 1.65 mm | 3 | 0.65 | builds; its STEP passes `check_step.py`, and so does the pair |
 
-The two that build are right to 0.007 mm below the crest, and to 0.029 mm (`in250b`) and 0.039 mm (`in265c`) at it, read at
-the check points by `build-inner.cs`.
+`in250b` and `in265c` are right to 0.007 mm below the crest, and to 0.029 and 0.039 mm at it, read at the check points by
+`build-inner.cs`. The STEPs of `in150b` and `in165b` hold the wall within 0.005 mm of the depth below the caps, never fall
+under it in them, and leave a joint gap of 0.1489 to 0.1511 mm below the caps and at least 0.1500 mm in them.
 
 - **`cap_sections_up_to`**, for all bodies or one: cap sections are written up to this fraction of the reach. Above it
   the guides alone shape the cap, with a row at each of nine heights all the same. Too many cap sections beside all 36
