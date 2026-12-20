@@ -12,6 +12,7 @@ Needs numpy and scipy. No SolidWorks is called.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import sys
@@ -83,16 +84,11 @@ class RowSkin(offset.OuterSkin):
 class Wing:
     """S3F's starboard half: the stations its master Boundary was built from, then every archived cap ring."""
 
-    def __init__(self, repo, end_station):
-        self.sources = {}
-
-        def load(path):
-            data = (repo / path).read_bytes()
-            self.sources[path] = sha256(data).hexdigest()
-            return json.loads(data)
-
-        profiles = load(f"{MASTER}/curve-plan.json")["profiles"]
-        sections, rings = load(f"{STUDY}/sections.json"), load(f"{STUDY}/caprings.json")
+    def __init__(self, repo, settings):
+        self.repo, self.pinned, self.sources = repo, settings["fw_v1_sha256"], {}
+        profiles = json.loads(self.read(f"{MASTER}/curve-plan.json"))["profiles"]
+        sections, rings = (json.loads(self.read(f"{STUDY}/{leaf}")) for leaf in ("sections.json", "caprings.json"))
+        end_station = settings["end_station"]
         rows, self.planes, self.names = [], [], []
 
         def add(name, row):
@@ -121,6 +117,16 @@ class Wing:
         tilt = max(offset._angle(p.n, base.n) for p in self.planes[self.last:])
         if tilt > 1e-6:
             raise ValueError(f"The winglet's planes past {end_station} are not parallel ({tilt:.3g} deg)")
+
+    def read(self, path):
+        """A file of the FW-v1 repo, refused unless it is the one spike.json pins."""
+        data = (self.repo / path).read_bytes()
+        found = self.sources[path] = sha256(data).hexdigest()
+        if found != self.pinned.get(path):
+            raise ValueError(f"{path} is not the file spike.json pins (SHA-256 {found}, pinned "
+                             f"{self.pinned.get(path)}). If S3F changed on purpose, the cap starts and reaches need "
+                             "working out again before the new hashes go in.")
+        return data
 
     def station(self, k, d):
         return self._offset(self.planes[k], float(k), d, name=self.names[k])
@@ -235,22 +241,63 @@ def spread(values, labels):
             for name in dict.fromkeys(labels.tolist())}
 
 
-def outer_arrival(repo, wing):
+def outer_arrival(wing):
     """The outer S3F guides' own largest turn near their tip, the limit the inner guides are held to."""
-    curves = {p.stem: inner._rows(p.read_bytes()) for p in sorted((repo / MASTER / "curves").glob("boundary_guide_*"))}
-    return inner.guide_arrival(curves, wing.up)
+    paths = sorted(path for path in wing.pinned if path.startswith(f"{MASTER}/curves/boundary_guide_"))
+    return inner.guide_arrival({Path(path).stem: inner._rows(wing.read(path)) for path in paths}, wing.up)
+
+
+@contextlib.contextmanager
+def minimum_step(mm):
+    """The Converter's least step between written rows, which draw_section thins to, set to mm and put back after."""
+    before = geometry.MIN_STEP
+    geometry.MIN_STEP = mm
+    try:
+        yield
+    finally:
+        geometry.MIN_STEP = before
+
+
+def written_sections(halves, guides, names, up):
+    """The body as its written curves give it, for inner.InnerModel: every section, then on toward the tip the guides'
+    rows at each height past the last section, taken as a section drawn through its 36 points. It ends where the first
+    guide runs out of rows, some hundredths of a millimetre below the tip.
+
+    halves are the written (upper, lower) rows of each section, guides the written rows of each guide feature."""
+    sides = {"upper": ["te", *(("upper", f) for f in reversed(FRACTIONS)), "le"],
+             "lower": ["le", *(("lower", f) for f in FRACTIONS), "te"]}
+    out = []
+    for n, rows in enumerate(halves):
+        item = {"upper": rows[0], "lower": rows[1], "anchors": {}}
+        for side, keys in sides.items():           # the guide points are the model's anchors along the section
+            inside = [int(np.flatnonzero((item[side] == guides[names[key][0]][n]).all(1))[0]) for key in keys[1:-1]]
+            item["anchors"][side] = [0, *inside, len(item[side]) - 1]
+        out.append(item)
+    for n in range(len(halves), min(len(rows) for rows in guides.values()) - 1):
+        item = {side: np.array([guides[names[key][0]][n] for key in keys]) for side, keys in sides.items()}
+        if np.ptp(np.vstack([item["upper"], item["lower"]]) @ up) > 1e-3:
+            break                                  # a guide skipped a row: past here the rows are not one height
+        out.append({**item, "anchors": {side: list(range(len(keys))) for side, keys in sides.items()}})
+    return out
 
 
 def build(repo, name, body, settings, note):
+    """The bundle's files, its report, its failures and its check points."""
+    with minimum_step(1.01 * STEP_MM):            # so that rounding a row cannot bring two closer than STEP_MM
+        return _build(repo, name, body, settings, note)
+
+
+def _build(repo, name, body, settings, note):
     d = body["depth"]
-    wing = Wing(repo, settings["end_station"])
+    up_to = body.get("cap_sections_up_to", settings["cap_sections_up_to"])
+    wing = Wing(repo, settings)
     cap = Cap(wing, d, body["start_y"], body["reach"], settings["close_at_chord"])
     note(f"outer skin: {len(wing.names)} sections")
     sections = [wing.station(k, d) for k in range(wing.last + 1)]
     steps = max(1, math.ceil(cap.start / STATION_GAP_MM))
     sections += [wing.at_height(h, d) for h in np.linspace(0.0, cap.start, steps + 1)[1:]]
     note(f"{len(sections)} true offset sections below the cap")
-    kept = CAP_LEVELS[1 - CAP_LEVELS**2 <= settings["cap_sections_up_to"]]
+    kept = CAP_LEVELS[1 - CAP_LEVELS**2 <= up_to]
     caps = [cap.section(float(s)) for s in kept]
     draw = lambda section: inner.draw_section(section, FRACTIONS, FRACTIONS)  # noqa: E731
     drawn = [draw(section) for section in sections]
@@ -292,7 +339,7 @@ def build(repo, name, body, settings, note):
     tip_row = writer.format_points([tuple(tip)]).removesuffix(writer.LINE_ENDING)
     tip_xyz = np.array(inner.xyz(tip_row))
     guides = {key: np.array(rows[key] + approach[key] + [tip_xyz]) for key in keys}
-    limits = outer_arrival(repo, wing)
+    limits = outer_arrival(wing)
     limit = max(inner.ARRIVAL_TURN_LIMIT_DEG, limits["max_turn_deg"])
     before = inner.guide_arrival({names[k][0]: v for k, v in guides.items()}, wing.up)
     used = {key: list(range(len(approach[key]))) for key in keys}
@@ -332,20 +379,23 @@ def build(repo, name, body, settings, note):
     note("plan")
 
     checks = check_points(wing, cap, sections, d)      # the cap's heights are all in, with or without a section
-    model = inner.InnerModel(drawn)
-    ends = np.array([p for p in checks if (np.array(p) - wing.origin) @ wing.up < sections[-1]["plane"].origin @ wing.up
-                     - wing.origin @ wing.up])
-    off = np.concatenate([model.distance(ends[i:i + 2000])[0] for i in range(0, len(ends), 2000)])
+    halves = [[inner._rows(files[part + ".sldcrv"]) for part in parts] for parts, _ in joins]
+    read_back = {feature: inner._rows(files[leaf]) for feature, leaf in guide_files.items()}
+    written = written_sections(halves, read_back, names, wing.up)
+    model, last = inner.InnerModel(written), float(written[-1]["upper"][0] @ wing.up)
+    near = np.array([p for p in checks if np.array(p) @ wing.up < last])
+    off = np.concatenate([model.distance(near[i:i + 2000])[0] for i in range(0, len(near), 2000)])
     note("check points")
-    report, failures = measure(wing, sections, joins, files, guide_files, names, tip_row, d, below, limit, pair_readings)
+    report, failures = measure(wing, sections, joins, files, guide_files, written, tip_row, d, below, limit, pair_readings)
     report.update({
         "depth_mm": d, "cap": {"start_y_mm": body["start_y"], "start_height_mm": cap.start, "reach_mm": cap.reach,
                                "closes_at_chord": cap.close_at, "tip_mm": inner.xyz(tip_row),
-                               "sections_at_s": kept.tolist(), "sections_up_to": settings["cap_sections_up_to"],
+                               "sections_at_s": kept.tolist(), "sections_up_to": up_to,
                                "guide_rows_at_s": CAP_LEVELS.tolist(), "guide_row_ratio": ratio},
         "drawn_guides_off_the_intended_cap_mm": off_cap,
-        "check_points": {"count": len(checks), "up_to_last_section": len(ends), "off_written_model_mm": {
-            "max": float(off.max()), "p99": float(np.percentile(off, 99)), "at_mm": ends[int(off.argmax())].tolist()}},
+        "check_points": {"count": len(checks), "measured": len(near), "model_ends_below_tip_mm": float(tip @ wing.up) - last,
+                         "off_written_model_mm": {"max": float(off.max()), "p99": float(np.percentile(off, 99)),
+                                                  "at_mm": near[int(off.argmax())].tolist()}},
         "sections_below_cap": below, "cap_sections": len(caps), "added_sections": added,
         "guide_turn_before_truncation": {k: before[k] for k in ("worst_guide", "max_turn_deg")},
         "outer_guide_turn": {k: limits[k] for k in ("worst_guide", "max_turn_deg")},
@@ -410,7 +460,7 @@ def check_points(wing, cap, sections, d):
     return np.round(np.array([*points, cap.tip]), 6).tolist()
 
 
-def measure(wing, sections, joins, files, guide_files, names, tip_row, d, below, turn_limit, pairs):
+def measure(wing, sections, joins, files, guide_files, written, tip_row, d, below, turn_limit, pairs):
     """Read the written curves back as SolidWorks will draw them (the natural cubic through each) and gate them."""
     halves = [[inner._rows(files[part + ".sldcrv"]) for part in parts] for parts, _ in joins]
     guides = {name: inner._rows(files[leaf]) for name, leaf in guide_files.items()}
@@ -421,14 +471,11 @@ def measure(wing, sections, joins, files, guide_files, names, tip_row, d, below,
     owner = np.concatenate([np.full(len(p), n) for n, p in dense])
     on_sections = wall_at(wing.skin, np.vstack([p for _, p in dense]), d)
 
-    # the drawn model between sections, from the written rows: a section's guide points are its model's anchors
-    written = []
-    for n, (up, low) in enumerate(halves):
-        at = lambda half, keys: [int(np.flatnonzero((half == guides[names[k][0]][n]).all(1))[0]) for k in keys]  # noqa: E731,B023
-        anchors = {"upper": [0] + at(up, [("upper", f) for f in reversed(FRACTIONS)]) + [len(up) - 1],
-                   "lower": [0] + at(low, [("lower", f) for f in FRACTIONS]) + [len(low) - 1]}
-        written.append({"upper": up, "lower": low, "anchors": anchors})
+    # the drawn model between sections, and between the guides past the last one
     between, gap = between_walls(wing, written, d)
+    labels = np.r_[where[1:], np.full(len(written) - len(sections), "past the last section", dtype=object)]
+    labels[:below - 1] = where[:below - 1]
+    in_cap_gap = np.arange(len(written) - 1) >= below - 1
 
     on_guides, part = [], []
     for points in guides.values():
@@ -450,7 +497,7 @@ def measure(wing, sections, joins, files, guide_files, names, tip_row, d, below,
     tip = np.array(inner.xyz(tip_row))
     readings = {
         "wall_error_at_sections": spread(on_sections, where[owner]),
-        "wall_error_between_sections": spread(between, np.where(in_cap[gap + 1], "cap", where[gap])),
+        "wall_error_between_sections": spread(between, labels[gap]),
         "wall_error_on_guides": spread(on_guides, part),
         "guide_rows_past_the_last_section": {
             "count": len(free_rows), "wall_error_min_mm": float(free_wall.min()), "wall_error_max_mm": float(free_wall.max()),
@@ -460,7 +507,7 @@ def measure(wing, sections, joins, files, guide_files, names, tip_row, d, below,
         "tangent_pairs": pairs, "written_curves": checks,
     }
     failures = []
-    for label, values, free in (("sections", on_sections, in_cap[owner]), ("between sections", between, in_cap[gap + 1]),
+    for label, values, free in (("sections", on_sections, in_cap[owner]), ("between sections", between, in_cap_gap[gap]),
                                 ("guides", on_guides, part != "below cap")):
         if values.min() < -WALL_MM:
             failures.append(f"wall on {label} {values.min():.4f} mm under the depth")
@@ -497,7 +544,6 @@ def main():
     if args.repo.resolve() in (out, *out.parents):
         parser.error("--out must be outside the FW-v1 repo")
     started = time.time()
-    geometry.MIN_STEP = 1.01 * STEP_MM        # draw_section thins to this; rounding a row must not undercut STEP_MM
     files, report, failures, checks = build(args.repo.resolve(), args.body, settings["bodies"][args.body], settings,
                                     lambda message: print(f"[{time.time() - started:6.1f}] {message}", flush=True))
     print(json.dumps({k: v for k, v in report.items() if k not in ("written_curves", "guide_turn_near_tip",

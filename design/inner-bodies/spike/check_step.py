@@ -342,12 +342,12 @@ def main():
     if len(named) != len(args.bodies) or any(n not in named for pair in args.pair for n in pair):
         parser.error("bodies are NAME=STEP, each name once, and a pair names two of them")
     settings = json.loads((HERE / "spike.json").read_text())
-    wing = build_spike.Wing(args.repo.resolve(), settings["end_station"])
+    wing = build_spike.Wing(args.repo.resolve(), settings)
     bodies = {}
     for name, step in named.items():
         body = bodies[name] = Body(name, step, args.bundles, wing)
         sources = body.report["source"]["fw_v1_sha256"]
-        if sources != wing.sources:
+        if any(sources.get(path) != digest for path, digest in wing.sources.items()):
             body.failures.append("the bundle was generated from other FW-v1 files than these")
         check_wall(wing, body)
         body.record.update(failures=body.failures, passes=not body.failures)

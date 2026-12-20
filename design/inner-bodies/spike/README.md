@@ -1,45 +1,60 @@
-# Step 0: one S3F inner body, to see whether SolidWorks builds it
+# Step 0: S3F inner bodies, to see whether SolidWorks builds them
 
-A try-out for [INNER-BODIES.md](../../INNER-BODIES.md), step 0. `build_spike.py` writes one body as a bundle that
-`swboundary` builds alone in a new part: S3F's starboard half from the centreline, offset inward by the true 3D
-distance, ended in the round closing cap. It calls no SolidWorks and only reads the FW-v1 repo.
+A try-out for [INNER-BODIES.md](../../INNER-BODIES.md), step 0. `build_spike.py` writes one body as a bundle that can be
+built alone in a new part: S3F's starboard half from the centreline, offset inward by the true 3D distance, ended in the
+round closing cap. Nothing here calls SolidWorks except `build-inner.cs` and `diagnose-inner.cs`, which run through
+SW-Agent. The FW-v1 repo is only read.
+
+## Bodies and settings (`spike.json`)
+
+| Body | Depth | Cap sections | Guide row ratio | In SolidWorks (2026-12-20) |
+|---|---|---|---|---|
+| `in250b` | 2.5 mm | 3 | 0.60 | builds; with five or more cap sections it was refused |
+| `in265c` | 2.65 mm | 1 | 0.60 | builds; with two or three cap sections it was refused |
+| `in150b` | 1.5 mm | 3 | 0.65 | not reported yet |
+| `in165b` | 1.65 mm | 3 | 0.65 | not reported yet |
+
+The two that build are right to 0.007 mm below the crest, and to 0.029 mm (`in250b`) and 0.039 mm (`in265c`) at it, read at
+the check points by `build-inner.cs`.
+
+- **`cap_sections_up_to`**, for all bodies or one: cap sections are written up to this fraction of the reach. Above it
+  the guides alone shape the cap, with a row at each of nine heights all the same. Too many cap sections beside all 36
+  guides is what SolidWorks refuses. `in265` also built with three once its two 1 % guides were left out, but less
+  closely at the crest (0.065 mm), so it has one section and every guide.
+- **`guide_row_ratio`**: past the ninth height each guide row stands at this times the s before it, s = sqrt(1 - h / R).
+  At 0.60 the thicker 1.5 and 1.65 mm caps turned a guide more near the tip than the outer S3F guides do.
+- **`fw_v1_sha256`**: the FW-v1 files the pinned cap starts and reaches were worked out on. Any other file is refused.
+
+Creased noses build as they are, so the body with a rounded nose (`in250r`) was dropped.
+
+## Commands
 
     python design/inner-bodies/spike/build_spike.py <FW-v1 repo> in250b --out <new folder>
+    python design/inner-bodies/spike/check_gap.py <bundle> <bundle>
+    python design/inner-bodies/spike/check_step.py <FW-v1 repo> --bundles <folder of bundles> \
+        in250b=<STEP> in265c=<STEP> --pair in250b in265c --out <report.json>
 
-It needs numpy and scipy (checked with Python 3.12, NumPy 2.4.6, SciPy 1.18.0) and takes about a minute and a half.
-Bodies: `in250b` (2.5 mm), `in265b`, `in150b`, `in165b`. Their cap starts and reaches are pinned in `spike.json`, with the
-two settings described below. The first recipe (`in250`, `in265`, nine cap sections) is in the history at 82bc20e.
-A bundle that fails a gate is still written, marked refused, and `swboundary` will not take it.
+They need numpy and scipy, and `check_step.py` also cadquery-ocp (checked with Python 3.12, NumPy 2.4.6, SciPy 1.18.0,
+cadquery-ocp 7.9.3.1.1). A bundle takes about two and a half minutes, as does a gap check; two STEPs and their gap take
+two to five. Run them under a memory limit.
 
-To build one:
-
-    python -m airfoil_converter.swboundary <bundle> --out <new folder>
-
-or `build-inner.cs` through SW-Agent, with `<bundle>-checks.json` as its `checks`: about 3,000 points that should lie on the
-finished body, between the written sections and guides. They come from fresh true offset sections and the closing-cap
-rule, not from the written curves.
-
-## What it reads from FW-v1
-
-- `cad/master/s3f/curve-plan.json`: which stations the S3F master was built from.
-- `designs/flying-wing-1/studies/s3f/sections.json` and `caprings.json`: those stations, and the outer cap.
-- `cad/master/s3f/curves/boundary_guide_*`: the outer guides, whose turn near the tip is the limit for the inner ones.
+- **`build_spike.py`** writes the bundle in one move, and `<bundle>-checks.json` beside it: 3,881 to 4,201 points that
+  should lie on the finished body, between the written sections and guides. They come from fresh true offset sections and
+  the closing-cap rule, not from the written curves. `build-inner.cs` and `check_step.py` measure them. A bundle that
+  fails a gate is still written, marked refused, and `swboundary` will not take it.
+- **`check_gap.py`** reads the joint gap between two bundles. Below the caps it must be the depths' difference within
+  0.010 mm. Read: 0.1467 to 0.1522 mm for 2.5 / 2.65, least in the bend, and 0.1489 to 0.1508 mm for 1.5 / 1.65. In the
+  caps it is never under 0.1499 mm.
+- **`check_step.py`** reads what SolidWorks built: one valid solid, the wall to S3F's own outer surface, and the gap.
 
 ## Choices worth knowing
 
-- **Guides.** S3F's own chord fractions, except that 47.5 and 50 % became 45 and 55 %. The cap closes at 50 %, and
-  its crest is only about 0.01 mm round, so a guide there would turn square into the tip in its last 0.01 mm.
+- **Guides.** S3F's own chord fractions, except that 47.5 and 50 % became 45 and 55 %. The cap closes at 50 %, and its
+  crest is only about 0.01 mm round, so a guide there would turn square into the tip in its last 0.01 mm.
 - **The tip.** Two pairs of guides are brought exactly in line there: leading with trailing edge, and upper 5 % with
   lower 95 %. Their last point moves under 0.0001 mm for it.
-- **`cap_sections_up_to`** (0.34 of the reach). Cap sections are written only up to here, three of them; above it the
-  guides alone shape the cap. SolidWorks refused `in250` with five or more of nine cap sections beside all 36 guides. It
-  built the body with none, one or three, and with all nine beside only the two edge guides. Every guide still has a row
-  at each of the nine heights. With no section to check the wall there, the guide rows and the drawn guides are gated.
-- **`guide_row_ratio`** (0.6; 0.65 for the two thinner walls). Past the ninth height each guide row stands at this times
-  the s before it, s = sqrt(1 - h / R). At 0.6 the thicker 1.5 and 1.65 mm caps turned a guide more near the tip than the
-  outer S3F guides do (28.1 and 27.2 degrees against 26.1).
-- **Creased nose.** Left as it is. Where a crease first forms it lies just below the leading-edge cut, so a few centre
-  sections carry a corner inside their lower curve.
-- **Wall.** Read on the natural cubic through every written curve, and on the model between sections, against the outer
-  skin. At least the depth less 0.005 mm everywhere, and no more than 0.005 mm over it below the cap. Sections are
-  added where the blend between two strays further. What SolidWorks makes between curves is for its own run to show.
+- **Creased nose.** Where a crease first forms it lies just below the leading-edge cut, so a few centre sections carry a
+  corner inside their lower curve.
+- **Wall.** Read on the natural cubic through every written curve, between the sections, and past the last section
+  between the guides, against the outer skin. At least the depth less 0.005 mm everywhere, and no more than 0.005 mm over
+  it below the cap. Sections are added where the blend between two strays further.
