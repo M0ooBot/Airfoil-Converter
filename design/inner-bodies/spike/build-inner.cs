@@ -213,7 +213,7 @@ bool shape = !whole || (bodies.Length == 1 && bodies[0].faces == expectedBody.Ge
 ctx.SetResult(new {
     built = boundary is not null && rebuildError is null && error == 0 && !warning && solids.Length == 1 && sheets.Length == 0
         && bodies[0].faults == 0 && shape && read > 0 && worst <= OnBodyMm,
-    whole, rebuildError, shapeAsPlanned = shape, pointsRead = read, worstMm = double.IsFinite(worst) ? worst : -1, worstAt, worstOf,
+    whole, rebuildError, shapeAsPlanned = whole ? shape : (bool?)null, pointsRead = read, checkPointsGiven = checksPath.Length > 0, worstMm = double.IsFinite(worst) ? worst : -1, worstAt, worstOf,
     skipped = skip.ToArray(), firstProfile, lastProfile,
     revision = ctx.Sw.RevisionNumber(), document = doc.GetTitle(), feature = boundary?.Name, error, warning,
     profiles = profiles.Length, ofProfiles = allProfiles.Length, guides = guides.Length, usePoint,
