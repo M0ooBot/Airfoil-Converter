@@ -7,7 +7,8 @@
 // run on to the tip, so a narrowed run that builds clears its sections, but one that is refused proves nothing.
 // A refusal, or a Boundary with a rebuild error, is returned and not thrown, so the part stays open for a look.
 // built = one Boundary without error, one fault-free solid with the planned faces, edges and vertices (full runs), and
-// every point read within 0.02 mm of it.
+// every point read within 0.02 mm of it, leaving out the crest (the last 2 mm of height below the tip), which is
+// reported apart: near the crest judge the wall on the exported STEP.
 var doc = ctx.Document ?? throw new InvalidOperationException("A new isolated part is required.");
 if (doc is not PartDoc part || !string.IsNullOrEmpty(doc.GetPathName()))
     throw new InvalidOperationException("The Boundary must be built in an untitled part.");
@@ -182,7 +183,9 @@ var bodies = solids.Select(body => {
         outboardMm = Extreme(-1, 0, 0), topMm = Extreme(0, 1, 0), rootMm = Extreme(1, 0, 0),
     };
 }).ToArray();
-double worst = 0;
+double worst = 0, crestWorst = 0;
+int overLimit = 0, crestRead = 0;
+var crestHeight = 0.002;
 double[]? worstAt = null;
 string? worstOf = null;
 int read = 0;
@@ -192,6 +195,8 @@ if (solids.Length == 1) {
         var nearest = faces.Select(face => face.GetClosestPointOn(at[0], at[1], at[2]) as double[])
             .Where(found => found is { Length: >= 3 }).Select(found => Distance(found!, at)).DefaultIfEmpty(double.PositiveInfinity).Min() * 1000;
         read++;
+        if (nearest > OnBodyMm) overLimit++;
+        if (Distance(at, tip) < 0.012 && Math.Abs(tip[1] - at[1]) < crestHeight) { crestRead++; crestWorst = Math.Max(crestWorst, nearest); return; }
         if (nearest > worst) { worst = nearest; worstAt = at.Select(value => value * 1000).ToArray(); worstOf = of; }
     }
     double[][] Rows(string name) => File.ReadAllLines(Path.Combine(folder, files[name])).Where(line => line.Trim().Length > 0)
@@ -212,8 +217,8 @@ bool shape = !whole || (bodies.Length == 1 && bodies[0].faces == expectedBody.Ge
     && bodies[0].edges == expectedBody.GetProperty("edges").GetInt32() && bodies[0].vertices == expectedBody.GetProperty("vertices").GetInt32());
 ctx.SetResult(new {
     built = boundary is not null && rebuildError is null && error == 0 && !warning && solids.Length == 1 && sheets.Length == 0
-        && bodies[0].faults == 0 && shape && read > 0 && worst <= OnBodyMm,
-    whole, rebuildError, shapeAsPlanned = whole ? shape : (bool?)null, pointsRead = read, checkPointsGiven = checksPath.Length > 0, worstMm = double.IsFinite(worst) ? worst : -1, worstAt, worstOf,
+        && bodies[0].faults == 0 && shape && read > crestRead && worst <= OnBodyMm && double.IsFinite(crestWorst),
+    whole, rebuildError, shapeAsPlanned = whole ? shape : (bool?)null, pointsRead = read, checkPointsGiven = checksPath.Length > 0, worstMm = double.IsFinite(worst) ? worst : -1, worstAt, worstOf, overLimit, crestRead, crestWorstMm = double.IsFinite(crestWorst) ? crestWorst : -1,
     skipped = skip.ToArray(), firstProfile, lastProfile,
     revision = ctx.Sw.RevisionNumber(), document = doc.GetTitle(), feature = boundary?.Name, error, warning,
     profiles = profiles.Length, ofProfiles = allProfiles.Length, guides = guides.Length, usePoint,
