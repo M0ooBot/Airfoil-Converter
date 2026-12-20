@@ -1,7 +1,8 @@
 # Inner bodies: true offsets of any Wing Builder wing, ended in a round closing cap
 
-Status: **draft, waiting for the designer's approval. Build nothing before it.** Written 2026-12-20 on branch
-`inner-bodies` (off `tip-offset` c0e2362). Replaces the cap ruling of 2026-12-07 in `TIP-OFFSET.md` for all wings.
+Status: **approved 2026-12-20. Step 0 is done: all four S3F bodies are built in SolidWorks 2026 and pass their checks
+([results](inner-bodies/spike/README.md)). Steps 1-5, the general feature, are being built.** Branch `inner-bodies` (off
+`tip-offset` c0e2362). Replaces the cap ruling of 2026-12-07 in `TIP-OFFSET.md` for all wings.
 
 ## Goal
 
@@ -36,6 +37,10 @@ clearance each).
 5. **Nose rounding** is off by default. When asked for, one radius applies to both bodies of a pair. Report the extra wall
    and how far the nose moves aft, by region.
 6. **Refusals are per depth**: say why, and name the deepest offset that works. The other depths still build.
+7. **What gets written** (learned in step 0, the reasons are in the spike README). Upper and lower halves joined at the nose,
+   creased noses left as they are. One cap section, at 0.15 of the reach or less; guide rows alone shape the rest of the cap.
+   No guide within 2.5 % of the chord fraction the cap closes at. Guide rows near the tip spaced by the ratio 0.60, or 0.65 where
+   0.60 turns a guide past its limit, chosen by measuring. Two pairs of guides exactly in line at the tip.
 
 ## What the probe measured on S3F (model only, no SolidWorks)
 
@@ -61,22 +66,41 @@ on that folder.
 
 ## What to build
 
-### Step 0. SolidWorks go / no-go (first, before the feature)
+### Step 0. SolidWorks go / no-go: done, go
 
-S3F at 2.5 mm only, the hardest case: creased nose from the centre section on, and a thin winglet. From the probe's
-sections, write two bundles, without rounding and with a 0.2 mm nose radius, plus a Windows runner that builds each in
-its own new part and records error codes, body count, faults and a STEP. The designer runs it once. Both refused: stop
-and report. Only the rounded one builds: rounding becomes the default for creased noses (tell the designer).
+All four S3F bodies built without rounding. What it taught is rule 7. The code in `inner-bodies/spike/` is the proven
+reference: steps 1-3 move its working parts into `src` and must give the same S3F bodies. Keep the spike as the record.
+
+### The file between the two repos: `wing-outer-sections` version 1
+
+Wing Builder writes it, the Converter reads it. Both sides are built against this text, with one small shared example
+committed in both repos as a test fixture (byte-identical).
+
+    {"format": "wing-outer-sections", "version": 1, "units": "mm",
+     "name": "S3F",
+     "source": {"generator": "...", "files": {"<path>": "<sha256>"}},
+     "axes": {"outboard": [x,y,z], "up": [x,y,z], "aft": [x,y,z]},
+     "nose_index": 240,
+     "sections": [{"name": "wing_s000", "kind": "wing", "points": [[x,y,z], ...]}, ...],
+     "tip_point": [x,y,z] or null}
+
+- Starboard half, root first, in the aircraft's own origin and axes. `axes` are unit vectors along the coordinate axes.
+- `kind` is `wing`, `winglet` (bend included) or `cap`, in that order; `winglet` and `cap` may be absent. The first
+  section lies in the centre plane.
+- Every section has the same number of points, upper trailing edge to nose to lower trailing edge, and point n means the same
+  place on the profile in each. `points[nose_index]` is the leading edge. Each section is planar within 1e-6 mm.
+- A blunt trailing edge is the gap between the first and last point; a sharp one repeats the point exactly.
+- `tip_point` is where the outer cap closes, if it closes on a point.
+- Full double precision, no rounding. The reader refuses an unknown version, non-finite numbers, crossing or repeated
+  sections, and uneven point counts, naming the section.
 
 ### Step 1. One skin model for every wing (Converter, `tip/offset.py`)
 
 - Input is a list of outer sections root to tip, the cap's sections included, as one row surface. No `MorphLaw` is
   needed, so wings whose cap was moved after the law (S3F) work.
-- Evaluate only the rows needed (`rows_at` then index, offset.py:133): the Wing B run passed 6 GB; the index-first form
-  matched on 3,000 points and ran about 10 times faster.
-- Fix `_newton_foot` (offset.py:370) stalling where station spacing jumps: it reads +0.078 mm at S3F wing_s087, where the
-  wall is exactly 1.500. Regression test with that point.
-- A section that has run out ends the body; it is no longer a refusal (offset.py:1034, :1078). `find_tip`'s search along
+- Evaluate only the rows needed (done, 7cf9ddc).
+- The foot search stalling where station spacing jumps is fixed (d6953e9).
+- A section that has run out ends the body; it is no longer a refusal (`sharp_offset`, `inner_geometry`). `find_tip`'s search along
   the cap span becomes a run-out search along the stations.
 - Add stations where the wall between them leaves 0.005 mm. Do not widen the limit.
 
@@ -89,14 +113,15 @@ the old closed-tip code (`_approach`, `_lens` and friends) once nothing uses it.
 
 - One bundle per depth in today's format, names prefixed by depth (`in150_`, `in265_`), each with its offset report. One
   parent manifest ties the depths, pairs and the outer input's hash together.
-- `swboundary` builds any number of inner bodies in one new part, with the outer body if an outer bundle is given. A
-  refused body is removed and the rest are kept, exported and saved. It never opens or edits an existing part.
+- `swboundary` builds each depth in its own new part, as S3F was, so a refused or badly saved body cannot cost the others.
+  Today's `--inner` beside an outer body keeps working. It never opens or edits an existing part.
+- The spike's SolidWorks build and STEP checks become general: they take any of these bundles, not only S3F's.
 - MCP `build_tip`'s `offset` takes a list of depths, optional pairs, top seam, pinned starts and nose radius. Same options
   in Python. An outer bundle built without offsets stays byte-identical.
 
 ### Step 4. Wing Builder side
 
-- An exporter writing the section list for any candidate: law-station wings (Wing B, flared) and flying-wing candidates
+- An exporter writing a `wing-outer-sections` file for any candidate: law-station wings (Wing B, flared) and flying-wing candidates
   (`sections.json` wing + fin_right, plus cap rings), centreline at the root.
 - A Wing Builder tool that takes a candidate, depths and the top seam, calls the Converter and returns the bundles, the
   wall report and the two preview pictures.
@@ -116,13 +141,15 @@ pair gaps against the model.
 
 ## Ground rules
 
-- No SolidWorks calls by any agent. SolidWorks runs are a Windows command for the designer.
+- No SolidWorks calls in steps 1-4. The step 5 builds go through SW-Agent, by one agent, once the designer says SolidWorks is
+  free.
 - Converter work in worktree `~/repos/Airfoil-Converter-inner`, branch `inner-bodies`, pushed to `fork` only. Wing Builder
   work on a new branch off main in its own worktree. Merge nothing without the designer.
 - FW-v1 is read only: the designer keeps its masters open in SolidWorks.
 - Each step is built by one subagent and reviewed by a fresh one before the next. Commit and push each verified step, no
   agent attribution lines.
-- One heavy process at a time under `systemd-run --user --scope -p MemoryMax=6G`; scratch under `~/scratch-wb`.
+- One heavy process at a time on the whole machine, under
+  `flock ~/scratch-wb/heavy.lock systemd-run --user --scope -p MemoryMax=6G`; scratch under `~/scratch-wb`.
 
 ## Not in scope
 
