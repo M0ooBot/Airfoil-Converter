@@ -1,30 +1,38 @@
 {
   "format": "inner-bodies-spike",
-  "version": 1,
+  "version": 2,
   "units": "mm",
-  "note": "Pinned cap starts and reaches from the S3F probe (design/INNER-BODIES.md). start_y is the aircraft height at which the start plane cuts the line through the sections' leading edges.",
+  "notes": {
+    "start_y": "Pinned cap starts and reaches from the S3F probe (design/INNER-BODIES.md): the aircraft height at which the start plane cuts the line through the sections' leading edges.",
+    "cap_sections_up_to": "Cap sections are written up to this fraction of the reach; past it the guides alone shape the cap. SolidWorks refused in250 with five or more cap sections beside all 36 guides and built it with three.",
+    "guide_row_ratio": "Past s = 0.34 each guide row stands at this times the s before it. The thicker 1.5 and 1.65 mm caps need 0.65 to keep the guides' turn near the tip under the outer guides' own."
+  },
   "end_station": "fin_s041",
   "close_at_chord": 0.5,
+  "cap_sections_up_to": 0.34,
+  "guide_row_ratio": 0.6,
   "bodies": {
-    "in250": {
+    "in250b": {
       "depth": 2.5,
       "start_y": 60.160275620218144,
       "reach": 10.376114206553657
     },
-    "in150": {
-      "depth": 1.5,
-      "start_y": 80,
-      "reach": 9.75801102674536
-    },
-    "in165": {
-      "depth": 1.65,
-      "start_y": 80,
-      "reach": 8.587049703535916
-    },
-    "in265": {
+    "in265b": {
       "depth": 2.65,
       "start_y": 60.160275620218144,
       "reach": 8.819697075570609
+    },
+    "in150b": {
+      "depth": 1.5,
+      "start_y": 80,
+      "reach": 9.75801102674536,
+      "guide_row_ratio": 0.65
+    },
+    "in165b": {
+      "depth": 1.65,
+      "start_y": 80,
+      "reach": 8.587049703535916,
+      "guide_row_ratio": 0.65
     }
   }
 }

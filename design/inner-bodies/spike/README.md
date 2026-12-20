@@ -4,10 +4,11 @@ A try-out for [INNER-BODIES.md](../../INNER-BODIES.md), step 0. `build_spike.py`
 `swboundary` builds alone in a new part: S3F's starboard half from the centreline, offset inward by the true 3D
 distance, ended in the round closing cap. It calls no SolidWorks and only reads the FW-v1 repo.
 
-    python design/inner-bodies/spike/build_spike.py <FW-v1 repo> in250 --out <new folder>
+    python design/inner-bodies/spike/build_spike.py <FW-v1 repo> in250b --out <new folder>
 
 It needs numpy and scipy (checked with Python 3.12, NumPy 2.4.6, SciPy 1.18.0) and takes about a minute and a half.
-Bodies: `in250` (2.5 mm), `in150`, `in165`, `in265`; their cap starts and reaches are pinned in `spike.json`.
+Bodies: `in250b` (2.5 mm), `in265b`, `in150b`, `in165b`. Their cap starts and reaches are pinned in `spike.json`, with the
+two settings described below. The first recipe (`in250`, `in265`, nine cap sections) is in the history at 82bc20e.
 A bundle that fails a gate is still written, marked refused, and `swboundary` will not take it.
 
 To build one:
@@ -30,9 +31,13 @@ rule, not from the written curves.
   its crest is only about 0.01 mm round, so a guide there would turn square into the tip in its last 0.01 mm.
 - **The tip.** Two pairs of guides are brought exactly in line there: leading with trailing edge, and upper 5 % with
   lower 95 %. Their last point moves under 0.0001 mm for it.
-- **Spacing near the tip.** Nine cap sections about 1 mm of height apart, the last 1.2 mm below the tip. The flared wing's
-  1.2 mm body was refused by SolidWorks until its crowded closing sections were left out. Past the last section the guides
-  take about nine rows each, no closer than the outer S3F guides' own 0.011 mm.
+- **`cap_sections_up_to`** (0.34 of the reach). Cap sections are written only up to here, three of them; above it the
+  guides alone shape the cap. SolidWorks refused `in250` with five or more of nine cap sections beside all 36 guides. It
+  built the body with none, one or three, and with all nine beside only the two edge guides. Every guide still has a row
+  at each of the nine heights. With no section to check the wall there, the guide rows and the drawn guides are gated.
+- **`guide_row_ratio`** (0.6; 0.65 for the two thinner walls). Past the ninth height each guide row stands at this times
+  the s before it, s = sqrt(1 - h / R). At 0.6 the thicker 1.5 and 1.65 mm caps turned a guide more near the tip than the
+  outer S3F guides do (28.1 and 27.2 degrees against 26.1).
 - **Creased nose.** Left as it is. Where a crease first forms it lies just below the leading-edge cut, so a few centre
   sections carry a corner inside their lower curve.
 - **Wall.** Read on the natural cubic through every written curve, and on the model between sections, against the outer

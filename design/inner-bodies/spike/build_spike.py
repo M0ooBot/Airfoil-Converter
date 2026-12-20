@@ -41,10 +41,10 @@ FRACTIONS = (0.01, 0.02, 0.035, 0.05, 0.075, 0.10, 0.15, 0.20, 0.25, 0.30, 0.40,
 STEP_MM = 0.011                   # no two written rows closer than this (the outer S3F curves' own limit)
 WALL_MM = 0.005
 STATION_GAP_MM = 2.5              # sections between the last outer station used and the cap start
-# Cap sections at s = sqrt(1 - h / R), about 1 mm of height apart and the last 1.2 mm below S3F's tip: the flared wing's
-# 1.2 mm body, whose closing sections crowded onto its tip, was refused until they were left out.
+# Heights in the cap at s = sqrt(1 - h / R), about 1 mm apart: every guide has a row at each. Only those up to the
+# setting cap_sections_up_to (a fraction of the reach) also get a section. Above that the guides alone shape the cap:
+# SolidWorks refused in250 with five or more of these nine sections beside the 36 guides, and built it with three.
 CAP_LEVELS = np.array([0.95, 0.90, 0.84, 0.78, 0.71, 0.64, 0.56, 0.46, 0.34])
-APPROACH = 0.6                    # each guide row past the last section stands at this times the s before it
 REFINE_PASSES = 4
 FRAME = {"from": "FW-v1 S3F (-X starboard, +Y up, +Z forward, mm)",
          "to": "part (SolidWorks XYZ, mm; Front plane = XY, Top = XZ, Right = YZ)",
@@ -250,7 +250,8 @@ def build(repo, name, body, settings, note):
     steps = max(1, math.ceil(cap.start / STATION_GAP_MM))
     sections += [wing.at_height(h, d) for h in np.linspace(0.0, cap.start, steps + 1)[1:]]
     note(f"{len(sections)} true offset sections below the cap")
-    caps = [cap.section(float(s)) for s in CAP_LEVELS]
+    kept = CAP_LEVELS[1 - CAP_LEVELS**2 <= settings["cap_sections_up_to"]]
+    caps = [cap.section(float(s)) for s in kept]
     draw = lambda section: inner.draw_section(section, FRACTIONS, FRACTIONS)  # noqa: E731
     drawn = [draw(section) for section in sections]
     added = []
@@ -275,9 +276,11 @@ def build(repo, name, body, settings, note):
     keys, tip = list(names), cap.tip
     approach = {key: [] for key in keys}
     rows = {key: [item["guides"][key] for item in drawn] for key in keys}
-    done, s = set(), float(CAP_LEVELS[-1])
+    done, levels = set(), [float(s) for s in CAP_LEVELS[len(kept):]]
+    ratio, s, reached = body.get("guide_row_ratio", settings["guide_row_ratio"]), float(CAP_LEVELS[-1]), [float(kept[-1])]
     while len(done) < len(keys) and s > 1e-4:
-        s *= APPROACH
+        s = levels.pop(0) if levels else s * ratio
+        reached.append(s)
         for key, point in cap.guide_rows(s, [k for k in keys if k not in done]
                                          + [k for k in ("le", "te") if k in done]).items():
             if key in done:
@@ -296,6 +299,7 @@ def build(repo, name, body, settings, note):
     dropped = inner._truncate_arrival(guides, approach, used, names, limit)
     pairs, pair_readings = inner._tangent_pairs(guides, names, drawn[-1]["axis"], tip, False, wing.up, approach,
                                                 settings["close_at_chord"])
+    off_cap = guides_off_cap(cap, guides, names, reached)
     note("guides")
 
     curves, joins, files = [], [], {}
@@ -327,7 +331,7 @@ def build(repo, name, body, settings, note):
                                   guide_names=list(guide_files))
     note("plan")
 
-    checks = check_points(wing, cap, sections, d)
+    checks = check_points(wing, cap, sections, d)      # the cap's heights are all in, with or without a section
     model = inner.InnerModel(drawn)
     ends = np.array([p for p in checks if (np.array(p) - wing.origin) @ wing.up < sections[-1]["plane"].origin @ wing.up
                      - wing.origin @ wing.up])
@@ -337,7 +341,9 @@ def build(repo, name, body, settings, note):
     report.update({
         "depth_mm": d, "cap": {"start_y_mm": body["start_y"], "start_height_mm": cap.start, "reach_mm": cap.reach,
                                "closes_at_chord": cap.close_at, "tip_mm": inner.xyz(tip_row),
-                               "sections_at_s": CAP_LEVELS.tolist()},
+                               "sections_at_s": kept.tolist(), "sections_up_to": settings["cap_sections_up_to"],
+                               "guide_rows_at_s": CAP_LEVELS.tolist(), "guide_row_ratio": ratio},
+        "drawn_guides_off_the_intended_cap_mm": off_cap,
         "check_points": {"count": len(checks), "up_to_last_section": len(ends), "off_written_model_mm": {
             "max": float(off.max()), "p99": float(np.percentile(off, 99)), "at_mm": ends[int(off.argmax())].tolist()}},
         "sections_below_cap": below, "cap_sections": len(caps), "added_sections": added,
@@ -358,6 +364,22 @@ def build(repo, name, body, settings, note):
                                             "failures": failures, "environment": inner.environment(), **report})
     files[MANIFEST] = _json_bytes({leaf: writer.sha256_hex(data) for leaf, data in files.items()})
     return files, report, failures, checks
+
+
+def guides_off_cap(cap, guides, names, levels):
+    """How far each drawn guide (the natural cubic through its rows) runs from the closing rule past the last section,
+    halfway between its rows. No section holds the skin there, so this and the wall on the guides are its check."""
+    from scipy.spatial import cKDTree
+
+    worst = {"max": 0.0}
+    drawn = {key: cKDTree(inner._dense(rows[-(len(levels) + 4):], 256)) for key, rows in guides.items()}
+    for upper, lower in zip(levels[:-1], levels[1:]):
+        s = 0.5 * (upper + lower)
+        for key, point in cap.guide_rows(s, list(guides)).items():
+            gap = float(drawn[key].query(point)[0])
+            if gap > worst["max"]:
+                worst = {"max": gap, "guide": names[key][0], "below_tip_mm": cap.reach * s * s}
+    return worst
 
 
 # Where the check points sit along each skin: between the guides, crowded round the nose.
@@ -414,8 +436,13 @@ def measure(wing, sections, joins, files, guide_files, names, tip_row, d, below,
         t = np.concatenate([np.linspace(a, b, 8, endpoint=False) for a, b in zip(knots[:-1], knots[1:])])
         on_guides.append(curve(t))
         section = np.searchsorted(knots, t, side="right") - 1
-        part.append(np.where(section < below - 1, "below cap", np.where(section < len(sections) - 1, "cap", "approach")))
+        part.append(np.where(section < below - 1, "below cap", np.where(section < len(sections) - 1, "cap",
+                                                                             "past the last section")))
     on_guides, part = wall_at(wing.skin, np.vstack(on_guides), d), np.concatenate(part)
+
+    # past the last section only the guides hold the cap, so their own rows are gated too
+    free_rows = np.vstack([points[len(sections):] for points in guides.values()])
+    free_wall = wall_at(wing.skin, free_rows, d)
 
     arrival = inner.guide_arrival(guides, wing.up)
     separation = inner.guide_separation(guides)
@@ -425,6 +452,9 @@ def measure(wing, sections, joins, files, guide_files, names, tip_row, d, below,
         "wall_error_at_sections": spread(on_sections, where[owner]),
         "wall_error_between_sections": spread(between, np.where(in_cap[gap + 1], "cap", where[gap])),
         "wall_error_on_guides": spread(on_guides, part),
+        "guide_rows_past_the_last_section": {
+            "count": len(free_rows), "wall_error_min_mm": float(free_wall.min()), "wall_error_max_mm": float(free_wall.max()),
+            "least_at_mm": free_rows[int(free_wall.argmin())].tolist()},
         "tip_wall_error_mm": float(wall_at(wing.skin, tip[None], d)[0]),
         "guide_turn_near_tip": arrival, "guide_turn_limit_deg": turn_limit, "guide_separation": separation,
         "tangent_pairs": pairs, "written_curves": checks,
@@ -436,6 +466,8 @@ def measure(wing, sections, joins, files, guide_files, names, tip_row, d, below,
             failures.append(f"wall on {label} {values.min():.4f} mm under the depth")
         if values[~free].max() > WALL_MM:
             failures.append(f"wall on {label} below the cap {values[~free].max():.4f} mm over the depth")
+    if free_wall.min() < -WALL_MM:
+        failures.append(f"guide rows past the last section {free_wall.min():.4f} mm under the depth")
     steps = checks["gates"]["successive_steps"]["worst"]
     if steps["value"] < STEP_MM - 1e-8:
         failures.append(f"rows {steps['value']:.5f} mm apart in {steps['curve']}")
