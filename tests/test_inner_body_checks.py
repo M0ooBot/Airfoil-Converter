@@ -47,9 +47,17 @@ def on_capsule(r, n=24):
     return np.array([(x, q * math.cos(t), q * math.sin(t)) for x, q in rings for t in turn])
 
 
+def one_skin(off):
+    """An intended cap of one skin, as a round end is: each point's distance to it, and a thickness that never limits."""
+    def measure(points):
+        values = np.broadcast_to(np.asarray(off(points), float), (len(points),))
+        return values[None], np.full((1, len(points)), 100.0)
+    return measure
+
+
 def off_sphere(r):
-    """How far points lie from a round end of radius r."""
-    return lambda points: np.abs(np.linalg.norm(np.asarray(points) + [LENGTH, 0, 0], axis=1) - r)
+    """How far points lie outside a round end of radius r."""
+    return one_skin(lambda points: np.linalg.norm(np.asarray(points) + [LENGTH, 0, 0], axis=1) - r)
 
 
 def last_two(points, r=8.5):
@@ -180,19 +188,56 @@ def test_a_narrow_dent_between_the_check_points_fails(occ, monkeypatch):
     away = np.abs(np.arctan2(-rings[:, 0] - LENGTH, np.hypot(rings[:, 1], rings[:, 2])) - DENT_AT) * 8.5 > 2.0
     body = check(dented(8.5, 0.3), 1.5, checks=rings[away])
     assert len(body.failures) == 1 and says(body, "the cap is off its shape"), body.failures
-    assert body.record["cap_samples_off_the_intended_cap"]["cap"]["max_mm"] == pytest.approx(0.3, abs=0.06)
+    assert body.record["cap_samples_off_the_intended_cap"]["cap"]["min_mm"] == pytest.approx(-0.3, abs=0.06)
 
 
-@pytest.mark.parametrize("below, above, wrong", [(0.01, 0.10, False), (0.05, 0.0, True), (0.0, 0.30, True)])
+@pytest.mark.parametrize("below, above, wrong", [(0.015, 0.025, False), (-0.015, -0.025, False), (0.025, 0.0, True),
+                                                 (-0.025, 0.0, True), (0.0, 0.035, True), (0.0, -0.035, True)])
 def test_the_cap_keeps_its_intended_shape(occ, below, above, wrong):
-    """0.02 mm, and 0.15 mm in the last 2 mm under the tip: for the samples of the cap, and for the check points."""
-    body = check(capsule(8.5), 1.5, off_cap=lambda points: np.where(last_two(points), above, below))
+    """0.02 mm either way, and 0.03 mm in the last 2 mm under the tip: for the samples of the cap, and for the check
+    points."""
+    body = check(capsule(8.5), 1.5, off_cap=one_skin(lambda points: np.where(last_two(points), above, below)))
     assert says(body, "the cap is off its shape") == wrong and len(body.failures) == wrong
     points = on_capsule(8.5)
     out = (points + [LENGTH, 0, 0]) * [0, 1, 1] + np.minimum(points + [LENGTH, 0, 0], 0) * [1, 0, 0]
     out /= np.linalg.norm(out, axis=1)[:, None]
     body = check(capsule(8.5), 1.5, checks=points + out * np.where(last_two(points), above, below)[:, None])
     assert says(body, "check points off the body") == wrong and len(body.failures) == wrong
+
+
+def test_the_looser_shape_limit_holds_in_the_last_2_mm_only(occ):
+    three_under = lambda points: (-np.asarray(points)[:, 0] > LENGTH + 8.5 - 4.0) & ~last_two(points)  # noqa: E731
+    body = check(capsule(8.5), 1.5, off_cap=one_skin(lambda points: np.where(three_under(points), 0.025, 0.0)))
+    assert body.failures and says(body, "the cap is off its shape")
+
+
+@pytest.mark.parametrize("kind", ["edge", "vertex"])
+def test_a_tolerance_that_could_hide_a_slit_fails(occ, kind):
+    from OCP.BRep import BRep_Builder
+
+    sound = check(capsule(8.5), 1.5)
+    assert max(sound.record["largest_tolerance_mm"].values()) < 1e-6
+    shape = capsule(8.5)
+    part = check_step.parts(shape, kind)[0]
+    (BRep_Builder().UpdateEdge if kind == "edge" else BRep_Builder().UpdateVertex)(part, 3e-5)
+    body = check(shape, 1.5)
+    assert body.record["valid"] and body.failures == [f"an {kind} has a tolerance of 3e-05 mm, over 1e-05"]
+
+
+def test_the_skin_is_sampled_as_finely_as_the_readme_says():
+    pytest.importorskip("OCP")
+
+    class Wing(Capsule):
+        def cell(self, points):
+            return np.where(-points[:, 0] > LENGTH / 2, check_step.CELLS_MM["winglet"], check_step.CELLS_MM["wing"])
+
+    body = check_step.check_body(capsule(8.5), planned(1.5), Wing())
+    assert body.failures == []
+    told = body.record["sampling"]["furthest_skin_from_a_point_mm_by_cell"]
+    # wing, winglet, nose and tail, cap, crest
+    assert set(told) == {"2.5", "1.5", "0.5", "0.2", "0.1"}
+    for cell, furthest in (("2.5", 3.1), ("1.5", 1.8), ("0.5", 0.7), ("0.2", 0.25), ("0.1", 0.12)):
+        assert told[cell] <= furthest, (cell, told[cell])
 
 
 def test_two_solids_fail(occ):
@@ -232,14 +277,24 @@ def test_a_face_too_many_fails(occ):
     assert body.failures == ["4 faces, not the planned 3"]
 
 
-def test_a_root_off_the_centreline_fails(occ):
-    # 0.03 mm, inside what the ends may miss
-    body = check(moved(capsule(8.5), 0.03, 0, 0), 1.5)
+@pytest.mark.parametrize("by", [0.003, 0.03])
+def test_a_root_off_the_centreline_fails(occ, by):
+    # inside what the ends may miss
+    body = check(moved(capsule(8.5), by, 0, 0), 1.5)
     assert says(body, "0 of them the root at x = 0") and not says(body, "the ends miss")
+
+
+def test_a_root_end_short_of_the_centreline_fails(occ):
+    body = check(moved(capsule(8.5, length=LENGTH - 0.1), -0.1, 0, 0), 1.5)
+    assert says(body, "the ends miss their plan: top +0.000 mm, root x -0.100 mm")
 
 
 def test_the_wall_limit_holds_both_ways(occ):
     assert says(check(capsule(8.51), 1.5), "wall under the depth")
+    # in the cap too: an end bulging 0.017 mm out
+    body = check(capsule(8.5, bulge=1.002), 1.5)
+    assert [failure for failure in body.failures if "wall" in failure] and says(body, "wall under the depth")
+    assert not says(body, "below the cap")
     assert says(check(capsule(8.49), 1.5), "wall over the depth below the cap")
     assert not says(check(capsule(8.505), 1.5), "wall") and not says(check(capsule(8.495), 1.5), "wall")
 
@@ -279,7 +334,8 @@ def test_a_gap_too_wide_below_the_caps_fails(occ):
 def test_a_search_that_reads_more_than_opencascade_fails(occ, monkeypatch):
     shallow, deep = check(capsule(8.5), 1.5), check(capsule(8.35), 1.65)
     true = check_step.Body.distance_by_opencascade
-    monkeypatch.setattr(check_step.Body, "distance_by_opencascade", lambda self, points: true(self, points) - 0.005)
+    monkeypatch.setattr(check_step.Body, "distance_by_opencascade",
+                        lambda self, points, faces: true(self, points, faces) - 0.005)
     failures = check_step.check_pair(shallow, deep, Capsule())["failures"]
     assert len(failures) == 1 and "more than OpenCascade" in failures[0]
 
@@ -302,6 +358,122 @@ def test_a_small_loss_of_gap_in_the_caps_alone_fails(occ):
     shallow, deep = check(capsule(8.5), 1.5), check(capsule(8.352), 1.65)
     failures = check_step.check_pair(shallow, deep, Capsule())["failures"]
     assert len(failures) == 1 and "in the caps" in failures[0]
+
+
+# A wafer: the closing end of a thin cap, upper and lower skins meeting along the nose, the tail and a straight top, and
+# a flat root at x = 0, like the real bodies' three faces. Heights run along -x; it is 0.18 mm thick 1 mm under the top.
+H, CHORD, THICK, DENT_U = 6.0, 8.0, 0.6, 5 / 6
+
+
+def wafer_point(u, v, dent=0.0):
+    """The upper skin at u from 0 (root) to 1 (top) and v from -1 (nose) to 1 (tail), dented dent mm in at u = DENT_U."""
+    half = 0.5 * THICK * (1 - u * u)
+    bump = dent * math.exp(-((u - DENT_U) * H / 0.4) ** 2 - (v * CHORD / 2 / 0.8) ** 2) * (1 - v * v) * (1 - u) / (1 - DENT_U)
+    return np.array([-H * u, half * (1 - v * v) - bump, 0.5 * CHORD * (1 - 0.5 * u) * v])
+
+
+def wafer(dent=0.0):
+    """The solid, both skins dented alike, toward each other."""
+    from OCP.BRepBuilderAPI import (BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakeSolid,
+                                    BRepBuilderAPI_MakeWire, BRepBuilderAPI_Sewing)
+    from OCP.GeomAPI import GeomAPI_PointsToBSplineSurface
+    from OCP.TColgp import TColgp_Array2OfPnt
+    from OCP.TopoDS import TopoDS
+    from OCP.gp import gp_Pnt
+
+    sew, root = BRepBuilderAPI_Sewing(1e-6), BRepBuilderAPI_MakeWire()
+    us, vs = np.linspace(0, 1, 49), np.linspace(-1, 1, 49)
+    for flip in (1, -1):
+        grid = TColgp_Array2OfPnt(1, len(us), 1, len(vs))
+        for i, u in enumerate(us):
+            for j, v in enumerate(vs):
+                grid.SetValue(i + 1, j + 1, gp_Pnt(*map(float, wafer_point(u, v, dent) * [1, flip, 1])))
+        fit = GeomAPI_PointsToBSplineSurface()
+        fit.Interpolate(grid)
+        surface = fit.Surface()
+        sew.Add(BRepBuilderAPI_MakeFace(surface, 1e-7).Face())
+        root.Add(BRepBuilderAPI_MakeEdge(surface.UIso(surface.Bounds()[0])).Edge())
+    sew.Add(BRepBuilderAPI_MakeFace(root.Wire(), True).Face())
+    sew.Perform()
+    solid = BRepBuilderAPI_MakeSolid(TopoDS.Shell_s(sew.SewedShape())).Solid()
+    return solid if check_step.volume_of(solid) > 0 else TopoDS.Solid_s(solid.Reversed())
+
+
+def wafer_cap():
+    """The intended cap of the undented wafer."""
+    rows = []
+    for u in np.linspace(0, 1, 41):
+        row = {"le": wafer_point(u, -1.0), "te": wafer_point(u, 1.0)}
+        for f in check_step.IntendedCap.FRACTIONS:
+            row["upper", f] = wafer_point(u, 2 * f - 1)
+            row["lower", f] = wafer_point(u, 2 * f - 1) * [1, -1, 1]
+        rows.append(row)
+    return check_step.IntendedCap(rows)
+
+
+class Around:
+    """Whatever lies round a wafer: heights along -x, and a wall 0.1 mm over the depth."""
+
+    def height(self, points):
+        return -np.asarray(points, float)[:, 0]
+
+    def cell(self, points):
+        return np.full(len(points), 2.0)
+
+    def wall(self, points):
+        return np.full(len(points), 1.1), np.full(len(points), "wing", dtype=object)
+
+
+@pytest.fixture(scope="module")
+def cap_of_wafer():
+    return wafer_cap()
+
+
+def check_wafer(dent, cap, monkeypatch):
+    monkeypatch.setitem(check_step.CELLS_MM, "cap", 0.25)
+    monkeypatch.setitem(check_step.CELLS_MM, "crest", 0.25)
+    nose = np.array([wafer_point(u, -1.0) for u in np.linspace(0, 1, 100)])
+    checks = np.array([wafer_point(u, v) * [1, flip, 1] for u in np.linspace(0.05, 0.6, 12)
+                       for v in np.linspace(-0.9, 0.9, 13) for flip in (1, -1)])
+    plan = SimpleNamespace(name="wafer", d=1.0, start=-0.5, reach=H + 0.5, tip=np.array([-H, 0.0, 0.0]), faces=3,
+                           edges=np.vstack([nose, nose * [1, 1, -1]]), checks=checks, off_cap=cap.off)
+    return check_step.check_body(wafer(dent), plan, Around())
+
+
+def test_the_intended_cap_is_measured_signed_to_each_skin(cap_of_wafer):
+    up = np.array([0.0, 0.01, 0.0])
+    on = wafer_point(0.5, 0.3)
+    off, thick = cap_of_wafer.off(np.array([on + up, on - up, (on + up) * [1, -1, 1]]))
+    # nearly flat here: 0.01 mm along y is all but 0.01 mm along the normal
+    assert off[0, :2] == pytest.approx([0.01, -0.01], abs=2e-4)
+    assert off[1, 2] == pytest.approx(0.01, abs=2e-4)
+    assert off[0, 2] == pytest.approx(-0.01 - 2 * on[1], rel=0.005) and off[1, 0] == pytest.approx(-0.01 - 2 * on[1], rel=0.005)
+    assert thick[0, :2] == pytest.approx([2 * on[1]] * 2, rel=0.02)
+
+
+def test_a_sound_wafer_passes(cap_of_wafer, monkeypatch):
+    body = check_wafer(0.0, cap_of_wafer, monkeypatch)
+    assert body.failures == [] and sorted(body.record["cap_skin_of_each_face"]) == [0, 1]
+    assert body.record["cap_skins_apart"]["last 2 mm"]["least_share_of_intended"] > 0.95
+
+
+def test_a_cap_with_its_skins_crossed_fails(cap_of_wafer, monkeypatch):
+    # 0.14 mm in from each skin 1 mm under the top, where the cap is 0.18 mm thick: each skin passes the other
+    body = check_wafer(0.14, cap_of_wafer, monkeypatch)
+    assert says(body, "the cap is off its shape: -0.1") and says(body, "the cap's skins cross")
+    # and by the skins alone
+    monkeypatch.setattr(check_step, "SHAPE_MM", 1.0)
+    monkeypatch.setattr(check_step, "CREST_SHAPE_MM", 1.0)
+    body = check_wafer(0.14, cap_of_wafer, monkeypatch)
+    assert not says(body, "the cap is off its shape") and says(body, "the cap's skins cross")
+
+
+def test_cap_skins_too_close_fail(cap_of_wafer, monkeypatch):
+    # 0.06 mm in from each: 0.06 of the 0.18 mm intended left between them
+    monkeypatch.setattr(check_step, "SHAPE_MM", 1.0)
+    monkeypatch.setattr(check_step, "CREST_SHAPE_MM", 1.0)
+    body = check_wafer(0.06, cap_of_wafer, monkeypatch)
+    assert body.failures and all("under 0.5 of the intended thickness apart" in text for text in body.failures)
 
 
 ARC, SAG = 40.0, 37.0             # two arcs of radius ARC, centres SAG either side of the chord: sharp at both ends
@@ -349,14 +521,18 @@ def test_the_sign_at_a_sharp_edge_comes_from_both_faces(occ):
         assert distance == pytest.approx(0.1 * math.sqrt(2), abs=1e-6) and side is None
 
 
-def lens_model(radius, lift=0.0):
+def lens_sections(radius, lift=0.0):
     sections = []
     for y in (-15.0, -5.0, 5.0, 15.0):
         upper = lens_points(radius) + [0, y, lift]
         lower = (lens_points(radius) * [1, 1, -1])[::-1] + [0, y, lift]
         every = list(range(len(upper)))
         sections.append({"upper": upper, "lower": lower, "anchors": {"upper": every, "lower": every}})
-    return check_gap.inner.InnerModel(sections)
+    return sections
+
+
+def lens_model(radius, lift=0.0):
+    return check_gap.inner.InnerModel(lens_sections(radius, lift))
 
 
 def skin_of(model):
@@ -433,14 +609,18 @@ def test_a_bundle_that_does_not_match_or_pass_is_refused(tmp_path, monkeypatch):
 
     files = build.build_tip("Test tip", *wing(STRAIGHT), SETTINGS, work_dir=None, supported=True)
     checks = json.dumps([[0.0, 1.0, 2.0], [3.0, 4.0, 5.0]]).encode()
-    monkeypatch.setattr(check_step, "IntendedCap", lambda *_: SimpleNamespace(off=None))
+    pin = sha256(checks).hexdigest()
+    monkeypatch.setattr(check_step, "IntendedCap", SimpleNamespace(from_wing=lambda *_: SimpleNamespace(off=None)))
+    made = {"start": 1.0, "tip": [0.0, 0.0, 0.0]}
+    monkeypatch.setattr(check_step.build_spike, "Cap", lambda wing, d, start_y, reach, close: SimpleNamespace(d=d, **made))
     folder = tmp_path / "body"
 
-    def read(sources=None, passes=True, pin=sha256(checks).hexdigest(), spoil=None):
+    def read(sources=None, passes=True, pin=pin, spoil=None, body=None, spike_pin=None, name="body"):
         """Write the bundle as an inner body's, change what is asked, and read it."""
         report = json.loads(files["tip-report.json"])
         report.update(depth_mm=1.0, passes=passes, check_points={"count": 2, "sha256": pin},
-                      cap={"start_height_mm": 1.0, "reach_mm": 2.0, "tip_mm": [0, 0, 0]})
+                      cap={"start_y_mm": 0.5, "start_height_mm": 1.0, "reach_mm": 2.0, "tip_mm": [0, 0, 0],
+                           "closes_at_chord": 0.5, "sections_up_to": 0.15, "guide_row_ratio": 0.6})
         written = {**files, "tip-report.json": json.dumps(report).encode()}
         written.pop("SHA256SUMS.json")
         written["SHA256SUMS.json"] = json.dumps({k: sha256(v).hexdigest() for k, v in written.items()}).encode()
@@ -448,11 +628,66 @@ def test_a_bundle_that_does_not_match_or_pass_is_refused(tmp_path, monkeypatch):
         for leaf, data in written.items():
             (folder / leaf).write_bytes(data + (b" " if leaf == spoil else b""))
         (tmp_path / "body-checks.json").write_bytes(checks)
-        return check_step.read_bundle(tmp_path, "body", SimpleNamespace(sources=sources or {}))
+        settings = {"bodies": {name: {"depth": 1.0, "start_y": 0.5, "reach": 2.0, **(body or {})}}, "close_at_chord": 0.5,
+                    "cap_sections_up_to": 0.15, "guide_row_ratio": 0.6, "checks_sha256": {name: spike_pin} if spike_pin else {}}
+        return check_step.read_bundle(tmp_path, "body", SimpleNamespace(sources=sources or {}), settings)
 
-    assert read().d == 1.0 and len(read().checks) == 2
+    found = read()
+    assert found.d == 1.0 and len(found.checks) == 2 and found.start == 1.0 and found.reach == 2.0
+    assert found.bundle["checks_sha256"] == pin and len(found.bundle["manifest_sha256"]) == 64
+    assert len(read(pin=None, spike_pin=pin).checks) == 2 and len(read(spike_pin=pin).checks) == 2
     for wrong, text in ((dict(spoil="Test tip_le.sldcrv"), "checksum mismatch"), (dict(passes=False), "ready bundle"),
                         (dict(sources={"sections.json": "0" * 64}), "other FW-v1 files"),
-                        (dict(pin="0" * 64), "not the pinned file"), (dict(pin=None), "pinned neither")):
+                        (dict(pin="0" * 64), "not the pinned file"), (dict(pin=None), "pinned neither"),
+                        (dict(pin=None, spike_pin="0" * 64), "not the pinned file"),
+                        (dict(spike_pin="0" * 64), "pinned to two files"), (dict(name="other"), "not a body of spike.json"),
+                        (dict(body={"depth": 1.1}), "depth_mm 1.0 against 1.1"),
+                        (dict(body={"start_y": 0.6}), "start_y_mm 0.5 against 0.6"),
+                        (dict(body={"reach": 2.1}), "reach_mm 2.0 against 2.1"),
+                        (dict(body={"guide_row_ratio": 0.65}), "guide_row_ratio 0.6 against 0.65"),
+                        (dict(body={"cap_sections_up_to": 0.34}), "sections_up_to 0.15 against 0.34")):
         with pytest.raises(ValueError, match=text):
             read(**wrong)
+    for change, text in (({"start": 1.0 + 1e-6}, "start_height_mm"), ({"tip": [0.0, 0.0, 1e-4]}, "tip_mm")):
+        made.update(change)
+        with pytest.raises(ValueError, match=text):
+            read()
+        made.update(start=1.0, tip=[0.0, 0.0, 0.0])
+
+
+@pytest.mark.parametrize("passes", [True, False])
+def test_the_step_check_exits_with_its_verdict(tmp_path, monkeypatch, passes):
+    step = tmp_path / "body.STEP"
+    step.write_bytes(b"solid")
+    monkeypatch.setattr(check_step.build_spike, "Wing", lambda repo, settings: None)
+    monkeypatch.setattr(check_step, "read_bundle", lambda *_: SimpleNamespace(bundle={}))
+    monkeypatch.setattr(check_step, "read_step", lambda path: None)
+    monkeypatch.setattr(check_step, "check_body",
+                        lambda *_: SimpleNamespace(record={}, failures=[] if passes else ["the cap is off its shape"]))
+    monkeypatch.setattr(sys, "argv", ["check_step.py", str(tmp_path), "--bundles", str(tmp_path), f"body={step}",
+                                      "--out", str(tmp_path / "report.json")])
+    assert check_step.main() == (0 if passes else 1)
+    assert json.loads((tmp_path / "report.json").read_text())["bodies"]["body"]["passes"] == passes
+
+
+@pytest.mark.parametrize("passes", [True, False])
+def test_the_gap_check_exits_with_its_verdict(tmp_path, monkeypatch, passes):
+    monkeypatch.setattr(check_gap, "check", lambda *_: {"passes": passes})
+    monkeypatch.setattr(sys, "argv", ["check_gap.py", str(tmp_path / "a"), str(tmp_path / "b")])
+    assert check_gap.main() == (0 if passes else 1)
+
+
+def test_the_gap_between_bundles_is_judged_below_the_caps_up_to_their_start():
+    # sections at y = -15, -5, 5 and 15 out on the winglet, the last of them a cap section; the caps start at y = 0
+    def bundle(cap_start):
+        made = check_gap.Bundle.__new__(check_gap.Bundle)
+        made.model = check_gap.inner.InnerModel([{**s, "upper": s["upper"] - [700, 0, 0], "lower": s["lower"] - [700, 0, 0]}
+                                                 for s in lens_sections(ARC)])
+        made.stations = [{"region": region} for region in ("winglet", "winglet", "winglet", "cap")]
+        made.up, made.cap_start = np.array([0.0, 1.0, 0.0]), cap_start
+        return made
+
+    points, names = check_gap.sample_regions(bundle(3.0), bundle(0.0))
+    below = names != "cap"
+    assert below.any() and (~below).any()
+    assert np.array_equal(below, points[:, 1] <= 1e-6)

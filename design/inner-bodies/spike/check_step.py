@@ -4,21 +4,25 @@ between two bodies of a pair. Runs in WSL and never talks to SolidWorks.
     python design/inner-bodies/spike/check_step.py <FW-v1 repo> --bundles <folder of bundles> \\
         in250c=<STEP> in265c=<STEP> [--pair in250c in265c] [--out <report.json>]
 
-Each body is named after its bundle, which is refused unless its hashes match and its report says it passes, and so are
-its check points unless they are the file pinned in the bundle's report or, for older bundles, in spike.json. Depth, cap,
-tip and the planned faces come from it. The outer skin is the surface the bundle was generated from (build_spike.Wing,
-through the stations of the S3F SolidWorks master), not a second STEP. Needs numpy, scipy and cadquery-ocp. Run it with a
-memory limit, as for build_spike.py.
+Each body is named after its bundle, which is refused unless its hashes match, its report says it passes, its depth, cap
+and tip are those spike.json gives the body, and its check points are the file pinned in spike.json or, for newer
+bundles, in the bundle's report (both, where both pin one). The planned faces and edges come from the bundle. The outer
+skin is the surface the bundle was generated from (build_spike.Wing, through the stations of the S3F SolidWorks master),
+not a second STEP. Needs numpy, scipy and cadquery-ocp. Run it with a memory limit, as for build_spike.py.
 
 A body passes when
 - it is one valid solid, right side out, with the planned number of faces, exactly one of them flat: the root, at x = 0;
 - its top is at the planned tip within END_MM;
 - the wall is nowhere under the depth by more than WALL_MM + FOLLOW_MM, nor over it by more below the cap. WALL_MM is what
   the written curves are held to, FOLLOW_MM what SolidWorks may add in following them;
+- no edge or vertex has a tolerance over TOLERANCE_MM, which could hide a slit that OpenCascade then calls valid;
 - in the cap, where the wall has no upper limit, every sample lies on the intended cap within SHAPE_MM, or CREST_SHAPE_MM
-  in the last CREST_HEIGHT_MM under the tip, where no section holds the skin. The intended cap is made here afresh: true
-  offset sections shrunk by the closing rule, as the bundle's cap settings say;
-- every check point of the bundle lies on it within the same two limits.
+  in the last CREST_HEIGHT_MM under the tip, where no section holds the skin. Each face is one skin of the intended cap,
+  the one its samples lie nearest, and its samples are measured to that skin only, signed. The intended cap is made here
+  afresh: true offset sections shrunk by the closing rule, as spike.json's settings for the body say;
+- in the cap the two skins never cross, and where the intended cap is at least THIN_FROM_MM thick they stay at least
+  THIN_FRACTION of that apart;
+- every check point of the bundle lies on it within SHAPE_MM, or CREST_SHAPE_MM in the last CREST_HEIGHT_MM.
 A pair passes when the deeper body's skin lies inside the shallower's, the gap within GAP_MM of the depths' difference
 below the caps, and in the caps at least that difference less CAP_GAP_MM.
 
@@ -54,7 +58,13 @@ from build_spike import inner, offset, swboundary  # noqa: E402
 WALL_MM, FOLLOW_MM = 0.005, 0.001
 GAP_MM = 0.010                # the two bodies' own WALL_MM each
 CAP_GAP_MM = 0.001
-SHAPE_MM, CREST_SHAPE_MM, CREST_HEIGHT_MM = 0.020, 0.150, 2.0
+# The last CREST_HEIGHT_MM under the tip, where no section holds the skin, needs up to 0.0094 on the real bodies
+# (in150b); CREST_SHAPE_MM is about three times that.
+SHAPE_MM, CREST_SHAPE_MM, CREST_HEIGHT_MM = 0.020, 0.030, 2.0
+# The real bodies keep 0.95 of the intended thickness where it is 0.02 or more. Under that the skins meet at their
+# shared edges, and samples there read 0 apart.
+THIN_FRACTION, THIN_FROM_MM = 0.5, 0.02
+TOLERANCE_MM = 1e-5           # the real STEPs read at most 2.9e-7
 END_MM = 0.05
 ROOT_MM = 1e-3                # the root face lies at x = 0 within this
 SEARCH_MM = 0.001
@@ -79,11 +89,12 @@ def read_step(path):
 
 
 def parts(shape, kind):
-    from OCP.TopAbs import TopAbs_FACE, TopAbs_SOLID
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_SOLID, TopAbs_VERTEX
     from OCP.TopExp import TopExp_Explorer
     from OCP.TopoDS import TopoDS
 
-    wanted, cast = {"solid": (TopAbs_SOLID, TopoDS.Solid_s), "face": (TopAbs_FACE, TopoDS.Face_s)}[kind]
+    wanted, cast = {"solid": (TopAbs_SOLID, TopoDS.Solid_s), "face": (TopAbs_FACE, TopoDS.Face_s),
+                    "edge": (TopAbs_EDGE, TopoDS.Edge_s), "vertex": (TopAbs_VERTEX, TopoDS.Vertex_s)}[kind]
     found, walk = [], TopExp_Explorer(shape, wanted)
     while walk.More():
         found.append(cast(walk.Current()))
@@ -225,6 +236,7 @@ class Body:
     region(points) below the cap and the distance to the outer skin; cell(points) for the sampling."""
 
     def __init__(self, shape, planned, outer):
+        from OCP.BRep import BRep_Tool
         from OCP.BRepCheck import BRepCheck_Analyzer
         from scipy.spatial import cKDTree
 
@@ -234,13 +246,18 @@ class Body:
         roots, flat = [f for f in faces if is_root(f)], [f for f in faces if is_flat(f)]
         valid = bool(BRepCheck_Analyzer(shape).IsValid())
         volume = sum(volume_of(solid) for solid in self.solids)
+        tolerance = {kind: max((BRep_Tool.Tolerance_s(part) for part in parts(shape, kind)), default=0.0)
+                     for kind in ("edge", "vertex")}
         self.record = {"depth_mm": self.d, "solids": len(self.solids), "valid": valid, "volume_mm3": volume,
-                       "faces": len(faces),
+                       "largest_tolerance_mm": tolerance, "faces": len(faces),
                        "planned_faces": planned.faces, "flat_faces": len(flat), "root_faces": len(roots)}
         if len(self.solids) != 1:
             self.failures.append(f"{len(self.solids)} solids, not 1")
         if not valid:
             self.failures.append("OpenCascade finds the shape invalid")
+        for kind, value in tolerance.items():
+            if value > TOLERANCE_MM:
+                self.failures.append(f"an {kind} has a tolerance of {value:.2g} mm, over {TOLERANCE_MM:g}")
         if volume <= 0:
             self.failures.append(f"the solid is inside out (volume {volume:.0f} mm3)")
         if len(faces) != planned.faces:
@@ -269,6 +286,7 @@ class Body:
             for s in np.unique(size):
                 spacing[f"{s:g}"] = max(spacing.get(f"{s:g}", 0.0), float(away[size == s].max()))
         self.points, self.near = np.vstack(kept), np.vstack([face.near for face in self.faces])
+        self.owner = np.concatenate([np.full(len(points), n) for n, points in enumerate(kept)])     # each point's face
         self.record["sampling"] = {"points": len(self.points), "furthest_skin_from_a_point_mm_by_cell": spacing}
 
     def in_cap(self, outer, points):
@@ -300,14 +318,36 @@ class Body:
                         out[i], inside[i], cut[i] = dist, side, gone
         if cut.any():
             # the surface goes on where the face does not: only the face counts
-            out[cut], inside[cut] = self.distance_by_opencascade(np.asarray(points)[cut]), None
+            out[cut], inside[cut] = self.distance_by_opencascade(np.asarray(points)[cut], self.faces), None
         classifier = BRepClass3d_SolidClassifier(self.solids[0])
         for i in [i for i, side in enumerate(inside) if side is None]:
             classifier.Perform(gp_Pnt(*map(float, points[i])), 1e-7)
             inside[i] = classifier.State() != TopAbs_OUT          # on the root face is inside the skin
         return np.where(inside.astype(bool), out, -out)
 
-    def distance_by_opencascade(self, points):
+    def apart(self, points, owner, skin):
+        """Each point's distance to the faces of the other skin than its own face's, negative where it lies outside the
+        body by them: there the two skins have crossed. owner is each point's face, skin each face's skin (-1 none)."""
+        out, sign = np.full(len(points), np.inf), np.ones(len(points))
+        cut = np.zeros(len(points), bool)
+        for n, face in enumerate(self.faces):
+            rows = np.flatnonzero((skin[n] >= 0) & (skin[owner] >= 0) & (skin[owner] != skin[n]))
+            if not len(rows):
+                continue
+            near = face.tree.query(points[rows], k=min(4, len(face.near)))[1]
+            for j, i in enumerate(rows):
+                for seed in dict.fromkeys(near[j, [0, 1, -1]].tolist()):
+                    dist, inside, gone = face.foot(points[i], *face.uv[seed])
+                    if dist < out[i]:
+                        out[i], sign[i], cut[i] = dist, -1.0 if inside is False else 1.0, gone
+        for k in np.unique(skin[owner[cut]]):
+            # nearest on the surface where it was cut away from the face: only the faces count
+            rows = np.flatnonzero(cut & (skin[owner] == k))
+            out[rows] = self.distance_by_opencascade(points[rows], [f for n, f in enumerate(self.faces)
+                                                                     if skin[n] >= 0 and skin[n] != k])
+        return sign * out
+
+    def distance_by_opencascade(self, points, faces):
         from OCP.BRep import BRep_Builder
         from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeVertex
         from OCP.BRepExtrema import BRepExtrema_DistShapeShape
@@ -316,7 +356,7 @@ class Body:
 
         builder, skin = BRep_Builder(), TopoDS_Compound()
         builder.MakeCompound(skin)
-        for face in self.faces:
+        for face in faces:
             builder.Add(skin, face.shape)
         return np.array([BRepExtrema_DistShapeShape(BRepBuilderAPI_MakeVertex(gp_Pnt(*map(float, p))).Vertex(), skin).Value()
                          for p in points])
@@ -357,18 +397,32 @@ def check_body(shape, planned, outer):
     if abs(top) > END_MM or abs(root) > END_MM:
         body.failures.append(f"the ends miss their plan: top {top:+.3f} mm, root x {root:+.3f} mm")
 
+    def heights(points):
+        crest = outer.height(points) > tip - CREST_HEIGHT_MM
+        return crest, np.where(crest, f"last {CREST_HEIGHT_MM:g} mm", np.where(body.in_cap(outer, points), "cap",
+                                                                                "below the cap"))
+
     def shape(points, off, record, text):
         """Judge how far points lie from where they should, by the limit of their height."""
-        crest = outer.height(points) > tip - CREST_HEIGHT_MM
-        names = np.where(crest, f"last {CREST_HEIGHT_MM:g} mm", np.where(body.in_cap(outer, points), "cap", "below the cap"))
-        body.record[record] = {name: {"points": s["points"], "max_mm": s["max_mm"], "max_at": s["max_at"]}
-                               for name, s in spread(off, names, points).items()}
-        wrong = off > np.where(crest, CREST_SHAPE_MM, SHAPE_MM)
+        crest, names = heights(points)
+        body.record[record] = spread(off, names, points)
+        wrong = np.abs(off) > np.where(crest, CREST_SHAPE_MM, SHAPE_MM)
         if wrong.any():
             body.failures.append(worst_of(off, wrong, points, text))
 
     if capped.any():
-        shape(points[capped], planned.off_cap(points[capped]), "cap_samples_off_the_intended_cap", "the cap is off its shape")
+        cap, owner = points[capped], body.owner[capped]
+        off, thick = planned.off_cap(cap)
+        skin = cap_skins(off, owner, len(body.faces))
+        rows = np.arange(len(cap))
+        body.record["cap_skin_of_each_face"] = skin.tolist()
+        shape(cap, off[skin[owner], rows], "cap_samples_off_the_intended_cap", "the cap is off its shape")
+        if len(off) == 2:
+            missing = [name for k, name in enumerate(("upper", "lower")) if k not in skin]
+            if missing:
+                body.failures.append(f"no face is the cap's {missing[0]} skin")
+            else:
+                thin_skins(body, cap, body.apart(cap, owner, skin), thick[skin[owner], rows], heights(cap)[1])
     else:
         body.failures.append("the body has no cap")
     if len(planned.checks):
@@ -376,6 +430,38 @@ def check_body(shape, planned, outer):
     else:
         body.failures.append("no check points to read the body's shape at")
     return body
+
+
+def cap_skins(off, owner, faces):
+    """Which skin of the intended cap each face is: the one its cap samples lie nearest, by their median distance. off is
+    each sample's distance to each skin; -1 for a face without samples in the cap."""
+    skin = np.full(faces, -1)
+    for n in np.unique(owner):
+        skin[n] = int(np.argmin(np.median(np.abs(off[:, owner == n]), axis=1)))
+    return skin
+
+
+def thin_skins(body, points, apart, intended, names):
+    """Judge how far apart the cap's two skins are against the intended thickness there. Where that is under
+    THIN_FROM_MM, close to the shared edges and the tip, a share of it means little, so only a crossing is judged."""
+    held = intended >= THIN_FROM_MM
+    share = np.where(held, apart / np.maximum(intended, 1e-12), np.inf)
+    record = {}
+    for name in dict.fromkeys(names.tolist()):
+        here = names == name
+        worst = np.flatnonzero(here)[share[here].argmin()]
+        least = np.flatnonzero(here)[apart[here].argmin()]
+        record[name] = {"points": int(here.sum()), "least_apart_mm": float(apart[least]),
+                        "least_apart_at": points[least].round(3).tolist(),
+                        "least_share_of_intended": float(share[worst]) if held[here].any() else None,
+                        "least_share_at": points[worst].round(3).tolist(), "intended_there_mm": float(intended[worst]),
+                        "apart_there_mm": float(apart[worst])}
+    body.record["cap_skins_apart"] = record
+    thin = held & (apart >= 0) & (share < THIN_FRACTION)
+    for wrong, text in ((apart < 0, "the cap's skins cross"),
+                        (thin, f"the cap's skins are under {THIN_FRACTION:g} of the intended thickness apart")):
+        if wrong.any():
+            body.failures.append(worst_of(apart, wrong, points, text))
 
 
 def check_pair(first, second, outer):
@@ -387,7 +473,7 @@ def check_pair(first, second, outer):
     gap = shallow.gap(points)
     lowest = np.argsort(gap)[:100]
     again = np.union1d(lowest, np.random.default_rng(0).choice(len(points), min(100, len(points)), replace=False))
-    over = np.abs(gap[again]) - shallow.distance_by_opencascade(points[again])
+    over = np.abs(gap[again]) - shallow.distance_by_opencascade(points[again], shallow.faces)
     record = {"shallow": shallow.name, "deep": deep.name, "clearance_mm": clearance, "points": len(points),
               "gap": spread(gap, names, points), "search_over_opencascade_mm": float(over.max())}
     off, failures = gap - clearance, []
@@ -429,48 +515,75 @@ class S3F:
 
 
 class IntendedCap:
-    """The cap a bundle was made for, as a surface of its own: true offset sections at CAP_ROWS heights between the start
-    plane and the tip, shrunk by the closing rule, and two a little below the start so that points at the seam have their
-    nearest point on it. It owes nothing to the written curves. Against fresh points of the rule it is right to 0.00001 mm,
-    and to 0.003 mm at the very tip, where it ends."""
+    """The cap a bundle was made for, as two skins of its own, upper and lower: true offset sections at CAP_ROWS heights
+    between the start plane and the tip, shrunk by the closing rule, and two a little below the start so that points at
+    the seam have their nearest point on it. It owes nothing to the written curves. Against fresh points of the rule it is
+    right to 0.00001 mm, and to 0.003 mm at the very tip, where it ends."""
 
     CAP_ROWS, ALONG, TIP = 50, 64, 0.005          # rows in s = sqrt(1 - h / R) from 1 to TIP; points along each skin
+    FRACTIONS = tuple((0.5 * (1 - np.cos(np.pi * np.linspace(0, 1, ALONG + 1)[1:-1]))).tolist())
 
-    def __init__(self, wing, d, cap):
+    def __init__(self, rows):
+        """rows: one dict per height, root first, holding the points "le", "te" and (side, f) for each side and each of
+        FRACTIONS."""
         from scipy.spatial import cKDTree
 
-        made = build_spike.Cap(wing, d, cap["start_y_mm"], cap["reach_mm"], cap["closes_at_chord"])
-        fractions = tuple((0.5 * (1 - np.cos(np.pi * np.linspace(0, 1, self.ALONG + 1)[1:-1]))).tolist())
-        keys = [(side, f) for side in ("upper", "lower") for f in fractions]
-        rows = []
-        for below in (1.0, 0.5):
-            section = wing.at_height(made.start - below, d)
-            found, frame = inner._lens_points(section, {key: key for key in keys})
-            rows.append({**found, "le": frame["nose"], "te": frame["P"][0]})
-        rows += [made.guide_rows(float(s), [*keys, "le", "te"]) for s in np.linspace(1.0, self.TIP, self.CAP_ROWS)]
         self.skins = []
         for side in ("upper", "lower"):
-            grid = np.array([[row[key] for key in ("le", *((side, f) for f in fractions), "te")] for row in rows])
+            grid = np.array([[row[key] for key in ("le", *((side, f) for f in self.FRACTIONS), "te")] for row in rows])
             surface = offset.RowSurface(grid)
             sigma, t = np.meshgrid(np.arange(0, surface.K - 0.75, 0.25), np.arange(surface.M, dtype=float), indexing="ij")
             cloud = np.vstack([surface.sample(s, t[0]) for s in sigma[:, 0]])
             self.skins.append((surface, cKDTree(cloud), t.ravel(), sigma.ravel()))
+        # each skin's normal turned outward: away from the other skin halfway along and up
+        middle = [self._jets(n, [(s.M - 1) / 2], [(s.K - 1) / 2]) for n, (s, *_) in enumerate(self.skins)]
+        self.outward = [-1.0 if np.cross(a, b)[0] @ (middle[1 - n][0] - x)[0] > 0 else 1.0
+                        for n, (x, a, b, *_) in enumerate(middle)]
+
+    @classmethod
+    def from_wing(cls, wing, made):
+        """From the wing and the body's build_spike.Cap."""
+        keys = [(side, f) for side in ("upper", "lower") for f in cls.FRACTIONS]
+        rows = []
+        for below in (1.0, 0.5):
+            section = wing.at_height(made.start - below, made.d)
+            found, frame = inner._lens_points(section, {key: key for key in keys})
+            rows.append({**found, "le": frame["nose"], "te": frame["P"][0]})
+        rows += [made.guide_rows(float(s), [*keys, "le", "te"]) for s in np.linspace(1.0, cls.TIP, cls.CAP_ROWS)]
+        return cls(rows)
+
+    def _jets(self, n, t, sigma):
+        e = self.skins[n][0].evaluate(t, sigma)
+        return e["X"], e["Xt"], e["Xs"], e["Xtt"], e["Xts"], e["Xss"]
+
+    def _foot(self, n, points):
+        """The nearest point of skin n to each point: t, sigma, distance, foot."""
+        surface, tree, t, sigma = self.skins[n]
+        bounds = ((0.0, surface.M - 1.0), (0.0, surface.K - 1.0))
+        near, best = tree.query(points, k=9)[1], None
+        for seed in (0, 3, 8):
+            at = near[:, seed]
+            found = offset._station_foot(lambda a, b: self._jets(n, a, b), points, t[at], sigma[at], bounds)
+            if best is None:
+                best = [np.array(v, float) for v in found]
+            else:
+                better = found[2] < best[2]
+                for mine, theirs in zip(best, found):
+                    mine[better] = np.asarray(theirs)[better]
+        return best
 
     def off(self, points):
-        """Each point's distance to the intended cap."""
-        points, best = np.asarray(points, float), np.full(len(points), np.inf)
-        for surface, tree, t, sigma in self.skins:
-
-            def jets(a, b, surface=surface):
-                e = surface.evaluate(a, b)
-                return e["X"], e["Xt"], e["Xs"], e["Xtt"], e["Xts"], e["Xss"]
-
-            near = tree.query(points, k=9)[1]
-            for seed in (0, 3, 8):
-                at = near[:, seed]
-                found = offset._station_foot(jets, points, t[at], sigma[at], ((0.0, surface.M - 1.0), (0.0, surface.K - 1.0)))
-                best = np.minimum(best, found[2])
-        return best
+        """Each point's distance to each skin (rows upper, lower), positive outside the cap, and the intended thickness
+        there: from the point's foot on that skin to the other skin."""
+        points = np.asarray(points, float)
+        off, thick = np.zeros((2, len(points))), np.zeros((2, len(points)))
+        for n in (0, 1):
+            t, sigma, dist, foot = self._foot(n, points)
+            _, a, b, *_ = self._jets(n, t, sigma)
+            outside = ((points - foot) * np.cross(a, b)).sum(1) * self.outward[n] >= 0
+            off[n] = np.where(outside, dist, -dist)
+            thick[n] = self._foot(1 - n, foot)[2]
+        return off, thick
 
 
 def read_checks(path, count, pinned):
@@ -489,23 +602,47 @@ def read_checks(path, count, pinned):
     return checks
 
 
-def read_bundle(bundles, name, wing):
+def read_bundle(bundles, name, wing, settings):
     """What a bundle planned. Refused (ValueError) unless swboundary accepts it, which checks every hash, the inventory
-    and that its report passes, unless it was made from the same FW-v1 files as the outer skin here, and unless its check
-    points are the pinned ones."""
+    and that its report passes; unless it was made from the same FW-v1 files as the outer skin here; unless its depth,
+    cap settings, start height and tip are those spike.json's settings give the body; and unless its check points are
+    the file pinned in spike.json and in its report, where either pins one."""
     folder = bundles / name
-    (plan, _, curves), _ = swboundary.load_pair(folder.resolve(), None)
+    (plan, digest, curves), _ = swboundary.load_pair(folder.resolve(), None)
     report = json.loads((folder / "tip-report.json").read_bytes())
     sources = report["source"].get("fw_v1_sha256", {})
-    if any(sources.get(path) != digest for path, digest in wing.sources.items()):
+    if any(sources.get(path) != wanted for path, wanted in wing.sources.items()):
         raise ValueError(f"{name} was generated from other FW-v1 files than these")
-    pinned = report["check_points"].get("sha256") or json.loads((HERE / "spike.json").read_text())["checks_sha256"].get(name)
-    checks = read_checks(bundles / f"{name}-checks.json", report["check_points"]["count"], pinned)
+    if name not in settings["bodies"]:
+        raise ValueError(f"{name} is not a body of spike.json")
+    body = settings["bodies"][name]
+    d = float(body["depth"])
+    planned = {"depth_mm": d, "start_y_mm": body["start_y"], "reach_mm": body["reach"],
+               "closes_at_chord": settings["close_at_chord"],
+               "sections_up_to": body.get("cap_sections_up_to", settings["cap_sections_up_to"]),
+               "guide_row_ratio": body.get("guide_row_ratio", settings["guide_row_ratio"])}
+    cap = report["cap"]
+    found = {"depth_mm": report["depth_mm"], **{key: cap.get(key) for key in planned if key != "depth_mm"}}
+    differ = [f"{key} {found[key]} against {planned[key]}" for key in planned if found[key] != planned[key]]
+    made = build_spike.Cap(wing, d, body["start_y"], body["reach"], settings["close_at_chord"])
+    if abs(cap["start_height_mm"] - made.start) > 1e-9:
+        differ.append(f"start_height_mm {cap['start_height_mm']} against {made.start}")
+    tip = np.array(made.tip, float)
+    if np.linalg.norm(np.array(cap["tip_mm"], float) - tip) > 1e-5:           # the tip is written to six decimals
+        differ.append(f"tip_mm {cap['tip_mm']} against {tip.round(6).tolist()}")
+    if differ:
+        raise ValueError(f"{name} does not match spike.json: " + ", ".join(differ))
+    pins = {pin for pin in (settings.get("checks_sha256", {}).get(name), report["check_points"].get("sha256")) if pin}
+    if len(pins) > 1:
+        raise ValueError(f"{name}'s check points are pinned to two files: {sorted(pins)}")
+    checks_path = bundles / f"{name}-checks.json"
+    checks = read_checks(checks_path, report["check_points"]["count"], next(iter(pins), None))
     edges = [inner._dense(inner._rows(curves[plan["files"][f"{report['name']}_{end}"]]), 64) for end in ("le", "te")]
-    cap, d = report["cap"], float(report["depth_mm"])
-    return SimpleNamespace(name=name, d=d, start=cap["start_height_mm"], reach=cap["reach_mm"], tip=np.array(cap["tip_mm"]),
+    return SimpleNamespace(name=name, d=d, start=made.start, reach=float(body["reach"]), tip=tip,
                            faces=plan["expected_body"]["faces"], edges=np.vstack(edges), checks=checks,
-                           off_cap=IntendedCap(wing, d, cap).off)
+                           off_cap=IntendedCap.from_wing(wing, made).off,
+                           bundle={"manifest_sha256": digest,
+                                   "checks_sha256": sha256(checks_path.read_bytes()).hexdigest()})
 
 
 def main():
@@ -519,20 +656,26 @@ def main():
     named = dict(item.split("=", 1) for item in args.bodies if "=" in item)
     if len(named) != len(args.bodies) or any(n not in named for pair in args.pair for n in pair):
         parser.error("bodies are NAME=STEP, each name once, and a pair names two of them")
-    wing = build_spike.Wing(args.repo.resolve(), json.loads((HERE / "spike.json").read_text()))
-    outer, planned = S3F(wing), {name: read_bundle(args.bundles, name, wing) for name in named}
+    spike = (HERE / "spike.json").read_bytes()
+    settings = json.loads(spike)
+    wing = build_spike.Wing(args.repo.resolve(), settings)
+    outer, planned = S3F(wing), {name: read_bundle(args.bundles, name, wing, settings) for name in named}
     bodies = {}
     for name, step in named.items():
         body = bodies[name] = check_body(read_step(step), planned[name], outer)
-        body.record = {"step": Path(step).name, "step_sha256": sha256(Path(step).read_bytes()).hexdigest(), **body.record,
+        body.record = {"step": Path(step).name, "step_sha256": sha256(Path(step).read_bytes()).hexdigest(),
+                       "bundle": planned[name].bundle, **body.record,
                        "failures": body.failures, "passes": not body.failures}
         print(json.dumps({name: body.record}, indent=1), flush=True)
     pairs = [check_pair(*(bodies[name] for name in pair), outer) for pair in args.pair]
     for pair in pairs:
         print(json.dumps(pair, indent=1), flush=True)
     limits = {"wall_mm": WALL_MM + FOLLOW_MM, "gap_mm": GAP_MM, "cap_gap_mm": CAP_GAP_MM, "shape_mm": SHAPE_MM,
-              "shape_in_the_last_2_mm_mm": CREST_SHAPE_MM}
-    report = {"limits": limits, "cells_mm": CELLS_MM, "bodies": {name: b.record for name, b in bodies.items()}, "pairs": pairs}
+              f"shape_in_the_last_{CREST_HEIGHT_MM:g}_mm_mm": CREST_SHAPE_MM, "skins_apart_share": THIN_FRACTION,
+              "skins_apart_from_intended_mm": THIN_FROM_MM, "tolerance_mm": TOLERANCE_MM}
+    report = {"spike_json_sha256": sha256(spike).hexdigest(),
+              "check_step_sha256": sha256(Path(__file__).read_bytes()).hexdigest(), "limits": limits, "cells_mm": CELLS_MM,
+              "bodies": {name: b.record for name, b in bodies.items()}, "pairs": pairs}
     if args.out:
         args.out.write_text(json.dumps(report, indent=1) + "\n")
     passes = all(b.record["passes"] for b in bodies.values()) and all(p["passes"] for p in pairs)

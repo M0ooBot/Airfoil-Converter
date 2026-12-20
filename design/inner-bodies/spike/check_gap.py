@@ -104,11 +104,17 @@ def judge(gap, below, clearance, points):
     return failures
 
 
+def sample_regions(shallow, deep):
+    """The deeper body's samples and their regions, all of it above the lower of the two cap starts being cap."""
+    points, names = deep.samples()
+    names[(-points[:, 0] > 600.0) & (points @ deep.up > min(shallow.cap_start, deep.cap_start) + 1e-6)] = "cap"
+    return points, names
+
+
 def check(first, second):
     shallow, deep = sorted((Bundle(first), Bundle(second)), key=lambda b: b.d)
     clearance = deep.d - shallow.d
-    points, names = deep.samples()
-    names[(-points[:, 0] > 600.0) & (points @ deep.up > min(shallow.cap_start, deep.cap_start) + 1e-6)] = "cap"
+    points, names = sample_regions(shallow, deep)
     gap = signed_gap(shallow.model, points)
     regions = {}
     for name in dict.fromkeys(names.tolist()):
