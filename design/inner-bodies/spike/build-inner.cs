@@ -1,9 +1,13 @@
 // Build one inner body of design/INNER-BODIES.md through SW-Agent, in a new isolated part.
 // sw_run_snippet: effects edits-open-document, newDocument part, writeContract agent-v1, recoveryPolicy agent-managed.
-// params: plan = Windows path of the bundle's boundary-plan.json (the .sldcrv files sit beside it).
+// params: plan = Windows path of the bundle's boundary-plan.json (the .sldcrv files sit beside it); checks = path of a
+// JSON list of [x, y, z] points in mm that should lie on the body, or "" (the section and guide points are always read).
 // For narrowing a refusal down: first, last = profile numbers to use (1-based, inclusive; 0 = all), point = "no" to
-// leave the tip point and everything past the last profile out of direction 1, skip = comma-separated guide names.
-// A refusal is returned, not thrown, so the part stays open for a look.
+// leave the tip point out of direction 1, skip = comma-separated guide names. The guides are NOT shortened: they still
+// run on to the tip, so a narrowed run that builds clears its sections, but one that is refused proves nothing.
+// A refusal, or a Boundary with a rebuild error, is returned and not thrown, so the part stays open for a look.
+// built = one Boundary without error, one fault-free solid with the planned faces, edges and vertices (full runs), and
+// every point read within 0.02 mm of it.
 var doc = ctx.Document ?? throw new InvalidOperationException("A new isolated part is required.");
 if (doc is not PartDoc part || !string.IsNullOrEmpty(doc.GetPathName()))
     throw new InvalidOperationException("The Boundary must be built in an untitled part.");
@@ -11,11 +15,21 @@ if (doc is not PartDoc part || !string.IsNullOrEmpty(doc.GetPathName()))
 var planPath = ctx.Params.GetString("plan");
 int firstProfile = int.Parse(ctx.Params.GetString("first"));
 int lastProfile = int.Parse(ctx.Params.GetString("last"));
-bool usePoint = ctx.Params.GetString("point") != "no";
-var skip = new HashSet<string>(ctx.Params.GetString("skip").Split(',').Where(name => name.Length > 0));
+var pointWord = ctx.Params.GetString("point");
+if (pointWord != "yes" && pointWord != "no") throw new InvalidOperationException("point must be yes or no.");
+bool usePoint = pointWord == "yes";
+var skip = new HashSet<string>(ctx.Params.GetString("skip").Split(',').Select(name => name.Trim()).Where(name => name.Length > 0));
+var checksPath = ctx.Params.GetString("checks");
+const double OnBodyMm = 0.02;
 var folder = Path.GetDirectoryName(planPath)!;
 using var specification = System.Text.Json.JsonDocument.Parse(File.ReadAllText(planPath));
 var plan = specification.RootElement;
+if (plan.GetProperty("format").GetString() != "airfoil-converter-boundary-plan" || plan.GetProperty("version").GetInt32() != 1
+    || plan.GetProperty("units").GetString() != "mm")
+    throw new InvalidOperationException("Not a version 1 boundary plan in millimetres.");
+if (plan.GetProperty("picks").EnumerateObject().Any())
+    throw new InvalidOperationException("Single closed profiles need their pick points, which this script does not use.");
+var expectedBody = plan.GetProperty("expected_body");
 var files = plan.GetProperty("files").EnumerateObject().ToDictionary(row => row.Name, row => row.Value.GetString()!);
 var imports = plan.GetProperty("imports").EnumerateArray().Select(value => value.GetString()!).ToArray();
 var joins = plan.GetProperty("joins").EnumerateArray()
@@ -26,8 +40,14 @@ var operation = plan.GetProperty("ops").EnumerateArray().Single(row => row.GetPr
 string[] Curves(string side) => operation.GetProperty(side).EnumerateArray()
     .Where(row => row.TryGetProperty("curve", out _)).Select(row => row.GetProperty("curve").GetString()!).ToArray();
 var allProfiles = Curves("d1");
-var profiles = allProfiles.Skip(firstProfile > 0 ? firstProfile - 1 : 0)
-    .Take((lastProfile > 0 ? lastProfile : allProfiles.Length) - (firstProfile > 0 ? firstProfile - 1 : 0)).ToArray();
+if (lastProfile == 0) lastProfile = allProfiles.Length;
+if (firstProfile == 0) firstProfile = 1;
+if (firstProfile < 1 || lastProfile > allProfiles.Length || firstProfile >= lastProfile)
+    throw new InvalidOperationException($"Profiles {firstProfile} to {lastProfile} of {allProfiles.Length} is not a range.");
+var unknown = skip.Except(Curves("d2")).ToArray();
+if (unknown.Length > 0) throw new InvalidOperationException("No such guide: " + string.Join(", ", unknown));
+bool whole = firstProfile == 1 && lastProfile == allProfiles.Length && usePoint && skip.Count == 0;
+var profiles = allProfiles.Skip(firstProfile - 1).Take(lastProfile - firstProfile + 1).ToArray();
 var guides = Curves("d2").Where(name => !skip.Contains(name)).ToArray();
 var boundaryName = operation.GetProperty("name").GetString()!;
 const string tipName = "inner_tip";
@@ -51,7 +71,9 @@ Feature Named(string name) {
 Feature? boundary = null;
 string vertexGuide = "";
 int featuresBefore = 0, featuresAfter = 0;
-using (Kit.Batch(doc)) {
+bool inserted = false;
+string? rebuildError = null;
+try { using (Kit.Batch(doc)) {
     doc.SetUnits((short)swLengthUnit_e.swMM, (short)swFractionDisplay_e.swDECIMAL, 0, 6, false);
     var features = new Dictionary<string, Feature>();
     foreach (var name in imports) {
@@ -135,6 +157,7 @@ using (Kit.Batch(doc)) {
     manager.SetNetBlendDirectionData(1, 32, 0, false, false);
     ctx.Log($"inserting the Boundary: {profiles.Length} sections, {guides.Length} guides, tip point {usePoint}");
     featuresBefore = doc.GetFeatureCount();
+    inserted = true;
     var returned = manager.InsertNetBlend2(1, (short)d1Count, (short)guides.Length, false, 0.0001,
         true, false, true, true, false, -1, -1, false, -1, false, false, -1, false, -1, false, false);
     doc.ClearSelection2(true);
@@ -142,7 +165,7 @@ using (Kit.Batch(doc)) {
     boundary = returned as Feature ?? (featuresAfter == featuresBefore + 1 ? Last() : null);
     if (boundary is not null && boundary.GetTypeName2() == "NetBlend") boundary.Name = boundaryName;
     else boundary = null;
-}
+} } catch (IOException failure) when (inserted) { rebuildError = failure.Message; }
 
 int? error = null;
 bool warning = false;
@@ -156,11 +179,42 @@ var bodies = solids.Select(body => {
         faces = Items(body.GetFaces()).Length, edges = body.GetEdgeCount(), vertices = body.GetVertexCount(),
         faults = (body.Check3 as FaultEntity)?.Count,
         volumeMm3 = body.GetMassProperties(1) is double[] mass ? mass[3] * 1e9 : (double?)null,
-        outboard = Extreme(-1, 0, 0), top = Extreme(0, 1, 0), root = Extreme(1, 0, 0),
+        outboardMm = Extreme(-1, 0, 0), topMm = Extreme(0, 1, 0), rootMm = Extreme(1, 0, 0),
     };
 }).ToArray();
+double worst = 0;
+double[]? worstAt = null;
+string? worstOf = null;
+int read = 0;
+if (solids.Length == 1) {
+    var faces = Items(solids[0].GetFaces()).OfType<Face2>().ToArray();
+    void Check(double[] at, string of) {
+        var nearest = faces.Select(face => face.GetClosestPointOn(at[0], at[1], at[2]) as double[])
+            .Where(found => found is { Length: >= 3 }).Select(found => Distance(found!, at)).DefaultIfEmpty(double.PositiveInfinity).Min() * 1000;
+        read++;
+        if (nearest > worst) { worst = nearest; worstAt = at.Select(value => value * 1000).ToArray(); worstOf = of; }
+    }
+    double[][] Rows(string name) => File.ReadAllLines(Path.Combine(folder, files[name])).Where(line => line.Trim().Length > 0)
+        .Select(line => line.Split('\t').Select(cell => double.Parse(cell.Replace("mm", ""), System.Globalization.CultureInfo.InvariantCulture) / 1000).ToArray()).ToArray();
+    var used = joins.Where(join => profiles.Contains(join.name)).SelectMany(join => join.curves).ToArray();
+    foreach (var name in used) {
+        var rows = Rows(name);
+        for (int i = 0; i < rows.Length; i += 12) Check(rows[i], name);
+    }
+    if (whole) foreach (var name in guides) foreach (var row in Rows(name)) Check(row, name);
+    if (whole && checksPath.Length > 0) {
+        using var list = System.Text.Json.JsonDocument.Parse(File.ReadAllText(checksPath));
+        foreach (var row in list.RootElement.EnumerateArray())
+            Check(row.EnumerateArray().Select(value => value.GetDouble() / 1000).ToArray(), "check points");
+    }
+}
+bool shape = !whole || (bodies.Length == 1 && bodies[0].faces == expectedBody.GetProperty("faces").GetInt32()
+    && bodies[0].edges == expectedBody.GetProperty("edges").GetInt32() && bodies[0].vertices == expectedBody.GetProperty("vertices").GetInt32());
 ctx.SetResult(new {
-    built = boundary is not null && error == 0 && solids.Length == 1 && sheets.Length == 0 && bodies.All(body => body.faults is null or 0),
+    built = boundary is not null && rebuildError is null && error == 0 && !warning && solids.Length == 1 && sheets.Length == 0
+        && bodies[0].faults == 0 && shape && read > 0 && worst <= OnBodyMm,
+    whole, rebuildError, shapeAsPlanned = shape, pointsRead = read, worstMm = double.IsFinite(worst) ? worst : -1, worstAt, worstOf,
+    skipped = skip.ToArray(), firstProfile, lastProfile,
     revision = ctx.Sw.RevisionNumber(), document = doc.GetTitle(), feature = boundary?.Name, error, warning,
     profiles = profiles.Length, ofProfiles = allProfiles.Length, guides = guides.Length, usePoint,
     tipGuide = vertexGuide, featuresAdded = featuresAfter - featuresBefore, sheets = sheets.Length, bodies,
