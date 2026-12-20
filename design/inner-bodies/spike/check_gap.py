@@ -92,9 +92,9 @@ def signed_gap(model, points, chunk=4000):
     return np.where(np.where(shared, inner_side.all(axis=0), inside), 1.0, -1.0) * best.min(axis=0)
 
 
-def judge(gap, below, clearance, points):
-    """What is wrong with a pair's gap readings; below marks the points below the caps."""
-    failures = []
+def judge(gap, names, clearance, points):
+    """What is wrong with a pair's gap readings, by the points' regions: below the caps unless "cap"."""
+    failures, below = [], names != "cap"
     for wrong, text in ((below & (np.abs(gap - clearance) > GAP_LIMIT_MM), "below the caps"),
                         (~below & (gap < clearance - CAP_GAP_MM), "in the caps")):
         if wrong.any():
@@ -123,7 +123,7 @@ def check(first, second):
         regions[name] = {"points": len(rows), "min_mm": float(gap[lo]), "min_at": points[lo].round(3).tolist(),
                          "max_mm": float(gap[hi]), "max_at": points[hi].round(3).tolist()}
     below = names != "cap"
-    failures = judge(gap, below, clearance, points)
+    failures = judge(gap, names, clearance, points)
     return {"shallow": shallow.name, "deep": deep.name, "manifest_sha256": {b.name: b.digest for b in (shallow, deep)},
             "clearance_mm": clearance, "limit_mm": GAP_LIMIT_MM, "cap_limit_mm": CAP_GAP_MM, "points": len(points),
             "below_the_caps_mm": [float(gap[below].min()), float(gap[below].max())],

@@ -33,7 +33,8 @@ kept point.
 
 How it reads the gap: from each point a search on every face of the other body, started at its nearest samples. A search
 that stops short reads the gap too LARGE, which could hide a contact, so the lowest readings and a random hundred are
-read again by OpenCascade and the pair fails if the search is more than SEARCH_MM above it. Inside or outside is told by
+read again by OpenCascade and the pair fails if the search is more than SEARCH_MM above it. Readings that would put the
+gap over its limit below the caps are read again too, and OpenCascade's taken where it is less. Inside or outside is told by
 the face's normal where the nearest point is inside a face, and by a solid classifier where it is on an edge. Where
 the search lands on a part of the surface that was cut away from the face, OpenCascade's distance is used instead.
 """
@@ -474,8 +475,16 @@ def check_pair(first, second, outer):
     lowest = np.argsort(gap)[:100]
     again = np.union1d(lowest, np.random.default_rng(0).choice(len(points), min(100, len(points)), replace=False))
     over = np.abs(gap[again]) - shallow.distance_by_opencascade(points[again], shallow.faces)
+    # It reads too much too where it would put the gap over its limit below the caps (one point of the 1.40 / 1.50
+    # pair, on the creased nose), so there OpenCascade's distance is taken when less.
+    high = np.flatnonzero(~capped & (gap - clearance > GAP_MM))
+    searched = np.abs(gap[high])
+    if len(high):
+        gap[high] = np.sign(gap[high]) * np.minimum(searched, shallow.distance_by_opencascade(points[high], shallow.faces))
     record = {"shallow": shallow.name, "deep": deep.name, "clearance_mm": clearance, "points": len(points),
-              "gap": spread(gap, names, points), "search_over_opencascade_mm": float(over.max())}
+              "gap": spread(gap, names, points), "search_over_opencascade_mm": float(over.max()),
+              "over_the_limit_read_again": {"points": len(high),
+                                            "most_read_less_mm": float((searched - np.abs(gap[high])).max(initial=0.0))}}
     off, failures = gap - clearance, []
     for wrong, text in ((~capped & (np.abs(off) > GAP_MM), f"gap off {clearance:.2f} mm below the caps"),
                         (capped & (off < -CAP_GAP_MM), f"gap under {clearance:.2f} mm in the caps")):

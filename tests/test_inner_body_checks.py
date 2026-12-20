@@ -340,6 +340,20 @@ def test_a_search_that_reads_more_than_opencascade_fails(occ, monkeypatch):
     assert len(failures) == 1 and "more than OpenCascade" in failures[0]
 
 
+def test_a_gap_read_too_wide_by_a_search_that_stops_short_is_read_again(occ, monkeypatch):
+    # one point read 0.02 mm too far, as one of 80,000 on a real pair, outside the hundred checked at random
+    shallow, deep = check(capsule(8.5), 1.5), check(capsule(8.35), 1.65)
+    checked = np.random.default_rng(0).choice(len(deep.points), 100, replace=False)
+    wrong = deep.points[next(i for i in range(len(deep.points)) if i not in checked and deep.points[i, 0] > -10)]
+    true = check_step.Body.gap
+    monkeypatch.setattr(check_step.Body, "gap",
+                        lambda self, points: true(self, points) + 0.02 * (points == wrong).all(axis=1))
+    pair = check_step.check_pair(shallow, deep, Capsule())
+    assert pair["passes"], pair["failures"]
+    assert pair["over_the_limit_read_again"]["points"] == 1
+    assert pair["over_the_limit_read_again"]["most_read_less_mm"] == pytest.approx(0.02, abs=1e-6)
+
+
 def test_a_touching_pair_fails(occ):
     shallow, deep = check(capsule(8.5), 1.5), check(moved(capsule(8.35), 0, 0, 0.15), 1.65)
     pair = check_step.check_pair(shallow, deep, Capsule())
@@ -468,6 +482,15 @@ def test_a_cap_with_its_skins_crossed_fails(cap_of_wafer, monkeypatch):
     assert not says(body, "the cap is off its shape") and says(body, "the cap's skins cross")
 
 
+def test_a_cap_with_one_skin_twice_fails(cap_of_wafer, monkeypatch):
+    def upper_only(points):
+        off, thick = cap_of_wafer.off(points)
+        return off[[0, 0]], thick[[0, 0]]
+
+    body = check_wafer(0.0, SimpleNamespace(off=upper_only), monkeypatch)
+    assert body.record["cap_skin_of_each_face"] == [0, 0] and says(body, "no face is the cap's lower skin")
+
+
 def test_cap_skins_too_close_fail(cap_of_wafer, monkeypatch):
     # 0.06 mm in from each: 0.06 of the 0.18 mm intended left between them
     monkeypatch.setattr(check_step, "SHAPE_MM", 1.0)
@@ -544,24 +567,24 @@ def test_the_gap_between_bundles_is_signed_and_judged():
     points = skin_of(lens_model(ARC - 0.15))
     gap = check_gap.signed_gap(shallow, points)
     assert np.abs(gap - 0.15).max() < 1e-3        # the model's own curves are splines through 41 points
-    below = np.ones(len(points), bool)
+    below = np.full(len(points), "winglet", dtype=object)
     assert check_gap.judge(gap, below, 0.15, points) == []
     touching = skin_of(lens_model(ARC - 0.15, lift=0.15))
-    assert check_gap.judge(check_gap.signed_gap(shallow, touching), below, 0.15, touching)
+    assert check_gap.judge(check_gap.signed_gap(shallow, touching), below[:len(touching)], 0.15, touching)
     assert check_gap.signed_gap(shallow, skin_of(lens_model(ARC + 0.15))).max() < 0
     tail = round_the_tail(ARC)
     assert np.array_equal(check_gap.signed_gap(shallow, tail) > 0, in_lens(tail, ARC))
 
 
 def test_the_gap_in_the_caps_may_fall_short_by_a_micrometre_only():
-    points, capped = np.zeros((1, 3)), np.zeros(1, bool)
+    points, capped = np.zeros((1, 3)), np.array(["cap"], dtype=object)
     assert check_gap.judge(np.array([0.1495]), capped, 0.15, points) == []
     assert check_gap.judge(np.array([0.1485]), capped, 0.15, points)
-    assert check_gap.judge(np.array([0.1485]), ~capped, 0.15, points) == []
+    assert check_gap.judge(np.array([0.1485]), np.array(["winglet"], dtype=object), 0.15, points) == []
 
 
 def test_the_gap_limits_between_bundles():
-    points, below = np.zeros((1, 3)), np.ones(1, bool)
+    points, below = np.zeros((1, 3)), np.array(["winglet"], dtype=object)
     for gap, wrong in ((0.135, True), (0.142, False), (0.158, False), (0.165, True)):
         assert bool(check_gap.judge(np.array([gap]), below, 0.15, points)) == wrong
 
@@ -688,6 +711,9 @@ def test_the_gap_between_bundles_is_judged_below_the_caps_up_to_their_start():
         return made
 
     points, names = check_gap.sample_regions(bundle(3.0), bundle(0.0))
-    below = names != "cap"
-    assert below.any() and (~below).any()
-    assert np.array_equal(below, points[:, 1] <= 1e-6)
+    below = points[:, 1] <= 1e-6
+    assert below.any() and (~below).any() and np.array_equal(names != "cap", below)
+    # 0.02 mm off the 0.15 mm planned fails below the caps, not in them
+    gap = np.where(below, 0.15, 0.17)
+    assert check_gap.judge(gap, names, 0.15, points) == []
+    assert check_gap.judge(np.where(below, 0.17, 0.15), names, 0.15, points)
