@@ -1,0 +1,432 @@
+"""Inner bodies of a wing given as outer sections: the file's refusals, the true offset, its end, added stations."""
+
+import copy
+import json
+import math
+
+import pytest
+
+np = pytest.importorskip("numpy")
+optimize = pytest.importorskip("scipy.optimize")
+
+from airfoil_converter.tip import inner, offset, outer_file, row_skin
+
+FRACTIONS = (0.01, 0.02, 0.05, 0.10, 0.20, 0.30, 0.45, 0.60, 0.75, 0.90, 0.95)
+# SolidWorks axes as S3F has them: starboard -x, up +y, aft -z.
+OUTBOARD, UP, AFT = np.array([-1.0, 0, 0]), np.array([0, 1.0, 0]), np.array([0, 0, -1.0])
+HALF = 80                                          # points from the nose to a trailing edge
+X = 0.5 * (1 - np.cos(np.pi * np.arange(HALF + 1) / HALF))
+
+
+def thickness(x):
+    """NACA 0012's half thickness, closed at the tail."""
+    return 0.6 * (0.2969 * np.sqrt(x) - 0.1260 * x - 0.3516 * x**2 + 0.2843 * x**3 - 0.1036 * x**4)
+
+
+def loop(chord, strip=0.0, camber=0.0, thick=1.0):
+    """(aft, up) of a section, upper trailing edge to nose to lower trailing edge; strip in mm."""
+    sides = []
+    for sign in (1, -1):
+        y = sign * (thick * chord * thickness(X) + 0.5 * strip * X) + chord * camber * 4 * X * (1 - X)
+        y[-1] = sign * 0.5 * strip
+        sides.append(np.column_stack([chord * X, y]))
+    return np.vstack([sides[0][::-1], sides[1][1:]])
+
+
+def place(outline, nose, lean=0.0):
+    """The outline on a plane through nose, its up axis leaning inboard by lean (rad): 0 stands on the wing."""
+    up = math.cos(lean) * UP - math.sin(lean) * OUTBOARD
+    return np.asarray(nose, float) + outline[:, :1] * AFT + outline[:, 1:] * up
+
+
+def document(sections, kinds=None, tip=None):
+    kinds = kinds or ["wing"] * len(sections)
+    return {
+        "format": "wing-outer-sections", "version": 1, "units": "mm", "name": "Test",
+        "source": {"generator": "test", "files": {}},
+        "axes": {"outboard": OUTBOARD.tolist(), "up": UP.tolist(), "aft": AFT.tolist()},
+        "nose_index": HALF,
+        "sections": [{"name": f"s{n:02d}", "kind": kind, "points": np.asarray(points).tolist()}
+                     for n, (kind, points) in enumerate(zip(kinds, sections))],
+        "tip_point": tip,
+    }
+
+
+def read(document):
+    return outer_file.parse_outer_sections(json.dumps(document).encode())
+
+
+def wing_of(sections, kinds=None):
+    return row_skin.OuterWing(read(document(sections, kinds)))
+
+
+def straight(spans, chord=lambda s: 100.0, sweep=0.0, **shape):
+    """Sections square to the span at each of spans; every shape value may be a function of the span."""
+    at = lambda value, s: value(s) if callable(value) else value  # noqa: E731
+    return [place(loop(chord(s), **{k: at(v, s) for k, v in shape.items()}), s * OUTBOARD + sweep * s * AFT)
+            for s in spans]
+
+
+def flat_distance(points2, outline, strip=False):
+    """Distance in the plane from each point to the natural cubic through an outline."""
+    from scipy.spatial import cKDTree
+
+    dense = inner._dense(np.column_stack([outline, np.zeros(len(outline))]), 400)[:, :2]
+    if strip:
+        dense = np.vstack([dense, np.linspace(outline[0], outline[-1], 400)])
+    return cKDTree(dense).query(points2)[0]
+
+
+# ---------------------------------------------------------------- the file
+GOOD = document(straight((0.0, 10.0, 20.0)), ["wing", "winglet", "cap"], tip=[-25.0, 0.0, -50.0])
+
+
+def test_the_file_is_read_as_written():
+    outer = read(GOOD)
+    assert (outer.name, outer.names, outer.kinds) == ("Test", ("s00", "s01", "s02"), ("wing", "winglet", "cap"))
+    assert np.array_equal(outer.points, [s["points"] for s in GOOD["sections"]])          # to the last digit
+    assert np.array_equal(outer.tip_point, [-25.0, 0.0, -50.0]) and np.array_equal(outer.aft, AFT)
+    for plane, points in zip(outer.planes, outer.points):
+        assert np.array_equal(plane.origin, points[HALF])
+        assert np.allclose([plane.a, plane.b, plane.n], [AFT, UP, -OUTBOARD], atol=1e-12)
+    assert read({**GOOD, "tip_point": None}).tip_point is None
+
+
+def change(path, value):
+    def apply(document):
+        for key in path[:-1]:
+            document = document[key]
+        document[path[-1]] = value
+    return apply
+
+
+def shift(n, by):
+    def apply(document):
+        document["sections"][n]["points"] = (np.array(document["sections"][n]["points"]) + by).tolist()
+    return apply
+
+
+def swap_points(n):
+    return lambda document: document["sections"][n]["points"].reverse()
+
+
+def lean_back(document):
+    """Turn the last section about an upright line through its middle until it cuts the one before."""
+    points = np.array(document["sections"][2]["points"])
+    middle, turn = points.mean(axis=0), math.radians(15)
+    aft = (points - middle) @ AFT
+    document["sections"][2]["points"] = (
+        points + aft[:, None] * ((math.cos(turn) - 1) * AFT + math.sin(turn) * OUTBOARD)).tolist()
+
+
+@pytest.mark.parametrize("spoil, message", [
+    (change(["format"], "other"), "Not a wing-outer-sections file"),
+    (change(["version"], 2), "version 2 is unknown"),
+    (change(["version"], True), "version True is unknown"),
+    (change(["units"], "in"), "units must be mm"),
+    (change(["name"], ""), "no name"),
+    (change(["source"], None), "source"),
+    (change(["axes", "aft"], [0, 0.6, 0.8]), "axes aft is not a unit vector along"),
+    (change(["axes", "outboard"], [1, 0, 0]), "starboard half"),
+    (change(["nose_index"], 0), "nose_index 0"),
+    (change(["sections"], GOOD["sections"][:1]), "at least two sections"),
+    (change(["sections", 1, "name"], "s00"), "Two sections are named s00"),
+    (change(["sections", 1, "kind"], "fin"), "s01 is of unknown kind 'fin'"),
+    (change(["sections", 0, "kind"], "winglet"), "s00, must be of kind wing"),
+    (change(["sections", 2, "kind"], "wing"), r"s02 \(wing\) comes after a winglet"),
+    (change(["sections", 1, "points", 7, 2], math.nan), "s01 holds a number that is not finite"),
+    (change(["sections", 2, "points", 7, 2], math.inf), "s02 holds a number that is not finite"),
+    (change(["sections", 1, "points", 7, 2], "3.5"), "s01 holds something other"),
+    (change(["sections", 1, "points", 7], [0.0, 1.0]), "s01 holds something other"),
+    (change(["sections", 1, "points"], GOOD["sections"][1]["points"][1:]), "s01 has 160 points where s00 has 161"),
+    (change(["sections", 1, "points", 8], GOOD["sections"][1]["points"][7]), "s01 repeats its point 7"),
+    (change(["sections", 1, "points", 7, 0], -10.00001), "s01 is not planar"),
+    (change(["sections", 2, "points"], GOOD["sections"][1]["points"]), "s02 repeats s01"),
+    (shift(1, 12.0 * OUTBOARD), "s02 repeats s01 or does not stand outboard of it"),
+    (shift(0, 0.001 * OUTBOARD), "s00, stands up to 0.001 mm off the centre plane"),
+    (swap_points(0), "s00 does not run from its upper trailing edge"),
+    (swap_points(1), "s01 repeats s00 or does not stand outboard"),
+    (lean_back, "Sections s01 and s02 cross"),
+    (change(["tip_point"], [1.0, 2.0]), "tip_point must be one point"),
+    (change(["tip_point"], [1.0, 2.0, math.nan]), "tip_point holds a number that is not finite"),
+])
+def test_a_bad_file_is_refused_naming_the_section(spoil, message):
+    bad = copy.deepcopy(GOOD)
+    spoil(bad)
+    with pytest.raises(outer_file.OuterFileError, match=message):
+        read(bad)
+
+
+def test_sections_whose_planes_meet_outside_them_do_not_cross():
+    good = copy.deepcopy(GOOD)
+    shift(2, 40.0 * OUTBOARD)(good)
+    lean_back(good)                                 # the same turn as the crossing case, clear of the section before
+    assert len(read(good).planes) == 3
+
+
+# ---------------------------------------------------------------- known offsets
+def test_a_constant_section_is_offset_as_in_2d_at_any_plane():
+    wing = wing_of(straight((0.0, 30.0, 70.0, 100.0)))
+    body = wing.offset(1.5)
+    assert len(body.sections) == 3 and body.resumes_at is None
+    assert not body.ran_out and abs(body.end_plane.origin @ OUTBOARD - 98.5) < 1e-4      # d short of the flat end
+    for section in (body.sections[0], wing.section(wing.plane_at(1.3), 1.5), wing.section(body.end_plane, 1.5)):
+        assert np.abs(flat_distance(section["outline"], loop(100.0)) - 1.5).max() < 1e-5
+        assert not section["blunt"] and np.array_equal(section["points"][0], section["points"][-1])
+
+
+def test_a_nose_about_as_round_as_the_offset_is_still_traced():
+    # its offset folds back by less than one sample there; the whole section used to be dropped for it
+    wing = wing_of(straight((0.0, 100.0)))
+    for d in np.arange(1.50, 1.70, 0.01):
+        section = wing.section(wing.planes[0], d, 0)
+        assert np.abs(wing.skin.wall(section["points"]) - d).max() < 1e-4
+
+
+def test_two_sections_are_wing_enough():
+    wing = wing_of(straight((0.0, 100.0)))
+    body = wing.offset(1.5)
+    sections, _, wall = wing.written(body, wing.plane_at(0.9), FRACTIONS)
+    assert [s["start"] for s in sections] == [0, 0.9] and max(abs(v) for v in wall.values()) <= 0.005
+
+
+def test_a_plane_finds_its_own_place_along_the_wing():
+    wing = wing_of(straight((0.0, 30.0, 70.0, 100.0), sweep=0.4))
+    plane = wing.plane_at(1.25)
+    assert np.allclose(plane.origin, 40.0 * OUTBOARD + 16.0 * AFT, atol=1e-12)
+    assert abs(wing.position_of(plane) - 1.25) < 1e-12
+    assert np.allclose(wing.section(plane, 1.5)["points"], wing.section(plane, 1.5, 1.25)["points"], atol=1e-9)
+
+
+APEX = 400.0                                       # where the tapered wing's chord would reach nothing
+
+
+def cone_chord(s):
+    return 100.0 * (1 - s / APEX)
+
+
+@pytest.fixture(scope="module")
+def cone():
+    """Straight taper toward a point: every section is the root's, scaled about that point."""
+    return wing_of(straight((0.0, 60.0, 120.0, 180.0, 240.0, 300.0, 340.0, 370.0), chord=cone_chord))
+
+
+def cone_distance(points):
+    """Distance to the exact cone, from its formula alone: the least over the span of the distance to a section,
+    each section refined on its own."""
+    out = []
+    for p in points:
+        s0, x0, y0 = p @ OUTBOARD, p @ AFT, abs(p @ UP)
+
+        def gap(v):
+            c, x = cone_chord(v[0]), min(max(v[1], 0.0), 1.0) ** 2        # the square keeps the nose smooth
+            return (v[0] - s0) ** 2 + (c * x - x0) ** 2 + (c * thickness(x) - y0) ** 2
+
+        starts = [x0 / cone_chord(s0) + dx for dx in (-0.05, 0.0, 0.05)]
+        least = min(optimize.minimize(gap, [s0, math.sqrt(min(max(x, 1e-6), 1.0))], method="Nelder-Mead",
+                                      options={"xatol": 1e-9, "fatol": 1e-14, "maxiter": 2000}).fun for x in starts)
+        out.append(math.sqrt(least))
+    return np.array(out)
+
+
+def test_a_tapered_wing_holds_the_3d_distance_to_the_exact_cone(cone):
+    section = cone.section(cone.plane_at(2.5), 1.5)
+    assert np.abs(cone_distance(section["points"][::9]) - 1.5).max() < 2e-4     # 81 points to a skin leave 1e-4
+    assert flat_distance(section["outline"], loop(cone_chord(150.0))).max() > 1.5 + 5e-5     # more than a flat offset
+
+
+def test_the_offset_runs_out_where_the_cone_gets_too_thin(cone):
+    # the deepest point of a section scales with its chord, so the offset ends at the chord d / d0 of the root's
+    deepest = cone.deepest(0)
+    middle = [np.array([x, 0.0, 0.0]) @ np.array([AFT, UP, OUTBOARD]) for x in np.linspace(25, 36, 23)]
+    assert abs(deepest - cone_distance(middle).max()) < 2e-3
+    for d in (1.0, 1.6, 2.5):
+        body = cone.offset(d)
+        assert body.ran_out and body.resumes_at is None
+        span = body.end_plane.origin @ OUTBOARD
+        assert abs(span - APEX * (1 - d / deepest)) < 0.02
+        assert len(body.sections) == math.floor(body.end) + 1
+        assert cone.section(cone.plane_at(body.end - 1e-3), d) is not None
+        assert cone.section(cone.plane_at(body.end + 1e-3), d) is None
+
+
+def test_a_depth_that_leaves_nothing_names_the_deepest_that_works(cone):
+    with pytest.raises(offset.OffsetRefusal, match="8 mm leaves no section at s00") as refusal:
+        cone.offset(8.0)
+    deepest = float(str(refusal.value).split("works is ")[1].split(" mm")[0])
+    assert cone.offset(deepest).end > 0
+    with pytest.raises(offset.OffsetRefusal, match="no section at s00"):
+        cone.offset(deepest + 0.02)
+    with pytest.raises(offset.OffsetRefusal, match="above 0 mm"):
+        cone.offset(math.nan)
+
+
+def test_a_failed_section_ends_the_body_only_where_no_wing_follows(cone, monkeypatch):
+    real, at = row_skin.OuterWing.station, {"k": 2}
+
+    def station(self, k, d):
+        if k == at["k"]:
+            raise offset.OffsetRefusal("does not close")
+        return real(self, k, d)
+
+    monkeypatch.setattr(row_skin.OuterWing, "station", station)
+    with pytest.raises(offset.OffsetRefusal, match="No inner section at s02 .* does not close"):
+        cone.offset(2.5)
+    at["k"] = 3                                     # the last station before 2.5 mm runs out, at 232 mm
+    body = cone.offset(2.5)
+    assert len(body.sections) == 3 and 3 < body.end < 4
+
+
+def test_a_section_that_is_lost_is_not_taken_for_the_end(cone, monkeypatch):
+    monkeypatch.setattr(offset, "inner_section", lambda *args, **kwargs: None)
+    with pytest.raises(offset.OffsetRefusal, match="could not be trimmed"):
+        cone.section(cone.plane_at(1.5), 1.5)
+    assert cone.section(cone.plane_at(1.5), 8.0) is None
+
+
+def test_a_search_the_secant_loses_is_bracketed():
+    lost = np.array([20.0, -30.0])
+    g = lambda s: np.tanh(5 * (s - np.array([2.3, 1.1])))  # noqa: E731
+    at, miss = offset._bracketed(g, lost, np.ones(2), 2.0, -0.5, 10.0)
+    assert np.abs(at - [2.3, 1.1]).max() < 1e-12 and miss.max() < 1e-11
+    assert offset._bracketed(lambda s: 1 + 0 * s, lost, np.ones(2), 2.0, -0.5, 10.0)[0].tolist() == lost.tolist()
+
+
+def test_a_body_stops_at_a_waist_and_says_so():
+    wing = wing_of(straight((0.0, 40.0, 80.0, 120.0, 160.0), thick=lambda s: 0.3 if s == 80.0 else 1.0))
+    body = wing.offset(3.0)
+    assert 1 < body.end < 2 and body.ran_out and body.resumes_at == "s03"
+
+
+# ---------------------------------------------------------------- trailing edges, camber, a bend, a cap
+def test_a_blunt_edge_keeps_its_strip_until_the_offset_closes_it():
+    wing = wing_of(straight((0.0, 30.0, 70.0, 100.0), strip=1.5))
+    assert wing.skin.blunt
+    for d, blunt in ((0.2, True), (1.5, False)):
+        section = wing.section(wing.plane_at(1.5), d)
+        assert section["blunt"] is blunt
+        assert np.abs(flat_distance(section["outline"], loop(100.0, 1.5), strip=True) - d).max() < 1e-5
+    body = wing.offset(0.2)
+    _, drawn, wall = wing.written(body, wing.plane_at(2.5), FRACTIONS)
+    assert all(item["blunt"] for item in drawn) and max(abs(v) for v in wall.values()) <= 0.005
+
+
+def closing_strip(s):
+    """1.2 mm wide at the root, shut smoothly by 60 mm and sharp from there out."""
+    return 1.2 * max(0.0, 1 - s / 60.0) ** 3
+
+
+@pytest.mark.parametrize("flip", [False, True])
+def test_an_edge_that_changes_between_blunt_and_sharp(flip):
+    strip = (lambda s: closing_strip(120.0 - s)) if flip else closing_strip
+    wing = wing_of(straight(np.arange(0.0, 121.0, 10.0), strip=strip, thick=1.3))
+    edges = np.linalg.norm(wing.outer.points[:, 0] - wing.outer.points[:, -1], axis=1)
+    assert (edges == 0).sum() == 7 and (edges > 0).sum() == 6
+    body = wing.offset(1.0)
+    assert len(body.sections) == 12
+    for k, section in enumerate(body.sections):
+        # the strip tapers so gently that a flat offset of each section is within 1e-3 mm of the true one
+        assert not section["blunt"]
+        flat = flat_distance(section["outline"], loop(100.0, strip(10.0 * k), thick=1.3), strip=True)
+        assert np.abs(flat - 1.0).max() < 1e-3
+        halfway = wing.section(wing.plane_at(k + 0.4), 1.0)
+        assert not halfway["blunt"] and np.abs(wing.skin.wall(halfway["points"]) - 1.0).max() < 1e-6
+    _, _, wall = wing.written(body, wing.plane_at(11.0), FRACTIONS)
+    assert max(abs(v) for v in wall.values()) <= 0.005
+    # shallow enough to leave the strip open where it is wide, and closed where it has shut
+    shallow = [wing.station(k, 0.05)["blunt"] for k in range(13)]
+    assert shallow[::-1 if flip else 1] == sorted(shallow, reverse=True) and True in shallow and False in shallow
+
+
+def test_a_cambered_section_stays_inside_and_holds_the_wall():
+    wing = wing_of(straight((0.0, 30.0, 70.0, 100.0), camber=0.05))
+    section = wing.section(wing.plane_at(1.5), 1.5)
+    outline = section["outline"]
+    # its frame runs along the section's own chord, as the test's does
+    assert np.abs(flat_distance(outline, loop(100.0, camber=0.05)) - 1.5).max() < 1e-5
+    upper, lower = (outline[section["skins"] == side] for side in (0, 1))
+    at = lambda side, x: np.interp(x, *side[np.argsort(side[:, 0])].T)  # noqa: E731
+    assert at(upper, 50.0) - at(lower, 50.0) < 12.0 and 0.5 * (at(upper, 50.0) + at(lower, 50.0)) > 4.5
+
+
+def bent(steps, radius=30.0, chord=60.0):
+    """A flat wing 40 mm long, then a constant section carried round a quarter circle to a winglet 30 mm high."""
+    sections = straight((0.0, 20.0, 40.0), chord=lambda s: chord)
+    kinds = ["wing"] * 3
+    for turn in np.linspace(0.0, math.pi / 2, steps + 1)[1:]:
+        nose = (40.0 + radius * math.sin(turn)) * OUTBOARD + radius * (1 - math.cos(turn)) * UP
+        sections.append(place(loop(chord), nose, turn))
+    for rise in (10.0, 30.0):
+        sections.append(place(loop(chord), nose + rise * UP, math.pi / 2))
+    return sections, kinds + ["winglet"] * (steps + 2)
+
+
+def test_a_bend_keeps_the_2d_offset_in_its_own_planes():
+    wing = wing_of(*bent(12))
+    body = wing.offset(1.5)
+    assert len(body.sections) == len(wing.planes) - 1
+    # planes through the bend's axis hold the normals of the skin swept round it, so the true offset is the flat one
+    turn = math.radians(6.5 * 7.5)                  # halfway between two stations
+    nose = (40.0 + 30.0 * math.sin(turn)) * OUTBOARD + 30.0 * (1 - math.cos(turn)) * UP
+    between = offset.Plane(nose, AFT, math.cos(turn) * UP - math.sin(turn) * OUTBOARD)
+    for section in [*body.sections[5:13], wing.section(between, 1.5)]:
+        assert np.abs(flat_distance(section["outline"], loop(60.0)) - 1.5).max() < 1e-3
+
+
+def capped(rings=16, reach=20.0):
+    """A straight wing closed by rings of a half ellipse, the last of them 1.5 mm short of the tip."""
+    out = 60.0 + reach * np.sin(np.linspace(0.0, math.asin(1 - 1.5 / reach), rings + 1))[1:]
+    size = lambda s: math.sqrt(1 - (max(s - 60.0, 0.0) / reach) ** 2)  # noqa: E731
+    sections = [place(loop(80.0 * size(s)), s * OUTBOARD + 40.0 * (1 - size(s)) * AFT) for s in (0.0, 30.0, 60.0, *out)]
+    return sections, ["wing"] * 3 + ["cap"] * rings
+
+
+def test_the_offset_runs_out_inside_the_cap():
+    wing = wing_of(*capped())
+    shallow = wing.offset(1.5)                      # still whole at the last ring, so it ends that far below it
+    assert not shallow.ran_out and abs(shallow.end_plane.origin @ OUTBOARD - 77.0) < 1e-4
+    ends = [wing.offset(d) for d in (3.0, 4.0)]
+    spans = [end.end_plane.origin @ OUTBOARD for end in ends]
+    assert all(end.ran_out for end in ends) and 75.5 > spans[0] > spans[1] > 60.0
+    for d, end, span in zip((3.0, 4.0), ends, spans):
+        # no point of the end plane is deeper than d, and one is d deep
+        size = math.sqrt(1 - ((span - 60.0) / 20.0) ** 2)
+        x, y = np.meshgrid(np.linspace(0.02, 0.98, 120), np.linspace(-0.2, 0.2, 9))
+        grid = end.end_plane.to_3d(np.column_stack([80.0 * size * x.ravel(), y.ravel()]))
+        assert abs(wing.skin.wall(grid).max() - d) < 2e-3
+
+
+# ---------------------------------------------------------------- added stations
+def test_stations_are_added_until_the_wall_between_them_holds():
+    wing = wing_of(*bent(3))                        # 30 degrees from one section to the next
+    body = wing.offset(1.5)
+    stop = wing.plane_at(wing.last - 0.5)
+    raw = [inner.draw_section(s, FRACTIONS, FRACTIONS) for s in body.sections]
+    assert np.abs(wing._between(raw, 1.5)[0]).max() > inner.WALL_LIMIT_MM
+    sections, drawn, wall = wing.written(body, stop, FRACTIONS)
+    assert any(s.get("refined") for s in sections) and len(sections) == len(drawn)
+    assert -inner.WALL_LIMIT_MM <= wall["min_mm"] and wall["max_mm"] <= inner.WALL_LIMIT_MM
+    assert sections[0]["start"] == 0 and sections[-1]["plane"] is stop
+    starts = [s["start"] for s in sections]
+    assert starts == sorted(starts)
+    # read again elsewhere in every gap than where the stations were chosen
+    upper, lower = (offset.RowSurface(np.array([inner._model_rows(item, side) for item in drawn]))
+                    for side in ("upper", "lower"))
+    points = np.vstack([surface.sample(k + f, np.arange(surface.M, dtype=float)) for surface in (upper, lower)
+                        for k in range(len(drawn) - 1) for f in (0.4, 0.6)])
+    assert np.abs(wing.skin.wall(points) - 1.5).max() < 1.2 * inner.WALL_LIMIT_MM
+
+
+def test_a_wall_that_cannot_be_held_is_refused_not_passed(monkeypatch):
+    wing = wing_of(*bent(3))
+    body = wing.offset(1.5)
+    monkeypatch.setattr(inner, "WALL_LIMIT_MM", 1e-9)
+    monkeypatch.setattr(inner, "REFINE_MIN_GAP_MM", 4.0)
+    with pytest.raises(offset.OffsetRefusal, match="The wall near s0. stays .* off an offset of 1.5 mm"):
+        wing.written(body, wing.plane_at(wing.last - 0.5), FRACTIONS)
+
+
+def test_the_sections_stop_below_the_end(cone):
+    body = cone.offset(2.5)
+    with pytest.raises(offset.OffsetRefusal, match="cannot run past"):
+        cone.written(body, cone.plane_at(body.end + 0.01), FRACTIONS)

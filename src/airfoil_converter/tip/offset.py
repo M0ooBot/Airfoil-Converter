@@ -215,7 +215,13 @@ class WingPatch:
         P, Ps, _ = self.surface.rows_at(sigma, which=[0, M - 1, self.nose_at])
         l = lam[:, None]
         X = (1 - l) * P[:, 0] + l * P[:, 1]
-        n = _unit(np.cross(P[:, 1] - P[:, 0], (1 - l) * Ps[:, 0] + l * Ps[:, 1]))
+        along = (1 - l) * Ps[:, 0] + l * Ps[:, 1]
+        n = np.cross(P[:, 1] - P[:, 0], along)
+        shut = ~n.any(axis=1)                  # the edge is sharp here: no strip to stand square to, so face forward
+        if shut.any():
+            ahead, t = P[shut, 2] - X[shut], _unit(along[shut])
+            n[shut] = ahead - (ahead * t).sum(1)[:, None] * t
+        n = _unit(n)
         inward = np.sign(((P[:, 2] - X) * n).sum(1))[:, None]
         return {"X": X, "N": inward * n}
 
@@ -332,6 +338,25 @@ def _secant(g, s0, s1, lo, hi, tol=1e-12, iterations=60):
     return s1, np.abs(f1)
 
 
+def _bracketed(g, s, miss, start, lo, hi, reach=3.0, step=0.125):
+    """Solve again the searches that _secant lost, as it can in a tight bend: bisect the change of sign of g nearest
+    start, within reach stations. One with no change of sign there keeps what it had."""
+    at = np.clip(start + np.arange(-reach, reach + step, step), lo, hi)
+    values = np.array([g(np.full(len(s), x)) for x in at])                      # (steps, searches)
+    change = (values[:-1] < 0) != (values[1:] < 0)
+    away = np.where(change, np.abs(0.5 * (at[:-1] + at[1:]) - start)[:, None], np.inf)
+    k = away.argmin(axis=0)
+    found = np.isfinite(away.min(axis=0))
+    a, b, n = at[k], at[k + 1], np.arange(len(s))
+    below = values[k, n] < 0
+    for _ in range(60):
+        mid = 0.5 * (a + b)
+        same = (g(mid) < 0) == below
+        a, b = np.where(same, mid, a), np.where(same, b, mid)
+    mid = 0.5 * (a + b)
+    return np.where(found, mid, s), np.where(found, np.abs(g(mid)), miss)
+
+
 class Branch:
     """One skin's inward offset in a plane, as a function of q (0 nose, 1 trailing edge); side 2 is the blunt
     strip, q running from its upper corner to its lower."""
@@ -347,27 +372,30 @@ class Branch:
             wing = isinstance(patch, WingPatch)
             lo, hi = (-0.5, patch.surface.K - 1.0 - 1e-9) if wing else (0.0, patch.reach * (1 - 1e-9))
 
-            def frame(s):
-                return patch.strip_frame(q, s)
+            def frame(s, pick=slice(None)):
+                return patch.strip_frame(q[pick], s)
         elif isinstance(patch, WingPatch):
             t = patch.branch_t(side, q)
             lo, hi = -0.5, patch.surface.K - 1.0 - 1e-9
 
-            def frame(s):
-                return patch.frame(t, s)
+            def frame(s, pick=slice(None)):
+                return patch.frame(t[pick], s)
         else:
             t = q
             lo, hi = 0.0, patch.reach * (1 - 1e-9)
 
-            def frame(s):
-                return patch.frame(side, q, s)
+            def frame(s, pick=slice(None)):
+                return patch.frame(side, q[pick], s)
 
-        def g(s):
-            e = frame(s)
+        def g(s, pick=slice(None)):
+            e = frame(s, pick)
             return (e["X"] + d * e["N"] - plane.origin) @ plane.n
 
         s0 = np.full(len(q), self.start)
         s, miss = _secant(g, s0, s0 + (1e-3 if self.start < hi - 1e-3 else -1e-3), lo, hi)
+        lost = np.flatnonzero(miss > PLANE_MISS_LIMIT_MM)
+        if len(lost) and isinstance(patch, WingPatch):
+            s[lost], miss[lost] = _bracketed(lambda x: g(x, lost), s[lost], miss[lost], self.start, lo, hi)
         e = frame(s)
         point = e["X"] + d * e["N"]
         point = point - np.outer((point - plane.origin) @ plane.n, plane.n)
@@ -397,7 +425,7 @@ def _newton_foot(evaluate, p, a, b, bounds, iterations=50):
         haa, hab, hbb = gaa + (r * Xaa).sum(1), gab + (r * Xab).sum(1), gbb + (r * Xbb).sum(1)
         det = haa * hbb - hab * hab
         bad = (det <= 1e-12 * gaa * gbb) | (haa <= 0) | (hbb <= 0)
-        haa = np.where(bad, gaa * 1.01, haa)
+        haa = np.where(bad, np.maximum(gaa * 1.01, 1e-300), haa)    # gaa is 0 on a strip that has shut
         hbb = np.where(bad, gbb * 1.01, hbb)
         hab = np.where(bad, gab, hab)
         det = haa * hbb - hab * hab
@@ -476,6 +504,7 @@ class OuterSkin:
     """The whole outer skin: the wing model up to the seam, the cap law past it, and any blunt strip."""
 
     WING_UPPER, CAP_UPPER, CAP_LOWER, WING_STRIP, CAP_STRIP, WING_LOWER = range(6)
+    ROW_SPACING = 2.0           # rows between two samples that each seed a search (distance)
 
     def __init__(self, wing, seam_sigma, cap, blunt, root_sigma=-0.5):
         self.wing, self.cap, self.blunt = wing, cap, bool(blunt)
@@ -572,7 +601,7 @@ class OuterSkin:
         # Seeds: the nearest sample, then each nearer sample of another patch or more than two rows (or 1 / 200
         # of u) from every seed taken; the distance can have more than one local minimum round a nose whose
         # radius is about d.
-        spacing = np.where(np.isin(labels[..., 0], (self.WING_UPPER, self.WING_LOWER)), 2.0,
+        spacing = np.where(np.isin(labels[..., 0], (self.WING_UPPER, self.WING_LOWER)), self.ROW_SPACING,
                            np.where(np.isin(labels[..., 0], (self.CAP_UPPER, self.CAP_LOWER)), 0.005, 0.25))
         chosen = np.zeros(labels.shape[:2], bool)
         chosen[:, 0] = True
@@ -752,9 +781,10 @@ def inner_section(patch, plane, d, start, skin, samples=None, valid_tolerance=VA
         else (OuterSkin.CAP_UPPER, OuterSkin.CAP_LOWER, OuterSkin.CAP_STRIP)
 
     def clear(points):
+        """Which points are clear of the rest of the skin, and which are within a hair of it."""
         measured = skin.distance(points)
         tolerance = np.where(np.isin(measured["patch"], own), valid_tolerance, CROSS_MODEL_TOLERANCE_MM)
-        return measured["distance"] >= d - tolerance
+        return measured["distance"] >= d - tolerance, measured["distance"] >= d - CROSS_MODEL_TOLERANCE_MM
 
     def crossings_of(xy, where):
         closed = np.vstack([xy, xy[:1]])
@@ -779,7 +809,7 @@ def inner_section(patch, plane, d, start, skin, samples=None, valid_tolerance=VA
 
     ev = [b.at(q) for b, q in zip(branches, qs)]
     xy, pts3, where = chain(ev)
-    base_clear = clear(pts3)
+    base_clear, _ = clear(pts3)
     if not base_clear.any():
         return None
     n = len(xy)
@@ -817,7 +847,9 @@ def inner_section(patch, plane, d, start, skin, samples=None, valid_tolerance=VA
         ka, kb = position[(sa, qa)], position[(sb, qb)]
         nodes[ka], nodes[kb] = kb, ka
     # pieces between nodes round the closed polyline; a piece is kept when its points are at least d from the rest
-    # of the skin (a piece changes over only at a crossing, so a few points inside it stand for it)
+    # of the skin (a piece changes over only at a crossing, so a few points inside it stand for it; where the nose is
+    # about as round as d its offset may fold back by less than a sample, with no crossing found, so a piece mostly
+    # clear and nowhere short by more than a hair is kept too)
     cuts = sorted(nodes)
     spans = list(zip(cuts, cuts[1:] + [cuts[0] + n])) if cuts else [(0, n)]
     probes, owner = [], []
@@ -827,9 +859,10 @@ def inner_section(patch, plane, d, start, skin, samples=None, valid_tolerance=VA
             inside = inside[np.linspace(0, len(inside) - 1, PIECE_PROBES).round().astype(int)]
         probes.append(pts3[inside % n] if len(inside) else (0.5 * (pts3[lo % n] + pts3[hi % n]))[None])
         owner += [m] * len(probes[-1])
-    is_clear = clear(np.vstack(probes))
+    is_clear, nearly = clear(np.vstack(probes))
     owner = np.array(owner)
-    kept = [span for m, span in enumerate(spans) if np.all(is_clear[owner == m])]
+    kept = [span for m, span in enumerate(spans)
+            if np.all(nearly[owner == m]) and (np.all(is_clear[owner == m]) or np.mean(is_clear[owner == m]) > 0.5)]
     if not kept:
         return None
     starts = {lo % n: (lo, hi) for lo, hi in kept}
