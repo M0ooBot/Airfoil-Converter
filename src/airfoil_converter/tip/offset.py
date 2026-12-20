@@ -428,6 +428,50 @@ def _newton_foot(evaluate, p, a, b, bounds, iterations=50):
     return a, b, np.linalg.norm(X - p, axis=1), X
 
 
+# A foot whose residual leans more than this (mm) along the surface is not a foot: the search stopped short.
+FOOT_SLACK_MM = 1e-5
+
+
+def _foot_slack(evaluate, p, a, b, bounds):
+    """How far (mm) each residual leans along the surface at (a, b), counting nothing that points out of bounds."""
+    X, Xa, Xb = evaluate(a, b)[:3]
+    r = X - p
+    lean = []
+    for x, step, (lo, hi) in ((a, Xa, bounds[0]), (b, Xb, bounds[1])):
+        g = (r * step).sum(1) / np.maximum(np.linalg.norm(step, axis=1), 1e-300)
+        lean.append(np.where(((x <= lo) & (g > 0)) | ((x >= hi) & (g < 0)), 0.0, g))
+    return np.hypot(*lean)
+
+
+def _station_foot(evaluate, p, a, b, bounds):
+    """_newton_foot on a patch whose second parameter is the station number (RowSurface).
+
+    The skin is smooth across a station but its parameter is not: where two gaps differ (80 mm against 2 mm) the
+    derivative along the span jumps by their ratio, and a search can stop at the station, short of the foot, so the
+    wall reads thick. A search that stopped short is run again inside each station gap round it, where the
+    parameter is smooth, and the least distance is kept.
+    """
+    a, b, dist, X = _newton_foot(evaluate, p, a, b, bounds)
+    short = np.flatnonzero(_foot_slack(evaluate, p, a, b, bounds) > FOOT_SLACK_MM)
+    if not len(short):
+        return a, b, dist, X
+    near = np.round(b[short])
+    blo, bhi = bounds[1]
+    for shift in (-2, -1, 0, 1):
+        lows = np.maximum(near + shift, blo)
+        highs = np.minimum(near + shift + 1, bhi)
+        for lo in np.unique(lows[highs > lows]):
+            here = (lows == lo) & (highs > lows)
+            rows, hi = short[here], float(highs[here][0])
+            for seed in (0.05, 0.5, 0.95):
+                a2, b2, d2, X2 = _newton_foot(evaluate, p[rows], a[rows], np.full(len(rows), lo + seed * (hi - lo)),
+                                              (bounds[0], (float(lo), hi)))
+                better = d2 < dist[rows]
+                a[rows[better]], b[rows[better]] = a2[better], b2[better]
+                dist[rows[better]], X[rows[better]] = d2[better], X2[better]
+    return a, b, dist, X
+
+
 class OuterSkin:
     """The whole outer skin: the wing model up to the seam, the cap law past it, and any blunt strip."""
 
@@ -541,10 +585,11 @@ class OuterSkin:
             # a seed much further than the nearest sample cannot hold the nearest point
             chosen[:, rank] = far & (chosen[:, :rank].sum(1) < seeds) & (gaps[:, rank] <= gaps[:, 0] + 0.05)
         for kind, (evaluate, bounds) in specs.items():
+            foot_of = _station_foot if kind in (self.WING_UPPER, self.WING_LOWER, self.WING_STRIP) else _newton_foot
             rows, ranks = np.nonzero(chosen & (labels[..., 0] == kind))
             for lo in range(0, len(rows), chunk):
                 r, k = rows[lo:lo + chunk], ranks[lo:lo + chunk]
-                a, b, dist, X = _newton_foot(evaluate, points[r], labels[r, k, 1], labels[r, k, 2], bounds)
+                a, b, dist, X = foot_of(evaluate, points[r], labels[r, k, 1], labels[r, k, 2], bounds)
                 for n in range(len(r)):   # a point may have several seeds in one batch
                     if dist[n] < best[r[n]]:
                         best[r[n]], patch[r[n]], foot[r[n]] = dist[n], kind, X[n]

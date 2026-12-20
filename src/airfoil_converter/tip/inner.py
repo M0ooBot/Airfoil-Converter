@@ -334,7 +334,7 @@ class InnerModel:
                 mine = np.flatnonzero(seed[:, 0] == h)
                 if not len(mine):
                     continue
-                a, b, dist, _ = offset._newton_foot(evaluate, points[mine], seed[mine, 1], seed[mine, 2], bounds)
+                a, b, dist, _ = offset._station_foot(evaluate, points[mine], seed[mine, 1], seed[mine, 2], bounds)
                 better = dist < best[mine]
                 best[mine[better]] = dist[better]
                 where[mine[better]] = np.column_stack([np.full(len(a), h), a, b])[better]

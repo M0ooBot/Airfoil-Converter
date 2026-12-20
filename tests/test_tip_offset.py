@@ -651,13 +651,13 @@ def test_closing_fractions_keep_the_ends_and_the_tip():
     assert inner._closing_fraction(0.25, 0.5, 0.5) == 0.25        # the last section itself is unchanged
 
 
-NACA_OUTLINE = np.column_stack((np.r_[X[::-1], X[1:]], np.r_[NACA[::-1], -NACA[1:]]))
-
-
 def uneven_rows(spans):
-    """Rows of a tapered, swept NACA 0012 wing along +y with its sections at spans."""
-    return np.array([np.column_stack((NACA_OUTLINE[:, 0] * (160 - 0.07 * s) + 0.54 * s, np.full(len(NACA_OUTLINE), s),
-                                      NACA_OUTLINE[:, 1] * (160 - 0.07 * s))) for s in spans])
+    """Rows (61 a side) of a tapered, swept NACA 0012 wing along +y with its sections at spans."""
+    x = 0.5 * (1 - np.cos(np.pi * np.linspace(0.0, 1.0, 61)))
+    y = np.interp(x, X, NACA)
+    x, y = np.r_[x[::-1], x[1:]], np.r_[y[::-1], -y[1:]]
+    return np.array([np.column_stack((x * (160 - 0.07 * s) + 0.54 * s, np.full(len(x), s), y * (160 - 0.07 * s)))
+                     for s in spans])
 
 
 def test_surface_evaluation_builds_only_the_rows_it_uses():
@@ -668,3 +668,25 @@ def test_surface_evaluation_builds_only_the_rows_it_uses():
     n = np.arange(len(sigma))[:, None]
     for whole, near in zip(surface.rows_at(sigma), surface._rows_near(sigma, take)):
         assert np.array_equal(whole[n, take], near)
+
+
+def test_the_foot_search_crosses_a_station_between_uneven_gaps():
+    # stations 80 mm and 1 mm apart either side of station 2: the plain search stops there up to half a mm short
+    rows = uneven_rows((0.0, 40.0, 120.0, 121.0, 200.0, 280.0))
+    patch = offset.WingPatch(rows, 60)
+    surface = patch.surface
+
+    def evaluate(t, sigma):
+        e = surface.evaluate(t, sigma)
+        return e["X"], e["Xt"], e["Xs"], e["Xtt"], e["Xts"], e["Xss"]
+
+    t = np.arange(4.0, 117.0)
+    sigma = np.full(len(t), 2.0 - 0.005)
+    outer = patch.frame(t, sigma)
+    points = outer["X"] + 1.5 * outer["N"]
+    bounds = ((0.0, surface.M - 1.0), (-0.5, surface.K - 1.0))
+    for seed in (-0.02, 0.02, 0.3):
+        _, _, dist, _ = offset._station_foot(evaluate, points, t + 0.4, sigma + seed, bounds)
+        assert np.abs(dist - 1.5).max() < 1e-6
+    plain = offset._newton_foot(evaluate, points, t + 0.4, sigma + 0.02, bounds)[2]
+    assert plain.max() > 1.5 + 0.1              # the case the restart is for
