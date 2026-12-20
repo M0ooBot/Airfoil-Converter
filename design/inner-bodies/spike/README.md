@@ -30,21 +30,22 @@ Creased noses build as they are, so the body with a rounded nose (`in250r`) was 
 
 ## What SolidWorks built (2026-12-20)
 
-Read from the exported STEPs by `check_step.py`, in mm. All four bodies and both pairs pass.
+Read from the final STEPs by `check_step.py`, in mm. All four bodies and both pairs pass.
 
 | | 1.50 | 1.65 | 2.50 | 2.65 |
 |---|---|---|---|---|
-| Wall minus depth below the cap | -0.0044 / +0.0026 | -0.0046 / +0.0026 | -0.0051 / +0.0033 | -0.0048 / +0.0029 |
+| Wall minus depth below the cap | -0.0045 / +0.0029 | -0.0046 / +0.0031 | -0.0052 / +0.0036 | -0.0049 / +0.0035 |
 | Wall minus depth in the cap | 0.000 / +0.357 | 0.000 / +0.265 | 0.000 / +0.245 | 0.000 / +0.160 |
 | Furthest check point off the body | 0.0046 | 0.0049 | 0.0062 | 0.0068 |
 
 | Pair | Gap below the caps | Least gap in the caps | Full report |
 |---|---|---|---|
 | 1.50 / 1.65 | 0.1489 to 0.1511 | 0.1500 | [step-check-150-165.json](step-check-150-165.json) |
-| 2.50 / 2.65 | 0.1467 to 0.1519 | 0.1500 | [step-check-250-265.json](step-check-250-265.json) |
+| 2.50 / 2.65 | 0.1467 to 0.1522 | 0.1500 | [step-check-250-265.json](step-check-250-265.json) |
 
-Each is one valid solid with three faces. The 2.50 body is the build with one cap section. Its report calls it `in250b`,
-the bundle it was checked against; depth, cap, tip and edge lines are the same as `in250c`'s.
+Each is one valid solid with three faces: upper skin, lower skin and the flat root. The walls are against the outer surface
+through the stations of the S3F SolidWorks master. The older segmented S3F STEP differs from that surface by up to about
+0.04 mm in the bend, so walls read against it will differ by as much.
 
 ## Commands
 
@@ -55,16 +56,30 @@ the bundle it was checked against; depth, cap, tip and edge lines are the same a
 
 They need numpy and scipy, and `check_step.py` also cadquery-ocp (checked with Python 3.12, NumPy 2.4.6, SciPy 1.18.0,
 cadquery-ocp 7.9.3.1.1). A bundle takes about two and a half minutes, as does a gap check; two STEPs and their gap take
-two to five. Run them under a memory limit.
+about four. Run them under a memory limit.
 
 - **`build_spike.py`** writes the bundle in one move, and `<bundle>-checks.json` beside it: 3,881 to 4,201 points that
   should lie on the finished body, between the written sections and guides. They come from fresh true offset sections and
   the closing-cap rule, not from the written curves. `build-inner.cs` and `check_step.py` measure them. A bundle that
   fails a gate is still written, marked refused, and `swboundary` will not take it.
 - **`check_gap.py`** reads the joint gap between two bundles. Below the caps it must be the depths' difference within
-  0.010 mm. Read: 0.1467 to 0.1522 mm for 2.5 / 2.65, least in the bend, and 0.1489 to 0.1508 mm for 1.5 / 1.65. In the
-  caps it is never under 0.1499 mm.
-- **`check_step.py`** reads what SolidWorks built: one valid solid, the wall to S3F's own outer surface, and the gap.
+  0.010 mm, which each body's own 0.005 mm wall limit allows; in the caps at least that difference less 0.001 mm. Read:
+  0.1467 to 0.1522 mm for 2.5 / 2.65, least in the bend, and 0.1489 to 0.1508 mm for 1.5 / 1.65. In the caps never under
+  0.1499 mm.
+- **`check_step.py`** reads what SolidWorks built. Its limits, all in mm:
+  - the planned number of faces, one of them flat (the root, at x = 0), and one valid solid;
+  - wall at most **0.006** under the depth anywhere and over it below the cap: the 0.005 the written curves are held to,
+    and 0.001 for SolidWorks following them between and along the curves. The four bodies need 0.0002 of that;
+  - check points within 0.020 of the body, 0.150 in the last 2 mm under the tip, where no section holds the skin;
+  - pair gap as in `check_gap.py`. No extra measuring tolerance was needed.
+
+  It samples the skin so that none of it lies further from a measured point than about 3.1 mm on the wing, 1.8 mm from the
+  wing-to-fin run up, 0.7 mm along the nose and tail, 0.25 mm in the cap and 0.12 mm at the crest. A smaller defect can
+  go unseen unless it changes the faces. A bundle whose hashes do not match or whose report does not pass is refused.
+
+`tests/test_inner_body_checks.py` holds both checkers to synthetic bodies: a sound pair passes; a notch, a caved cap, a
+touching pair, a deeper body outside the shallower and a 0.002 mm loss of gap in the caps fail. The STEP part is skipped
+without cadquery-ocp.
 
 ## Choices worth knowing
 
