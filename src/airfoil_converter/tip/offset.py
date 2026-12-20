@@ -117,6 +117,16 @@ class RowSurface:
         value, first, curvature = _cubic(y0, y1, m0, m1, h, f)
         return value, first * h, curvature * h * h
 
+    def _rows_near(self, sigma, take):
+        """rows_at for the rows take[n] of each sigma[n] only: (N, width, 3) each, the same numbers."""
+        k = np.clip(np.floor(sigma).astype(int), 0, self.K - 2)
+        f = (sigma - k)[:, None, None]
+        k = k[:, None]
+        h = (self.knots[take, k + 1] - self.knots[take, k])[..., None]
+        value, first, curvature = _cubic(self.rows[take, k], self.rows[take, k + 1],
+                                         self.second[take, k], self.second[take, k + 1], h, f)
+        return value, first * h, curvature * h * h
+
     # A section's natural cubic is solved on this many points either side of the query only: the influence of a
     # point falls by about 0.27 per point along a cubic spline, so 12 leave about 1e-7 of it.
     WINDOW = 12
@@ -130,12 +140,11 @@ class RowSurface:
         """
         t = np.atleast_1d(np.asarray(t, float))
         sigma = np.atleast_1d(np.asarray(sigma, float))
-        P, Ps, Pss = self.rows_at(sigma)
         width = min(2 * self.WINDOW + 2, self.M)
         i0 = np.clip(np.floor(t).astype(int) - self.WINDOW, 0, self.M - width)
         take = i0[:, None] + np.arange(width)
-        n = np.arange(len(t))[:, None]
-        data = np.concatenate([P, Ps, Pss], axis=-1)[n, take]  # (N, width, 9)
+        # only the rows inside each point's window: all M of them for every point took gigabytes on a winglet
+        data = np.concatenate(self._rows_near(sigma, take), axis=-1)  # (N, width, 9)
         T = chord_knots(data[..., :3])
         second = natural_second(T, data)
         i = np.clip(np.floor(t).astype(int), 0, self.M - 2) - i0

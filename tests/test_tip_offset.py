@@ -649,3 +649,22 @@ def test_closing_fractions_keep_the_ends_and_the_tip():
         fs = [inner._closing_fraction(f, f_tip, f_here) for f in np.linspace(0, 1, 21)]
         assert np.all(np.diff(fs) > 0)
     assert inner._closing_fraction(0.25, 0.5, 0.5) == 0.25        # the last section itself is unchanged
+
+
+NACA_OUTLINE = np.column_stack((np.r_[X[::-1], X[1:]], np.r_[NACA[::-1], -NACA[1:]]))
+
+
+def uneven_rows(spans):
+    """Rows of a tapered, swept NACA 0012 wing along +y with its sections at spans."""
+    return np.array([np.column_stack((NACA_OUTLINE[:, 0] * (160 - 0.07 * s) + 0.54 * s, np.full(len(NACA_OUTLINE), s),
+                                      NACA_OUTLINE[:, 1] * (160 - 0.07 * s))) for s in spans])
+
+
+def test_surface_evaluation_builds_only_the_rows_it_uses():
+    surface = offset.RowSurface(uneven_rows((0.0, 40.0, 120.0, 121.0, 200.0)))
+    rng = np.random.default_rng(1)
+    sigma = np.r_[rng.uniform(-0.5, surface.K - 1, 200), 0.0, surface.K - 1]
+    take = rng.integers(0, surface.M - 26, len(sigma))[:, None] + np.arange(26)
+    n = np.arange(len(sigma))[:, None]
+    for whole, near in zip(surface.rows_at(sigma), surface._rows_near(sigma, take)):
+        assert np.array_equal(whole[n, take], near)
