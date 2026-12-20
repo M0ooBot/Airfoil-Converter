@@ -393,7 +393,7 @@ def _build(repo, name, body, settings, note):
                                "sections_at_s": kept.tolist(), "sections_up_to": up_to,
                                "guide_rows_at_s": CAP_LEVELS.tolist(), "guide_row_ratio": ratio},
         "drawn_guides_off_the_intended_cap_mm": off_cap,
-        "check_points": {"count": len(checks), "measured": len(near), "model_ends_below_tip_mm": float(tip @ wing.up) - last,
+        "check_points": {"count": len(checks), "sha256": sha256(checks_file(checks)).hexdigest(), "measured": len(near), "model_ends_below_tip_mm": float(tip @ wing.up) - last,
                          "off_written_model_mm": {"max": float(off.max()), "p99": float(np.percentile(off, 99)),
                                                   "at_mm": near[int(off.argmax())].tolist()}},
         "sections_below_cap": below, "cap_sections": len(caps), "added_sections": added,
@@ -435,6 +435,11 @@ def guides_off_cap(cap, guides, names, levels):
 # Where the check points sit along each skin: between the guides, crowded round the nose.
 CHECK_FRACTIONS = (0.002, 0.005, 0.015, 0.0275, 0.0425, 0.0625, 0.0875, 0.125, 0.175, 0.225, 0.275, 0.35, 0.425, 0.5,
                    0.575, 0.675, 0.825, 0.925, 0.975)
+
+
+def checks_file(checks):
+    """The bytes of the check-point file written beside a bundle; the bundle's report pins their SHA-256."""
+    return (json.dumps(checks) + "\n").encode("ascii")
 
 
 def check_points(wing, cap, sections, d):
@@ -556,7 +561,7 @@ def main():
     (staged / "bundle").mkdir()
     for leaf, data in files.items():
         (staged / "bundle" / leaf).write_bytes(data)
-    (staged / "checks.json").write_text(json.dumps(checks) + "\n")
+    (staged / "checks.json").write_bytes(checks_file(checks))
     (staged / "checks.json").rename(beside)
     (staged / "bundle").rename(out)
     staged.rmdir()

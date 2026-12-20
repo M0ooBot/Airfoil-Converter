@@ -4,24 +4,27 @@ between two bodies of a pair. Runs in WSL and never talks to SolidWorks.
     python design/inner-bodies/spike/check_step.py <FW-v1 repo> --bundles <folder of bundles> \\
         in250c=<STEP> in265c=<STEP> [--pair in250c in265c] [--out <report.json>]
 
-Each body is named after its bundle, which is refused unless its hashes match and its report says it passes. Depth, cap,
+Each body is named after its bundle, which is refused unless its hashes match and its report says it passes, and so are
+its check points unless they are the file pinned in the bundle's report or, for older bundles, in spike.json. Depth, cap,
 tip and the planned faces come from it. The outer skin is the surface the bundle was generated from (build_spike.Wing,
 through the stations of the S3F SolidWorks master), not a second STEP. Needs numpy, scipy and cadquery-ocp. Run it with a
 memory limit, as for build_spike.py.
 
 A body passes when
-- it is one valid solid with the planned number of faces, exactly one of them flat: the root, at x = 0;
+- it is one valid solid, right side out, with the planned number of faces, exactly one of them flat: the root, at x = 0;
 - its top is at the planned tip within END_MM;
 - the wall is nowhere under the depth by more than WALL_MM + FOLLOW_MM, nor over it by more below the cap. WALL_MM is what
   the written curves are held to, FOLLOW_MM what SolidWorks may add in following them;
-- every check point of the bundle lies on it within CHECK_MM, or CREST_CHECK_MM in the last CREST_CHECK_HEIGHT_MM under
-  the tip, where no section holds the skin. In the cap the wall has no upper limit, so this is what bounds its shape.
+- in the cap, where the wall has no upper limit, every sample lies on the intended cap within SHAPE_MM, or CREST_SHAPE_MM
+  in the last CREST_HEIGHT_MM under the tip, where no section holds the skin. The intended cap is made here afresh: true
+  offset sections shrunk by the closing rule, as the bundle's cap settings say;
+- every check point of the bundle lies on it within the same two limits.
 A pair passes when the deeper body's skin lies inside the shallower's, the gap within GAP_MM of the depths' difference
 below the caps, and in the caps at least that difference less CAP_GAP_MM.
 
 How it samples: every face but the root is triangulated and the triangles split until none is longer than 0.7 of a cell;
 one point is then kept in each cell of CELLS_MM and put on the face itself. The report gives the furthest any of the skin
-lies from a kept point. A defect smaller than that can go unseen unless it changes the faces. The pair check uses every
+lies from a kept point. A defect narrower than that can go unseen unless it changes the faces. The pair check uses every
 kept point.
 
 How it reads the gap: from each point a search on every face of the other body, started at its nearest samples. A search
@@ -46,12 +49,12 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import build_spike  # noqa: E402
-from build_spike import inner, swboundary  # noqa: E402
+from build_spike import inner, offset, swboundary  # noqa: E402
 
 WALL_MM, FOLLOW_MM = 0.005, 0.001
 GAP_MM = 0.010                # the two bodies' own WALL_MM each
 CAP_GAP_MM = 0.001
-CHECK_MM, CREST_CHECK_MM, CREST_CHECK_HEIGHT_MM = 0.020, 0.150, 2.0
+SHAPE_MM, CREST_SHAPE_MM, CREST_HEIGHT_MM = 0.020, 0.150, 2.0
 END_MM = 0.05
 ROOT_MM = 1e-3                # the root face lies at x = 0 within this
 SEARCH_MM = 0.001
@@ -86,6 +89,16 @@ def parts(shape, kind):
         found.append(cast(walk.Current()))
         walk.Next()
     return found
+
+
+def volume_of(solid):
+    """Negative for a solid whose faces point inward."""
+    from OCP.BRepGProp import BRepGProp
+    from OCP.GProp import GProp_GProps
+
+    props = GProp_GProps()
+    BRepGProp.VolumeProperties_s(solid, props)
+    return props.Mass()
 
 
 def is_root(face):
@@ -205,7 +218,8 @@ class Face:
 
 
 class Body:
-    """A solid, what its bundle planned for it (name, d, start, reach, tip, faces, edges, checks) and its readings.
+    """A solid, what its bundle planned for it (name, d, start, reach, tip, faces, edges, checks, and off_cap(points), the
+    distance to the intended cap) and its readings.
 
     outer knows the surroundings: height(points) above the plane heights run from, -inf where they mean nothing;
     region(points) below the cap and the distance to the outer skin; cell(points) for the sampling."""
@@ -219,12 +233,16 @@ class Body:
         self.shape, self.failures = shape, []
         roots, flat = [f for f in faces if is_root(f)], [f for f in faces if is_flat(f)]
         valid = bool(BRepCheck_Analyzer(shape).IsValid())
-        self.record = {"depth_mm": self.d, "solids": len(self.solids), "valid": valid, "faces": len(faces),
+        volume = sum(volume_of(solid) for solid in self.solids)
+        self.record = {"depth_mm": self.d, "solids": len(self.solids), "valid": valid, "volume_mm3": volume,
+                       "faces": len(faces),
                        "planned_faces": planned.faces, "flat_faces": len(flat), "root_faces": len(roots)}
         if len(self.solids) != 1:
             self.failures.append(f"{len(self.solids)} solids, not 1")
         if not valid:
             self.failures.append("OpenCascade finds the shape invalid")
+        if volume <= 0:
+            self.failures.append(f"the solid is inside out (volume {volume:.0f} mm3)")
         if len(faces) != planned.faces:
             self.failures.append(f"{len(faces)} faces, not the planned {planned.faces}")
         if len(roots) != 1 or len(flat) != 1:
@@ -338,17 +356,25 @@ def check_body(shape, planned, outer):
     body.record["ends"] = {"top_past_planned_tip_mm": top, "root_x_mm": root}
     if abs(top) > END_MM or abs(root) > END_MM:
         body.failures.append(f"the ends miss their plan: top {top:+.3f} mm, root x {root:+.3f} mm")
-    if not len(planned.checks):
+
+    def shape(points, off, record, text):
+        """Judge how far points lie from where they should, by the limit of their height."""
+        crest = outer.height(points) > tip - CREST_HEIGHT_MM
+        names = np.where(crest, f"last {CREST_HEIGHT_MM:g} mm", np.where(body.in_cap(outer, points), "cap", "below the cap"))
+        body.record[record] = {name: {"points": s["points"], "max_mm": s["max_mm"], "max_at": s["max_at"]}
+                               for name, s in spread(off, names, points).items()}
+        wrong = off > np.where(crest, CREST_SHAPE_MM, SHAPE_MM)
+        if wrong.any():
+            body.failures.append(worst_of(off, wrong, points, text))
+
+    if capped.any():
+        shape(points[capped], planned.off_cap(points[capped]), "cap_samples_off_the_intended_cap", "the cap is off its shape")
+    else:
+        body.failures.append("the body has no cap")
+    if len(planned.checks):
+        shape(planned.checks, np.abs(body.gap(planned.checks)), "check_points_off_the_body", "check points off the body")
+    else:
         body.failures.append("no check points to read the body's shape at")
-        return body
-    off = np.abs(body.gap(planned.checks))
-    crest = outer.height(planned.checks) > tip - CREST_CHECK_HEIGHT_MM
-    names = np.where(crest, f"last {CREST_CHECK_HEIGHT_MM:g} mm", np.where(body.in_cap(outer, planned.checks), "cap", "below the cap"))
-    body.record["check_points_off_the_body"] = {k: {"points": v["points"], "max_mm": v["max_mm"], "max_at": v["max_at"]}
-                                                for k, v in spread(off, names, planned.checks).items()}
-    wrong = off > np.where(crest, CREST_CHECK_MM, CHECK_MM)
-    if wrong.any():
-        body.failures.append(worst_of(off, wrong, planned.checks, "check points off the body"))
     return body
 
 
@@ -402,23 +428,84 @@ class S3F:
         return np.concatenate([f["distance"] for f in found]), region
 
 
+class IntendedCap:
+    """The cap a bundle was made for, as a surface of its own: true offset sections at CAP_ROWS heights between the start
+    plane and the tip, shrunk by the closing rule, and two a little below the start so that points at the seam have their
+    nearest point on it. It owes nothing to the written curves. Against fresh points of the rule it is right to 0.00001 mm,
+    and to 0.003 mm at the very tip, where it ends."""
+
+    CAP_ROWS, ALONG, TIP = 50, 64, 0.005          # rows in s = sqrt(1 - h / R) from 1 to TIP; points along each skin
+
+    def __init__(self, wing, d, cap):
+        from scipy.spatial import cKDTree
+
+        made = build_spike.Cap(wing, d, cap["start_y_mm"], cap["reach_mm"], cap["closes_at_chord"])
+        fractions = tuple((0.5 * (1 - np.cos(np.pi * np.linspace(0, 1, self.ALONG + 1)[1:-1]))).tolist())
+        keys = [(side, f) for side in ("upper", "lower") for f in fractions]
+        rows = []
+        for below in (1.0, 0.5):
+            section = wing.at_height(made.start - below, d)
+            found, frame = inner._lens_points(section, {key: key for key in keys})
+            rows.append({**found, "le": frame["nose"], "te": frame["P"][0]})
+        rows += [made.guide_rows(float(s), [*keys, "le", "te"]) for s in np.linspace(1.0, self.TIP, self.CAP_ROWS)]
+        self.skins = []
+        for side in ("upper", "lower"):
+            grid = np.array([[row[key] for key in ("le", *((side, f) for f in fractions), "te")] for row in rows])
+            surface = offset.RowSurface(grid)
+            sigma, t = np.meshgrid(np.arange(0, surface.K - 0.75, 0.25), np.arange(surface.M, dtype=float), indexing="ij")
+            cloud = np.vstack([surface.sample(s, t[0]) for s in sigma[:, 0]])
+            self.skins.append((surface, cKDTree(cloud), t.ravel(), sigma.ravel()))
+
+    def off(self, points):
+        """Each point's distance to the intended cap."""
+        points, best = np.asarray(points, float), np.full(len(points), np.inf)
+        for surface, tree, t, sigma in self.skins:
+
+            def jets(a, b, surface=surface):
+                e = surface.evaluate(a, b)
+                return e["X"], e["Xt"], e["Xs"], e["Xtt"], e["Xts"], e["Xss"]
+
+            near = tree.query(points, k=9)[1]
+            for seed in (0, 3, 8):
+                at = near[:, seed]
+                found = offset._station_foot(jets, points, t[at], sigma[at], ((0.0, surface.M - 1.0), (0.0, surface.K - 1.0)))
+                best = np.minimum(best, found[2])
+        return best
+
+
+def read_checks(path, count, pinned):
+    """A bundle's check points, refused (ValueError) unless they are the pinned file and make sense."""
+    data = path.read_bytes()
+    found = sha256(data).hexdigest()
+    if pinned is None:
+        raise ValueError(f"{path.name} is pinned neither in its bundle's report nor in spike.json (its SHA-256 is {found})")
+    if found != pinned:
+        raise ValueError(f"{path.name} is not the pinned file (SHA-256 {found}, pinned {pinned})")
+    checks = np.array(json.loads(data), float)
+    if checks.ndim != 2 or checks.shape[1] != 3 or len(checks) != count or not len(checks):
+        raise ValueError(f"{path.name} holds no list of the {count} points its bundle wrote")
+    if not np.isfinite(checks).all() or len(np.unique(checks, axis=0)) != len(checks):
+        raise ValueError(f"{path.name} repeats points or holds some that are not numbers")
+    return checks
+
+
 def read_bundle(bundles, name, wing):
     """What a bundle planned. Refused (ValueError) unless swboundary accepts it, which checks every hash, the inventory
-    and that its report passes, and unless it was made from the same FW-v1 files as the outer skin here."""
+    and that its report passes, unless it was made from the same FW-v1 files as the outer skin here, and unless its check
+    points are the pinned ones."""
     folder = bundles / name
     (plan, _, curves), _ = swboundary.load_pair(folder.resolve(), None)
     report = json.loads((folder / "tip-report.json").read_bytes())
-    sources = report["source"]["fw_v1_sha256"]
+    sources = report["source"].get("fw_v1_sha256", {})
     if any(sources.get(path) != digest for path, digest in wing.sources.items()):
         raise ValueError(f"{name} was generated from other FW-v1 files than these")
-    checks = np.array(json.loads((bundles / f"{name}-checks.json").read_bytes()), float)
-    if len(checks) != report["check_points"]["count"]:
-        raise ValueError(f"{name}-checks.json holds {len(checks)} points, its bundle wrote {report['check_points']['count']}")
+    pinned = report["check_points"].get("sha256") or json.loads((HERE / "spike.json").read_text())["checks_sha256"].get(name)
+    checks = read_checks(bundles / f"{name}-checks.json", report["check_points"]["count"], pinned)
     edges = [inner._dense(inner._rows(curves[plan["files"][f"{report['name']}_{end}"]]), 64) for end in ("le", "te")]
-    cap = report["cap"]
-    return SimpleNamespace(name=name, d=float(report["depth_mm"]), start=cap["start_height_mm"], reach=cap["reach_mm"],
-                           tip=np.array(cap["tip_mm"]), faces=plan["expected_body"]["faces"], edges=np.vstack(edges),
-                           checks=checks)
+    cap, d = report["cap"], float(report["depth_mm"])
+    return SimpleNamespace(name=name, d=d, start=cap["start_height_mm"], reach=cap["reach_mm"], tip=np.array(cap["tip_mm"]),
+                           faces=plan["expected_body"]["faces"], edges=np.vstack(edges), checks=checks,
+                           off_cap=IntendedCap(wing, d, cap).off)
 
 
 def main():
@@ -443,8 +530,8 @@ def main():
     pairs = [check_pair(*(bodies[name] for name in pair), outer) for pair in args.pair]
     for pair in pairs:
         print(json.dumps(pair, indent=1), flush=True)
-    limits = {"wall_mm": WALL_MM + FOLLOW_MM, "gap_mm": GAP_MM, "cap_gap_mm": CAP_GAP_MM, "check_points_mm": CHECK_MM,
-              "check_points_at_the_crest_mm": CREST_CHECK_MM}
+    limits = {"wall_mm": WALL_MM + FOLLOW_MM, "gap_mm": GAP_MM, "cap_gap_mm": CAP_GAP_MM, "shape_mm": SHAPE_MM,
+              "shape_in_the_last_2_mm_mm": CREST_SHAPE_MM}
     report = {"limits": limits, "cells_mm": CELLS_MM, "bodies": {name: b.record for name, b in bodies.items()}, "pairs": pairs}
     if args.out:
         args.out.write_text(json.dumps(report, indent=1) + "\n")

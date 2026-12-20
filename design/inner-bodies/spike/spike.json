@@ -6,7 +6,8 @@
     "start_y": "Pinned cap starts and reaches from the S3F probe (design/INNER-BODIES.md): the aircraft height at which the start plane cuts the line through the sections' leading edges.",
     "cap_sections_up_to": "Cap sections are written up to this fraction of the reach: 0.15 gives one, 0.34 three. Past it the guides alone shape the cap. One is the recommended setting: SolidWorks refused in265 with two or three, and a 2.5 mm body built with three did not reopen as the same solid. in150b and in165b were built with three and keep that setting.",
     "guide_row_ratio": "Past s = 0.34 each guide row stands at this times the s before it. The thicker 1.5 and 1.65 mm caps need 0.65 to keep the guides' turn near the tip under the outer guides' own.",
-    "fw_v1_sha256": "The FW-v1 files the pinned starts and reaches were worked out on. Any other file is refused."
+    "fw_v1_sha256": "The FW-v1 files the pinned starts and reaches were worked out on. Any other file is refused.",
+    "checks_sha256": "The check-point files of the bundles made before a bundle's own report pinned them."
   },
   "end_station": "fin_s041",
   "close_at_chord": 0.5,
@@ -81,5 +82,11 @@
     "cad/master/s3f/curves/boundary_guide_36.sldcrv": "ffd1755e1fe89be8eca24585ad8fb05d4e5ba183ab7fefcd982a096ed44d9892",
     "cad/master/s3f/curves/boundary_guide_37.sldcrv": "405e5757b1d21fb17a271eeb1334072e3a511b80631bb44faba8b971896aafbf",
     "cad/master/s3f/curves/boundary_guide_38.sldcrv": "8b6819f2409a638afe4db7a421bfc14a5a51a627661790088400fda7c8854fcd"
+  },
+  "checks_sha256": {
+    "in150b": "fb2e2d6ab8f636a43691b353d683cb45b768f8fa725cdc69c38f2ed6fb123a9a",
+    "in165b": "1897664fdca46457e38a3d30bd02e3188e8e26bf3a51b71fd8f6973e2b06b6e6",
+    "in250c": "aaefd2e8b5e4f6094b7a7985dcafe315a4f03a13f8102696836d8deae3218046",
+    "in265c": "a0fa2ab927b338f894c221b930d2a52729d42013a4f62ea9dd3cd4c875473c38"
   }
 }
