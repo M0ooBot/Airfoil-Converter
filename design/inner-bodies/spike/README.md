@@ -36,6 +36,8 @@ Read from the final STEPs by `check_step.py`, in mm. All four bodies and both pa
 |---|---|---|---|---|
 | Wall minus depth below the cap | -0.0045 / +0.0029 | -0.0046 / +0.0031 | -0.0052 / +0.0036 | -0.0049 / +0.0035 |
 | Wall minus depth in the cap | 0.000 / +0.357 | 0.000 / +0.265 | 0.000 / +0.245 | 0.000 / +0.160 |
+| Cap off its intended shape, up to the last 2 mm | 0.0006 | 0.0005 | 0.0004 | 0.0006 |
+| Cap off its intended shape, last 2 mm under the tip | 0.0094 | 0.0030 | 0.0027 | 0.0021 |
 | Furthest check point off the body | 0.0046 | 0.0049 | 0.0062 | 0.0068 |
 
 | Pair | Gap below the caps | Least gap in the caps | Full report |
@@ -67,19 +69,25 @@ about four. Run them under a memory limit.
   0.1467 to 0.1522 mm for 2.5 / 2.65, least in the bend, and 0.1489 to 0.1508 mm for 1.5 / 1.65. In the caps never under
   0.1499 mm.
 - **`check_step.py`** reads what SolidWorks built. Its limits, all in mm:
-  - the planned number of faces, one of them flat (the root, at x = 0), and one valid solid;
+  - the planned number of faces, one of them flat (the root, at x = 0), and one valid solid, right side out;
   - wall at most **0.006** under the depth anywhere and over it below the cap: the 0.005 the written curves are held to,
     and 0.001 for SolidWorks following them between and along the curves. The four bodies need 0.0002 of that;
-  - check points within 0.020 of the body, 0.150 in the last 2 mm under the tip, where no section holds the skin;
+  - in the cap every sample, not only the check points, within 0.020 of the intended cap, 0.150 in the last 2 mm under the
+    tip, where no section holds the skin. The wall has no upper limit there, so this is what stops a dent. The intended cap
+    is made afresh from true offset sections and the closing rule;
+  - check points within the same two limits of the body;
   - pair gap as in `check_gap.py`. No extra measuring tolerance was needed.
 
   It samples the skin so that none of it lies further from a measured point than about 3.1 mm on the wing, 1.8 mm from the
-  wing-to-fin run up, 0.7 mm along the nose and tail, 0.25 mm in the cap and 0.12 mm at the crest. A smaller defect can
-  go unseen unless it changes the faces. A bundle whose hashes do not match or whose report does not pass is refused.
+  wing-to-fin run up, 0.7 mm along the nose and tail, 0.25 mm in the cap and 0.12 mm at the crest. A defect narrower than
+  that can go unseen unless it changes the faces. A bundle is refused when its hashes do not match, its report does not
+  pass, or its check points are not the file pinned in that report (in `spike.json` for the four bodies here, which are
+  older than the pin).
 
-`tests/test_inner_body_checks.py` holds both checkers to synthetic bodies: a sound pair passes; a notch, a caved cap, a
-touching pair, a deeper body outside the shallower and a 0.002 mm loss of gap in the caps fail. The STEP part is skipped
-without cadquery-ocp.
+`tests/test_inner_body_checks.py` holds both checkers to synthetic bodies and inputs, at least one for every limit above.
+Each limit was switched off or made ten times looser in turn (49 changes), and a test failed every time. The tests that need a
+solid are skipped without cadquery-ocp. The intended cap itself needs the FW-v1 files, so no test covers it; it was checked
+on real bodies with dents 0.05 to 0.3 mm deep put in their caps, which all failed.
 
 ## Choices worth knowing
 

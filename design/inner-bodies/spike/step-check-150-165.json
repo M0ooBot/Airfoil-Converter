@@ -3,8 +3,8 @@
   "wall_mm": 0.006,
   "gap_mm": 0.01,
   "cap_gap_mm": 0.001,
-  "check_points_mm": 0.02,
-  "check_points_at_the_crest_mm": 0.15
+  "shape_mm": 0.02,
+  "shape_in_the_last_2_mm_mm": 0.15
  },
  "cells_mm": {
   "wing": 2.5,
@@ -20,6 +20,7 @@
    "depth_mm": 1.5,
    "solids": 1,
    "valid": true,
+   "volume_mm3": 1001674.2202058051,
    "faces": 3,
    "planned_faces": 3,
    "flat_faces": 1,
@@ -145,6 +146,26 @@
     "top_past_planned_tip_mm": 0.010044423273107839,
     "root_x_mm": 1.6808913017577367e-13
    },
+   "cap_samples_off_the_intended_cap": {
+    "cap": {
+     "points": 10103,
+     "max_mm": 0.0005751165656152486,
+     "max_at": [
+      -641.564,
+      86.077,
+      -497.117
+     ]
+    },
+    "last 2 mm": {
+     "points": 2398,
+     "max_mm": 0.009388785490189754,
+     "max_at": [
+      -642.407,
+      89.612,
+      -494.212
+     ]
+    }
+   },
    "check_points_off_the_body": {
     "below the cap": {
      "points": 3320,
@@ -183,6 +204,7 @@
    "depth_mm": 1.65,
    "solids": 1,
    "valid": true,
+   "volume_mm3": 975175.8563798876,
    "faces": 3,
    "planned_faces": 3,
    "flat_faces": 1,
@@ -307,6 +329,26 @@
    "ends": {
     "top_past_planned_tip_mm": 0.010533282263612165,
     "root_x_mm": 1.359926049064327e-13
+   },
+   "cap_samples_off_the_intended_cap": {
+    "cap": {
+     "points": 7895,
+     "max_mm": 0.000513037042851447,
+     "max_at": [
+      -641.511,
+      85.541,
+      -495.273
+     ]
+    },
+    "last 2 mm": {
+     "points": 2268,
+     "max_mm": 0.0030220729026153043,
+     "max_at": [
+      -642.197,
+      88.442,
+      -492.674
+     ]
+    }
    },
    "check_points_off_the_body": {
     "below the cap": {
