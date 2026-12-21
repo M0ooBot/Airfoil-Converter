@@ -1,0 +1,558 @@
+"""The closing caps of inner bodies: where they start, how they shrink, nest and round, and what gets written."""
+
+import math
+from types import SimpleNamespace
+
+import pytest
+
+np = pytest.importorskip("numpy")
+pytest.importorskip("scipy")
+
+from test_tip_row_skin import AFT, OUTBOARD, UP, bent, flat_distance, straight, thickness, wing_of
+
+from airfoil_converter.tip import bodies, closing, inner, offset, rounding, row_skin
+
+
+# ---------------------------------------------------------------- a body given by formulas, for the start's conditions
+class Stub(closing.Depth):
+    """A straight body along the span with a chord and a thickness given as functions of it, whole up to end."""
+
+    def __init__(self, chord, thick, end, d=1.0, camber=0.0):
+        plane_at = lambda p: offset.Plane(p * OUTBOARD, AFT, UP)  # noqa: E731
+        self.wing = SimpleNamespace(plane_at=plane_at, position_of=lambda plane: plane.origin @ OUTBOARD)
+        self.d, self.end, self.top, self.radius = d, end, end, None
+        self.chord, self.thick, self.camber = chord, thick, camber
+
+    length = position = staticmethod(float)
+    highest = property(lambda self: self.top)
+
+    def rows(self, base, heights):
+        out, x = [], closing.FRACTIONS
+        shape = thickness(x) / thickness(x).max() / 2
+        for h in np.atleast_1d(heights):
+            z = base.origin @ OUTBOARD + h
+            middle = self.camber * 4 * x * (1 - x) * self.chord(z)
+            out.append([z * OUTBOARD + np.outer(self.chord(z) * x, AFT) + np.outer(middle + sign * self.thick(z) * shape, UP)
+                        for sign in (1, -1)])
+        return np.array(out)
+
+
+def turn_radius(points):
+    """The least radius of the circles through each point of a plane curve and its neighbours."""
+    a, b, c = points[:-2], points[1:-1], points[2:]
+    sides = [np.linalg.norm(p - q, axis=1) for p, q in ((a, b), (b, c), (c, a))]
+    area = np.abs((b - a)[:, 0] * (c - a)[:, 1] - (b - a)[:, 1] * (c - a)[:, 0]) / 2
+    return float((sides[0] * sides[1] * sides[2] / (4 * area)).min())
+
+
+def outline_radius(chord, reach):
+    """The cap's outline on a constant chord, straight from rule 2."""
+    s = np.linspace(-0.995, 0.995, 3001)
+    k = np.sqrt(1 - (1 - s * s) ** 3)
+    return turn_radius(np.column_stack([np.sign(s) * chord / 2 * k, -reach * s * s]))
+
+
+def test_the_cap_shrinks_by_the_rule():
+    for part in (0.0, 0.25, 0.5, 0.9, 1.0):
+        assert closing.factor(math.sqrt(1 - part)) == pytest.approx(math.sqrt(1 - part**3), abs=1e-7)
+    assert closing.factor(1.2) == 1.0
+
+
+@pytest.mark.parametrize("camber", [False, True])
+def test_a_section_shrinks_about_half_chord(camber):
+    section = Stub(lambda z: 40.0, lambda z: 4.0, 90.0, camber=0.05).rows(offset.Plane(np.zeros(3), AFT, UP), [0.0])[0]
+    middle = section[:, 30].mean(axis=0)
+    assert abs(middle @ AFT - 20.0) < 1e-9 and abs(middle @ UP - 2.0) < 1e-9
+    assert np.allclose(closing.shrink(section, 1.0, camber), section, atol=1e-9)
+    assert np.allclose(closing.shrink(section, 0.0, camber), middle, atol=1e-9)
+    half = closing.shrink(section, 0.5, camber)
+    assert np.allclose(half @ AFT, 10.0 + 0.5 * (section @ AFT), atol=1e-9)
+    assert np.allclose(half[0] - half[1], 0.5 * (section[0] - section[1]), atol=1e-6)      # half as thick everywhere
+    if not camber:
+        assert np.allclose(half, middle + 0.5 * (section - middle), atol=1e-9)
+
+
+def test_the_outline_radius_is_that_of_the_rule():
+    body = Stub(lambda z: 60.0, lambda z: 5.0, 100.0)
+    base = body.wing.plane_at(20.0)
+    for reach in (15.0, 21.0, 30.0):
+        assert body.outline_radius(base, reach) == pytest.approx(outline_radius(60.0, reach), rel=5e-3)
+
+
+def check_furthest(body, start, found, binding):
+    assert found["thick_mm"] >= 1.0 and found["outline_radius_mm"] >= 5.0
+    assert found["reach_mm"] == pytest.approx(0.35 * body.chord(start), rel=1e-6)
+    assert body.end - start - found["reach_mm"] >= 0.3 - 1e-9 and not found["misses"]
+    beyond = body.judge(body.wing.plane_at(start + 0.02))["misses"]          # hardly further out, one is missed
+    assert len(beyond) == 1 and binding in beyond[0]
+
+
+def test_the_default_start_stops_where_the_body_gets_thin():
+    body = Stub(lambda z: 60.0, lambda z: 4.0 - 0.03 * z, 130.0)
+    start, base, found, camber = closing.place([body])
+    assert start == pytest.approx(100.0, abs=0.011) and start <= 100.0 and not camber
+    check_furthest(body, start, found[1.0], "thick at the start")
+    assert np.allclose(base.origin, start * OUTBOARD)
+
+
+def test_the_default_start_leaves_room_under_the_end():
+    body = Stub(lambda z: 60.0, lambda z: 5.0, 100.0)
+    start, _, found, _ = closing.place([body])
+    assert start == pytest.approx(100.0 - 0.3 - 21.0, abs=0.011)
+    check_furthest(body, start, found[1.0], "below where the offset runs out")
+
+
+def test_the_default_start_keeps_the_outline_round():
+    body = Stub(lambda z: 60.0 - 0.4 * z, lambda z: 5.0, 130.0)
+    start, _, found, _ = closing.place([body])
+    assert found[1.0]["outline_radius_mm"] == pytest.approx(5.0, abs=0.01)
+    check_furthest(body, start, found[1.0], "round, under 5")
+
+
+def test_the_start_is_the_furthest_of_two_stretches_that_meet_the_conditions():
+    # thick enough from 0 to 40 and again from 60 to 80 mm
+    body = Stub(lambda z: 60.0, lambda z: 3.0 if z < 40 or 60 < z <= 80 else 0.9, 130.0)
+    assert closing.place([body])[0] == pytest.approx(80.0, abs=0.011)
+
+
+def test_no_cap_starts_below_the_top_print_seam():
+    body = Stub(lambda z: 60.0, lambda z: 4.0 - 0.03 * z, 130.0)
+    assert closing.place([body], seam=99.0)[0] == pytest.approx(100.0, abs=0.011)
+    with pytest.raises(offset.OffsetRefusal, match="above the top print seam works.*0.97 mm thick at the start"):
+        closing.place([body], seam=101.0)
+    with pytest.raises(offset.OffsetRefusal, match="runs out below the top print seam"):
+        closing.place([body], seam=131.0)
+
+
+def test_a_pinned_start_is_taken_and_what_it_misses_is_said():
+    body = Stub(lambda z: 60.0, lambda z: 4.0 - 0.03 * z, 130.0)
+    start, _, found, _ = closing.place([body], start=104.0)
+    assert start == 104.0 and len(found[1.0]["misses"]) == 1 and "0.88 mm thick" in found[1.0]["misses"][0]
+    assert closing.place([body], start=50.0, seam=60.0)[2][1.0]["misses"] == ["the cap starts below the top print seam"]
+    assert closing.place([body], start=50.0, reaches={1.0: 17.0})[2][1.0]["reach_mm"] == 17.0
+    with pytest.raises(offset.OffsetRefusal, match="runs out 10.00 mm above the cap's start, short of its 21.00 mm"):
+        closing.place([body], start=120.0)
+    with pytest.raises(offset.OffsetRefusal, match="runs out below the cap's start"):
+        closing.place([body], start=131.0)
+
+
+@pytest.fixture(scope="module")
+def nested():
+    """Two depths 0.15 mm apart of a wing of constant chord."""
+    wing = wing_of(straight((0.0, 50.0, 100.0), chord=lambda s: 60.0))
+    return [closing.Depth(wing, d, wing.offset(d).end) for d in (1.0, 1.15)]
+
+
+def tangent_gap(body, base, reach, camber):
+    """A reading of the gap to a cap that shares nothing with closing.signed_gap: from the tangent plane at the nearest
+    of its samples, away from its nose and tail."""
+    from scipy.spatial import cKDTree
+
+    rows = body.cap_rows(base, reach, np.linspace(1.02, 0.01, 400), camber)
+    normal = np.cross(np.gradient(rows, axis=0), np.gradient(rows, axis=2))
+    normal = (normal / np.linalg.norm(normal, axis=3)[..., None])[:, :, 3:-3].reshape(-1, 3)
+    samples = rows[:, :, 3:-3].reshape(-1, 3)
+    tree = cKDTree(samples)
+
+    def least(points):
+        near = tree.query(points)[1]
+        return np.abs(((points - samples[near]) * normal[near]).sum(axis=1)).min()
+
+    return least
+
+
+def test_the_deeper_cap_of_a_pair_is_shortened_until_it_clears(nested):
+    pair = nested
+    partners, reaches = frozenset([frozenset((1.0, 1.15))]), {1.0: 15.0}      # a short cap for the deeper to go inside
+    start, base, found, camber = closing.place(pair, partners, start=1.4, reaches=reaches)
+    shallow, deep = found[1.0]["reach_mm"], found[1.15]["reach_mm"]
+    assert shallow == 15.0 and deep < 14.85 < found[1.15]["shortened_from_mm"]
+    least, levels = tangent_gap(pair[0], base, shallow, camber), np.linspace(1.0, 0.0, 50)
+    gap = lambda reach: least(pair[1].cap_rows(base, reach, levels, camber)[:, :, 5:-5].reshape(-1, 3))  # noqa: E731
+    assert gap(deep) >= 0.149 - 2e-4 and gap(1.01 * deep) < 0.1488
+    # apart, the deeper one keeps its full reach
+    assert closing.place(pair, start=start, reaches=reaches)[2][1.15]["reach_mm"] == pytest.approx(0.35 * found[1.15]["chord_mm"])
+
+
+def test_a_point_outside_the_shallower_cap_reads_a_negative_gap():
+    body = Stub(lambda z: 60.0, lambda z: 5.0, 100.0)
+    base = body.wing.plane_at(50.0)
+    model = closing.model(body.cap_rows(base, 21.0, closing.MODEL_LEVELS, False))
+    place = lambda up: (55.0 * OUTBOARD + 18.0 * AFT + up * UP)[None]  # noqa: E731
+    assert closing.signed_gap(model, place(0.0))[0] > 2.0
+    assert closing.signed_gap(model, place(2.4))[0] > 0 > closing.signed_gap(model, place(2.6))[0]
+
+
+def test_the_least_gap_is_the_least_of_every_point(nested):
+    base = nested[0].wing.plane_at(1.4)
+    model = closing.model(nested[0].cap_rows(base, 15.0, closing.MODEL_LEVELS, False))
+    for reach in (14.0, 14.8, 15.4):
+        points = nested[1].cap_rows(base, reach, np.linspace(1.0, 0.0, 9), False).reshape(-1, 3)
+        least, at = closing.least_gap(model, points)
+        every = closing.signed_gap(model, points).min()
+        assert least == pytest.approx(every, abs=1e-7) if every > 0 else least < 0
+        assert (points == at).all(axis=1).any()
+
+
+# ---------------------------------------------------------------- camber
+def test_a_hollow_section_shrinks_along_its_camber_line():
+    # 6 % camber on a thin section: its hollow lower side lies outside a plain scaling of itself
+    body = Stub(lambda z: 60.0, lambda z: 2.0, 100.0, camber=0.06)
+    section = body.rows(body.wing.plane_at(0.0), [0.0])[0]
+    assert closing.stands_out(section, False) > 0.3
+    assert closing.stands_out(section, True) <= closing.CONTAIN_MM
+    assert closing.place([body])[3] is True
+    assert closing.place([Stub(lambda z: 60.0, lambda z: 2.0, 100.0)])[3] is False
+
+
+@pytest.fixture(scope="module")
+def hollow():
+    """A constant cambered wing, thin enough for its offset to be hollow underneath."""
+    wing = wing_of(straight((0.0, 40.0, 80.0, 120.0), camber=0.06, thick=0.6))
+    return closing.Depth(wing, 1.0, wing.offset(1.0).end)
+
+
+def test_the_cap_stays_inside_the_true_section(hollow):
+    plain, along = (closing.Cap(hollow, 1.5, 30.0, camber) for camber in (False, True))
+    assert closing.needs_camber([hollow], plain.base)
+    assert max(plain.leaves(s) for s in (0.8, 0.5, 0.3)) > 0.05
+    assert max(along.leaves(s) for s in (0.95, 0.8, 0.5, 0.3, 0.1)) <= 0.001
+    for s in (0.8, 0.4):
+        section = along.section(s)
+        assert hollow.wing.skin.wall(section["points"]).min() >= 1.0 - 1e-4
+        assert section["closing_factor"] == pytest.approx(math.sqrt(1 - (1 - s * s) ** 3))
+        assert section["plane"].origin @ OUTBOARD == pytest.approx(60.0 + 30.0 * (1 - s * s))
+    assert np.allclose(along.tip, plain.tip, atol=1e-9)
+    frame = along.true(0.0)[1]
+    assert (along.tip - frame["nose"]) @ frame["axis"] / frame["chord"] == pytest.approx(0.5)
+
+
+def test_outside_measures_how_far():
+    square = np.array([[0.0, 0], [4, 0], [4, 4], [0, 4]])
+    assert closing.outside(np.array([[2.0, 2.0], [3.9, 0.1]]), square) == 0.0
+    assert closing.outside(np.array([[2.0, 2.0], [4.3, 1.0], [2.0, -0.1]]), square) == pytest.approx(0.3)
+
+
+def test_the_sampled_sections_are_the_true_ones(hollow):
+    base = hollow.wing.plane_at(1.2)
+    for section, h in zip(hollow.rows(base, [0.0, 7.3]), (0.0, 7.3)):
+        true = hollow.wing.section(offset.Plane(base.origin - h * base.n, base.a, base.b), 1.0)
+        assert flat_distance(base.to_2d(section[:, 1:-1].reshape(-1, 3)), base.to_2d(true["points"])).max() < 2e-3
+
+
+# ---------------------------------------------------------------- the nose
+@pytest.fixture(scope="module")
+def creased():
+    """A constant wing 1.9 mm under whose skin the nose is creased."""
+    wing = wing_of(straight((0.0, 50.0, 100.0)))
+    return wing, wing.section(wing.plane_at(1.0), 1.9)
+
+
+def test_a_creased_nose_is_rounded_to_the_radius(creased):
+    wing, sharp = creased
+    crease = next(c for c in sharp["corners"] if c["where"] == "nose")
+    assert crease["turn_deg"] > 30
+    section = rounding.round_nose(sharp, 0.2)
+    assert not [c for c in section["corners"] if c["where"] == "nose"]
+    assert np.allclose(section["points"][[0, -1]], np.asarray(sharp["points"])[[0, -1]], atol=1e-9)
+    arc = section["plane"].to_2d(section["rounded"]["points"])
+    assert turn_radius(arc) == pytest.approx(0.2, abs=1e-6)
+    assert np.diff(section["skins"]).tolist().count(1) == 1
+    # the nose has moved aft and no wall is thinner
+    wall = wing.skin.wall(section["points"])
+    assert wall.min() > 1.9 - 1e-4 and wall.max() > 1.91
+    assert section["rounded"]["moved_aft_mm"] == pytest.approx(
+        section["outline"][:, 0].min() - np.asarray(sharp["outline"])[:, 0].min(), abs=2e-3)
+    assert section["rounded"]["moved_aft_mm"] > 0.005
+
+
+def test_a_nose_already_round_enough_is_left_alone(creased):
+    wing, _ = creased
+    section = wing.section(wing.plane_at(1.0), 0.5)
+    assert rounding.round_nose(section, 0.2) is section
+
+
+def test_a_radius_that_does_not_fit_is_refused(creased):
+    with pytest.raises(offset.OffsetRefusal, match="nose radius of 6 mm does not fit an inner section 8.* mm thick"):
+        rounding.round_nose(creased[1], 6.0)
+
+
+def test_two_rounded_noses_keep_the_clearance(creased):
+    wing, sharp = creased
+    shallow = rounding.round_nose(sharp, 0.3)
+    deep = rounding.round_nose(wing.section(wing.plane_at(1.0), 2.05), 0.3)
+    fore = deep["outline"][deep["outline"][:, 0] < 15.0]
+    assert flat_distance(fore, shallow["outline"]).min() > 0.1495
+
+
+def test_only_wall_beyond_the_rounding_counts_as_error():
+    rounded = {"nose": np.zeros(3), "axis": np.array([1.0, 0, 0]), "back_mm": 1.0, "extra_mm": 0.10}
+    points = np.array([[0.5, 0, 0], [0.5, 0, 0], [0.5, 0, 0], [2.0, 0, 0]])
+    error = np.array([0.08, 0.13, -0.02, 0.08])
+    left = row_skin.OuterWing._beyond_rounding(error, points, np.zeros(4, int), [{}, {"rounded": rounded}])
+    assert np.allclose(left, [0.0, 0.03, -0.02, 0.08])
+    left = row_skin.OuterWing._beyond_rounding(error, points, np.ones(4, int), [{"rounded": rounded}, {}, {}])
+    assert np.array_equal(left, error)
+
+
+@pytest.fixture(scope="module")
+def rounded_bend():
+    """A bend too coarse to hold the wall as given, written with its creased noses rounded to 0.2 mm."""
+    wing = wing_of(*bent(3))
+    body = wing.offset(1.5)
+    depth = closing.Depth(wing, 1.5, body.end, 0.2)
+    stop = wing.plane_at(wing.last - 0.5)
+    return wing, body, depth, stop, wing.written(body, stop, bodies.FRACTIONS, depth.shape)
+
+
+def test_every_written_section_is_rounded_added_ones_too(rounded_bend):
+    _, body, _, stop, (sections, drawn, _) = rounded_bend
+    added = [s for s in sections if s.get("refined")]
+    assert added and len(sections) == len(drawn) > len(body.sections)
+    assert all(s["rounded"]["radius_mm"] == 0.2 and s["rounded"]["extra_mm"] > 0.005 for s in sections)
+    assert not any(c["where"] == "nose" for s in sections for c in s["corners"])
+    starts = [s["start"] for s in sections]
+    assert starts == sorted(starts) and sections[-1]["plane"] is stop
+    assert not any("rounded" in s for s in body.sections)                      # the body's own sections stay as they were
+
+
+def test_the_rounded_wall_is_thick_at_the_nose_and_nowhere_else(rounded_bend):
+    wing, _, _, _, (sections, drawn, wall) = rounded_bend
+    error, gap, points = wing._between(drawn, 1.5)
+    assert set(gap) == set(range(len(drawn) - 1))                               # every gap, whichever were read again
+    assert error.min() >= -0.005 and error.max() > 0.02                        # really thicker, never thinner
+    thick = np.flatnonzero(error > 0.005)
+    for n in thick:                                                            # and only over an arc of either section
+        assert any((points[n] - s["rounded"]["nose"]) @ s["rounded"]["axis"] <= s["rounded"]["back_mm"] + 0.05
+                   for s in sections[gap[n]:gap[n] + 2])
+    left = wing._beyond_rounding(error, points, gap, sections)
+    assert wall["min_mm"] <= left.min() and wall["max_mm"] >= left.max()
+    assert -0.005 <= wall["min_mm"] and wall["max_mm"] <= 0.005
+
+
+def test_gaps_read_again_are_judged_by_their_own_sections(rounded_bend):
+    wing, _, _, _, (sections, drawn, _) = rounded_bend
+    error, gap, points = wing._between(drawn, 1.5)
+    some = [2, 5, 6]
+    again, owner, where = wing._between(drawn, 1.5, some)
+    mine = np.isin(gap, some)
+    assert np.array_equal(owner, gap[mine]) and np.array_equal(where, points[mine])
+    assert np.allclose(again, error[mine], atol=1e-9)
+    assert np.allclose(wing._beyond_rounding(again, where, owner, sections),
+                       wing._beyond_rounding(error, points, gap, sections)[mine], atol=1e-9)
+
+
+def test_wall_beyond_what_the_rounding_took_off_is_refused(rounded_bend, monkeypatch):
+    wing, body, depth, stop, _ = rounded_bend
+    monkeypatch.setattr(inner, "REFINE_MIN_GAP_MM", 4.0)                        # give up on a gap sooner, for time
+    real = wing.skin.wall
+    # 0.02 mm more wall than the rounding explains, on the noses only
+    monkeypatch.setattr(wing.skin, "wall", lambda points: real(points) + 0.02 * (points @ AFT < 1.8) * (
+        points @ OUTBOARD < 30.0))
+    monkeypatch.setattr(depth, "shape", lambda section: {**closing.Depth.shape(depth, section), "rounded": {
+        **closing.Depth.shape(depth, section)["rounded"], "extra_mm": closing.Depth.shape(depth, section)["rounded"][
+            "extra_mm"] - 0.02}})
+    with pytest.raises(offset.OffsetRefusal, match=r"\+0\.0\d+ mm off an offset"):
+        wing.written(body, stop, bodies.FRACTIONS, depth.shape)
+
+
+def test_without_its_allowance_a_rounded_nose_would_be_refused(rounded_bend, monkeypatch):
+    wing, body, depth, stop, _ = rounded_bend
+    monkeypatch.setattr(inner, "REFINE_MIN_GAP_MM", 4.0)
+    monkeypatch.setattr(row_skin.OuterWing, "_beyond_rounding", staticmethod(lambda error, *rest: error))
+    with pytest.raises(offset.OffsetRefusal, match=r"stays \+0\.|is \+0\."):
+        wing.written(body, stop, bodies.FRACTIONS, depth.shape)
+
+
+# ---------------------------------------------------------------- requests
+def anywhere(**more):
+    wing = SimpleNamespace(outer=SimpleNamespace(names=("s0", "s1", "s2"), up=UP, outboard=OUTBOARD),
+                           planes=[offset.Plane(z * OUTBOARD + z * z * UP, AFT, UP) for z in (0.0, 1.0, 2.0)])
+    asked = {"pairs": (), "starts": None, "reaches": None, "nose_radius": None, "fractions": bodies.FRACTIONS, **more}
+    return wing, asked
+
+
+@pytest.mark.parametrize("depths, more, message", [
+    ([], {}, "one or more different depths"),
+    ([1.0, 1.0], {}, "one or more different depths"),
+    ([-1.0], {}, "one or more different depths"),
+    ([1.0, 2.0], {"pairs": [(1.0, 3.0)]}, "A pair is two of the depths"),
+    ([1.0, 2.0], {"pairs": [(1.0, 1.0)]}, "A pair is two of the depths"),
+    ([1.0], {"starts": {2.0: "s1"}}, "start is given for a depth not asked for"),
+    ([1.0], {"starts": {1.0: "s9"}}, "no station s9"),
+    ([1.0], {"starts": {1.0: {"up": 7.0}}}, "nowhere passes up 7 mm"),
+    ([1.0], {"starts": {1.0: 80.0}}, "A place is a station's name"),
+    ([1.0], {"reaches": {1.0: 0.0}}, "numbers of mm above 0"),
+    ([1.0], {"nose_radius": -0.2}, "numbers of mm above 0"),
+    ([1.0, 2.0], {"pairs": [(1.0, 2.0)], "starts": {1.0: "s1", 2.0: "s0"}}, "share one start"),
+    ([1.0, 2.0], {"pairs": [(1.0, 2.0)], "nose_radius": {1.0: 0.2}}, "take one nose radius"),
+    ([1.0], {"fractions": (0.1, 0.475, 0.9)}, "No guide may run at 47.5 %"),
+    ([1.0], {"fractions": (0.1, 0.5, 0.9)}, "No guide may run at 50 %"),
+    ([1.0], {"fractions": (0.1, 0.524, 0.9)}, "No guide may run at 52.4 %"),
+])
+def test_a_request_that_makes_no_sense_is_an_error(depths, more, message):
+    wing, asked = anywhere(**more)
+    with pytest.raises(ValueError, match=message):
+        bodies._request(wing, depths, **asked)
+
+
+def test_places_are_found_by_name_and_by_coordinate():
+    wing, asked = anywhere(starts={1.5: {"up": 2.5}}, pairs=[(1.65, 1.5)], nose_radius=0.2)
+    depths, partners, pins, _, radii = bodies._request(wing, [1.65, 1.5], **asked)
+    assert depths == [1.5, 1.65] and pins == {1.5: 1.5} and radii == {1.5: 0.2, 1.65: 0.2}
+    assert partners == {frozenset((1.5, 1.65))}
+    assert closing.locate(wing, "s2") == 2.0 and closing.locate(wing, {"outboard": 0.25}) == 0.25
+    assert bodies._groups([1.0, 1.5, 1.65, 2.0], frozenset(map(frozenset, ((1.5, 1.65), (1.0, 1.65))))) == [
+        [1.0, 1.5, 1.65], [2.0]]
+    assert [bodies.stem_of(d) for d in (1.5, 0.8, 2.65, 1.505)] == ["in150", "in080", "in265", "in150p5"]
+
+
+# ---------------------------------------------------------------- whole bodies
+def tapered():
+    """A thin straight wing tapered to 16 mm of chord over 160 mm."""
+    return wing_of(straight(np.arange(0.0, 161.0, 20.0), chord=lambda s: 80.0 - 0.4 * s, thick=0.8))
+
+
+@pytest.fixture(scope="module")
+def made():
+    wing = tapered()
+    return wing, bodies.build(wing, [0.8, 0.95, 2.9], pairs=[(0.8, 0.95)], top_seam={"outboard": 30.0})
+
+
+def test_a_refused_depth_names_the_deepest_that_works_and_costs_no_other(made):
+    wing, result = made
+    assert sorted(result.bodies) == [0.8, 0.95] and list(result.refused) == [2.9]
+    text = result.refused[2.9]
+    assert text.startswith("2.9 mm: ") and "The deepest offset that works is " in text
+    deepest = float(text.split("works is ")[1].split(" mm")[0])
+    assert 0.95 < deepest < 2.9
+    seam = closing.locate(wing, {"outboard": 30.0})
+    assert bodies.has_room(wing, deepest, seam) and not bodies.has_room(wing, deepest + 0.01, seam)
+
+
+def test_a_pair_shares_its_start_and_keeps_its_gap(made):
+    _, result = made
+    shallow, deep = result.bodies[0.8], result.bodies[0.95]
+    assert shallow.cap["start_mm"] == deep.cap["start_mm"]
+    assert not shallow.cap["misses"] and not deep.cap["misses"]
+    pair, = result.pairs
+    assert pair["depths_mm"] == [0.8, 0.95] and pair["passes"] and pair["least_gap_in_caps_mm"] >= 0.149
+    assert np.linalg.norm(shallow.tip - deep.tip) >= 0.149
+
+
+def test_what_is_written_follows_the_proven_recipe(made):
+    _, result = made
+    for body in result.bodies.values():
+        below = body.report["sections_below_cap"]
+        assert [s["kind"] == "cap" for s in body.sections] == [False] * below + [True]          # one cap section
+        assert 0 < body.sections[-1]["cap_s_mm"] <= 0.15 * body.cap["reach_mm"]
+        for item in body.drawn:                                                  # halves joined at the nose and the tail
+            assert np.array_equal(item["upper"][-1], item["lower"][0])
+            assert np.array_equal(item["upper"][0], item["lower"][-1])
+        assert len(body.guides) == 36 and not any(name.endswith(("_47p5", "_50", "_52p5")) for name in body.guides)
+        for name, rows in body.guides.items():
+            assert np.array_equal(rows[-1], body.tip)
+            assert np.linalg.norm(np.diff(rows, axis=0), axis=1).min() >= 0.011
+            for n, item in enumerate(body.drawn):                                # through a written point of each section
+                both = np.vstack([item["upper"], item["lower"]])
+                assert (both == rows[n]).all(axis=1).any(), (name, n)
+        gated = [p for p in body.pairs if p["gated"]]
+        assert len(gated) == 2 and {gated[0]["first"], gated[0]["second"]} == {f"{body.stem}_le", f"{body.stem}_te"}
+        for pair in gated:                                                       # in line as SolidWorks draws them
+            a, b = (inner._arrival(body.guides[pair[k]]) for k in ("first", "second"))
+            assert offset._angle(a, -b) < 0.01
+        assert body.report["guide_turn_near_tip"]["max_turn_deg"] <= 26.11
+        # the rows past the ninth height close in by the ratio
+        s = np.sqrt((body.tip - body.guides[f"{body.stem}_le"][-6:-2]) @ OUTBOARD / body.cap["reach_mm"])
+        assert np.allclose(s[1:] / s[:-1], body.report["guide_row_ratio"], atol=2e-3)
+
+
+def test_the_wall_holds_all_over(made):
+    wing, result = made
+    for d, body in result.bodies.items():
+        dense = [inner._dense(item[side], 3) for item in body.drawn for side in ("upper", "lower")]
+        guides = [inner._dense(rows, 5) for rows in body.guides.values()]
+        assert (wing.skin.wall(np.vstack([*dense, *guides])) - d).min() >= -0.005
+        cap = body.report["wall_error_in_cap"]
+        assert cap["min_mm"] >= -0.005 and cap["max_mm"] > 0.05
+        assert -0.005 <= body.report["wall_below_cap"]["min_mm"] <= body.report["wall_below_cap"]["max_mm"] <= 0.005
+
+
+def measured(wing, body, wall=lambda points: 0.0, turn_limit=26.11, guides=None):
+    """The failures bodies._measure finds in a made body, with wall(points) mm added to what the skin measures."""
+    names = inner._guide_layout(body.stem, bodies.FRACTIONS, (None, None), False)[2]
+    guides = guides or body.guides
+    model = bodies._as_drawn(body.drawn, {key: guides[name] for key, (name, _) in names.items()}, names, bodies.FRACTIONS,
+                             OUTBOARD)
+    real = wing.skin.wall
+    wing.skin.wall = lambda points: real(points) + wall(points)
+    try:
+        return bodies._measure(wing, body.d, body.sections, body.drawn, guides, model, body.tip,
+                               body.report["sections_below_cap"], turn_limit, body.report["tangent_pairs"],
+                               SimpleNamespace(up=OUTBOARD))[1]
+    finally:
+        del wing.skin.wall
+
+
+def test_a_body_off_its_limits_is_named(made):
+    wing, result = made
+    body = result.bodies[0.95]
+    start = np.array(body.cap["start_mm"]) @ OUTBOARD
+    with bodies._minimum_step(1.01 * bodies.STEP_MM):
+        assert measured(wing, body) == []
+        # the wall: never thin, and thick only in the cap
+        in_cap = lambda points: points @ OUTBOARD > start + 0.5  # noqa: E731
+        thin = measured(wing, body, lambda points: -0.0062 * ~in_cap(points))
+        assert len(thin) == 3 and all("under the depth" in text for text in thin)
+        assert any("at the tip" in text for text in measured(wing, body, lambda points: -2.0 * (
+            np.linalg.norm(points - body.tip, axis=1) < 1e-6)))
+        assert any("on sections -0" in text for text in measured(wing, body, lambda points: -0.0062 * in_cap(points)))
+        thick = measured(wing, body, lambda points: 0.0062 * ~in_cap(points))
+        assert len(thick) == 3 and all("below the cap" in text and "over the depth" in text for text in thick)
+        assert measured(wing, body, lambda points: 0.0062 * in_cap(points)) == []
+        # the guides
+        turn = body.report["guide_turn_near_tip"]["max_turn_deg"]
+        assert any("deg near the tip" in text for text in measured(wing, body, turn_limit=turn - 0.01))
+        name = f"{body.stem}_le"
+        close = np.insert(body.guides[name], -3, body.guides[name][-4] + 0.4 * (body.guides[name][-3] - body.guides[name][-4]),
+                          axis=0)
+        close[-4] = close[-5] + 0.009 * offset._unit(close[-4] - close[-5])
+        assert any("rows 0.00900 mm apart" in text for text in measured(wing, body, guides={**body.guides, name: close}))
+        shared = {**body.guides, name: np.vstack([body.guides[name][:-2], body.guides[f"{body.stem}_te"][-2:]])}
+        assert any("share a row" in text for text in measured(wing, body, guides=shared))
+
+
+def test_a_cap_out_of_the_true_section_is_refused(monkeypatch):
+    wing = wing_of(straight((0.0, 40.0, 80.0, 120.0), camber=0.06, thick=0.6))
+    monkeypatch.setattr(closing, "needs_camber", lambda *args: False)
+    result = bodies.build(wing, [1.0], starts={1.0: {"outboard": 60.0}})
+    assert "out of the true section" in result.refused[1.0] and "Depth is not the cause" in result.refused[1.0]
+
+
+def test_the_row_ratio_is_chosen_by_the_measured_turn(made):
+    wing, _ = made
+    build = lambda limit: bodies.build(wing, [0.95], starts={0.95: {"outboard": 60.0}}, turn_limit_deg=limit)  # noqa: E731
+    report = build(90.0).bodies[0.95].report
+    assert report["guide_row_ratio"] == 0.60 and list(report["guide_turn_by_ratio_deg"]) == ["0.6"]
+    first = report["guide_turn_by_ratio_deg"]["0.6"]
+    report = build(first - 0.05).bodies[0.95].report
+    assert report["guide_row_ratio"] == 0.65
+    assert report["guide_turn_by_ratio_deg"]["0.65"] <= first - 0.05 < report["guide_turn_by_ratio_deg"]["0.6"]
+    assert "deg near the tip, over 1" in build(1.0).refused[0.95]
+
+
+def test_rounded_noses_are_reported_by_region_and_only_thicken_the_wall():
+    wing = tapered()
+    body = bodies.build(wing, [0.95], starts={0.95: {"outboard": 60.0}}, nose_radius=0.2).bodies[0.95]
+    regions = body.report["nose_rounding"]["by_region"]
+    assert body.report["nose_rounding"]["radius_mm"] == 0.2 and set(regions) == {"wing", "closing cap"}
+    assert all(0.01 < r["extra_wall_mm"] < 0.4 and r["nose_moved_aft_mm"] > 0.01 for r in regions.values())
+    dense = np.vstack([inner._dense(item[s], 3) for item in body.drawn[:-1] for s in ("upper", "lower")])
+    error = wing.skin.wall(dense) - 0.95
+    assert error.min() >= -0.005 and error.max() == pytest.approx(regions["wing"]["extra_wall_mm"], abs=0.002)
+
+
+def test_a_blunt_inner_trailing_edge_is_refused():
+    wing = wing_of(straight((0.0, 30.0, 60.0, 90.0), strip=1.5))
+    result = bodies.build(wing, [0.2], starts={0.2: {"outboard": 40.0}})
+    assert "trailing edge stays blunt" in result.refused[0.2]
