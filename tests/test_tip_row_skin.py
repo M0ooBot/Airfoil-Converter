@@ -211,12 +211,16 @@ def test_points_moved_round_a_blunt_section_are_refused(by, message):
         read(bad)
 
 
-@pytest.mark.parametrize("sections, point, start, message", [
-    ((0, 1, 2), 79, 80, "point 80 .nose_index. is not the most forward point: point 79"),
-    ((0, 1, 2), 60, 61, "point 60 turns back along the chord"),
+@pytest.mark.parametrize("sections, point, start, limit, message", [
+    ((0, 1, 2), 79, 80, 0.001, "point 80 .nose_index. is not the most forward point: point 79"),
+    ((0, 1, 2), 81, 80, 0.001, "point 80 .nose_index. is not the most forward point: point 81"),
+    ((0, 1, 2), 60, 61, 0.001, "point 60 turns back along the chord"),
+    ((0, 1, 2), 100, 99, 0.001, "point 100 turns back along the chord"),
+    ((1,), 40, 40, 0.005, "In section s01, point 40 stands 0.0051 of the chord from its place on s00"),
+    ((1,), 120, 120, 0.005, "In section s01, point 120 stands 0.0051 of the chord from its place on s00"),
 ])
-def test_a_point_may_stand_a_thousandth_of_the_chord_out_of_place(sections, point, start, message):
-    # as far as Wing Builder's exporter lets it: ahead of the nose, or behind the point before it
+def test_a_point_may_stand_a_little_out_of_place_along_the_chord(sections, point, start, limit, message):
+    # as far as Wing Builder's exporter lets it: ahead of the nose, behind the point before it, or off its place
     def moved(by):
         document_ = document(straight((0.0, 10.0, 20.0), chord=lambda s: 100.0))
         for n in sections:
@@ -224,9 +228,9 @@ def test_a_point_may_stand_a_thousandth_of_the_chord_out_of_place(sections, poin
             points[point][2] = points[start][2] + 100.0 * by                   # forward is +z
         return document_
 
-    assert len(read(moved(0.0009)).points) == 3
+    assert len(read(moved(limit - 0.0001)).points) == 3
     with pytest.raises(outer_file.OuterFileError, match=message):
-        read(moved(0.0011))
+        read(moved(limit + 0.0001))
 
 
 def test_an_airfoil_may_change_along_the_span_but_not_turn_by_a_point(monkeypatch):
