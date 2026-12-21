@@ -529,8 +529,33 @@ def test_stations_are_added_until_the_wall_between_them_holds():
     upper, lower = (offset.RowSurface(np.array([inner._model_rows(item, side) for item in drawn]))
                     for side in ("upper", "lower"))
     points = np.vstack([surface.sample(k + f, np.arange(surface.M, dtype=float)) for surface in (upper, lower)
-                        for k in range(len(drawn) - 1) for f in (0.4, 0.6)])
-    assert np.abs(wing.skin.wall(points) - 1.5).max() < 1.2 * inner.WALL_LIMIT_MM
+                        for k in range(len(drawn) - 1) for f in np.linspace(0.05, 0.95, 19)])
+    assert np.abs(wing.skin.wall(points) - 1.5).max() < 1.05 * inner.WALL_LIMIT_MM
+
+
+def test_the_wall_is_read_away_from_the_middle_of_a_gap(monkeypatch):
+    # a wall 0.006 mm thick from a fifth to three tenths of the way between two sections, where no midpoint falls
+    wing = wing_of(straight((0.0, 40.0, 80.0, 120.0)))
+    body = wing.offset(1.5)
+    real = wing.skin.wall
+
+    def wall(points):
+        span = points @ OUTBOARD
+        return real(points) + 0.006 * ((span > 47.5) & (span < 52.5))
+
+    monkeypatch.setattr(wing.skin, "wall", wall)
+    with pytest.raises(offset.OffsetRefusal, match=r"The wall near s01 stays \+0.00"):
+        wing.written(body, wing.plane_at(2.5), FRACTIONS)
+
+
+def test_a_drawn_section_off_the_wall_is_refused(monkeypatch):
+    wing = wing_of(straight((0.0, 40.0, 80.0, 120.0)))
+    body = wing.offset(1.5)
+    real = wing.skin.wall
+    on_s02 = lambda points: np.abs(points @ OUTBOARD - 80.0) < 1e-9  # noqa: E731
+    monkeypatch.setattr(wing.skin, "wall", lambda points: real(points) + 0.006 * on_s02(points))
+    with pytest.raises(offset.OffsetRefusal, match=r"The drawn section near s02 is \+0.00"):
+        wing.written(body, wing.plane_at(2.5), FRACTIONS)
 
 
 def test_a_wall_that_cannot_be_held_is_refused_not_passed(monkeypatch):
