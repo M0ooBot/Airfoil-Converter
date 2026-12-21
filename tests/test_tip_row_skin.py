@@ -210,6 +210,35 @@ def test_sections_whose_planes_meet_outside_them_do_not_cross():
 
 
 # ---------------------------------------------------------------- known offsets
+def test_the_distance_finds_the_nearer_of_two_feet_round_a_creased_nose():
+    # four sections of Wing B's winglet: round its creased nose at 0.8 mm the cloud's seeds all fell on the upper
+    # skin while the foot was ten rows away on the lower one, and the wall read up to 0.0095 mm thick
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    data = np.load(Path(__file__).with_name("wing-b-winglet-s013-s016.npz"))
+    nose, names = int(data["nose_index"]), [str(n) for n in data["names"]]
+    planes = tuple(outer_file._plane(n, p, nose, None) for n, p in zip(names, data["points"]))
+    wing = row_skin.OuterWing(SimpleNamespace(planes=planes, points=data["points"], nose_index=nose,
+                                              aft=data["aft"], names=names))
+    points = wing.station(1, 0.8)["points"]
+    measured = wing.skin.distance(points)
+    # every point of a trimmed offset is 0.8 mm from the skin
+    assert np.abs(measured["distance"] - 0.8).max() < 1e-6
+    # and against a search of the skin round each foot that does not start from the cloud
+    surface = wing.patch.surface
+    off = np.flatnonzero(np.abs(offset.OuterSkin.distance(wing.skin, points)["distance"] - 0.8) > 1e-6)
+    assert len(off) > 20
+    bounds = ((0.0, surface.M - 1.0), (-0.5, surface.K - 1.0))
+    rows = np.arange(0.0, surface.M, 0.25)
+    for n in off[::4]:
+        sigma = measured["params"][n, 1] + np.linspace(-0.3, 0.3, 61)
+        grid = np.array([surface.sample(s, rows) for s in sigma])
+        k, i = np.unravel_index(np.linalg.norm(grid - points[n], axis=2).argmin(), grid.shape[:2])
+        found = offset._station_foot(wing.skin._wing_eval, points[n:n + 1], rows[i:i + 1], sigma[k:k + 1], bounds)[2]
+        assert abs(found[0] - abs(measured["distance"][n])) < 1e-9
+
+
 def test_a_constant_section_is_offset_as_in_2d_at_any_plane():
     wing = wing_of(straight((0.0, 30.0, 70.0, 100.0)))
     body = wing.offset(1.5)

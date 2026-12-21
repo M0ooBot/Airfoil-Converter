@@ -65,6 +65,120 @@ class RowSkin(offset.OuterSkin):
         self.cloud, self.labels = np.vstack(clouds), np.vstack(labels)
         self.tree = cKDTree(self.cloud)
 
+    # Rescans for nearer feet that the cloud's seeds missed, from every local minimum of the distance with a rise
+    # between it and the foot found: along the section through the foot, along its row within SPAN_REACH stations
+    # (SPAN_STEP of a station apart), and along a blunt strip within BAND_MM of the span (BAND_STEP_MM apart).
+    RESCAN_CHUNK = 100
+    BAND_MM, BAND_STEP_MM, SPAN_REACH, SPAN_STEP = 1.0, 0.1, 4.0, 0.125
+    RESCAN_SEEDS = 4
+    TE_ROWS = 6
+
+    def distance(self, points, **options):
+        """OuterSkin.distance, then searched again from every other place that could hold a nearer foot.
+
+        The cloud's samples stand up to about 0.3 mm apart, so where the distance has two minima a few rows apart
+        (round a nose about as round as the offset, or at a trailing edge) the seeds can all fall in the wrong one."""
+        points = np.atleast_2d(np.asarray(points, float))
+        out = super().distance(points, **options)
+        for lo in range(0, len(points), self.RESCAN_CHUNK):
+            self._rescan(points[lo:lo + self.RESCAN_CHUNK], {k: v[lo:lo + self.RESCAN_CHUNK] for k, v in out.items()})
+        return out
+
+    def _rescan(self, points, out):
+        surface = self.wing.surface
+        M = surface.M
+        bounds = ((0.0, M - 1.0), (self.root_sigma, self.seam_sigma))
+        best = np.abs(out["distance"])
+        t1, s1 = out["params"][:, 0].copy(), out["params"][:, 1].copy()
+        on_strip = out["patch"] == self.WING_STRIP
+        t1[on_strip] = np.where(t1[on_strip] < 0.5, 0.0, M - 1.0)          # a strip foot's lam, as a row
+        seeds = []
+        # along the section through the foot: every local minimum beyond a rise from the foot, near enough that a
+        # foot of its own within BAND_MM of the span could be nearer than the one found
+        foot_row = np.clip(np.round(t1), 0, M - 1).astype(int)
+        level = np.linalg.norm(surface.rows_at(s1)[0] - points[:, None], axis=2)      # (n, M)
+        low = (level <= np.pad(level, ((0, 0), (1, 0)), constant_values=np.inf)[:, :-1]) & (
+            level <= np.pad(level, ((0, 0), (0, 1)), constant_values=np.inf)[:, 1:])
+        n, i = np.nonzero(low & self._beyond_ridge(level, foot_row) & (level < best[:, None] + 3 * self.BAND_MM))
+        order = np.lexsort((level[n, i], n))
+        n, i = n[order], i[order]
+        keep = np.arange(len(n)) - np.searchsorted(n, n) < self.RESCAN_SEEDS
+        seeds.append((n[keep], i[keep].astype(float), s1[n[keep]]))
+        # along the span through its row
+        span = np.clip(s1[:, None] + np.arange(-self.SPAN_REACH, self.SPAN_REACH + 1e-9, self.SPAN_STEP),
+                       self.root_sigma, self.seam_sigma)
+        along = surface._rows_near(span.ravel(), np.repeat(foot_row, span.shape[1])[:, None])[0][:, 0]
+        along = along.reshape(len(points), -1, 3)
+        gap = np.linalg.norm(along - points[:, None], axis=2)
+        step = np.linalg.norm(np.diff(along, axis=1), axis=2)
+        margin = 0.5 * np.maximum(np.pad(step, ((0, 0), (1, 0))), np.pad(step, ((0, 0), (0, 1))))
+        low = (gap <= np.pad(gap, ((0, 0), (1, 0)), constant_values=np.inf)[:, :-1]) & (
+            gap <= np.pad(gap, ((0, 0), (0, 1)), constant_values=np.inf)[:, 1:])
+        n, j = np.nonzero(low & (gap < best[:, None] + margin) & (np.abs(span - s1[:, None]) > 2 * self.SPAN_STEP))
+        centre = np.abs(span - s1[:, None]).argmin(axis=1)
+        apart = np.array([self._ridge(gap[a], b, centre[a]) for a, b in zip(n, j)], bool)
+        n, j = n[apart], j[apart]
+        seeds.append((n, t1[n], span[n, j]))
+        n = np.concatenate([s[0] for s in seeds])
+        if len(n):
+            a, b, dist, foot = offset._station_foot(self._wing_eval, points[n], np.concatenate([s[1] for s in seeds]),
+                                                    np.concatenate([s[2] for s in seeds]), bounds)
+            self._keep(points, out, best, n, dist, foot, a, b, None)
+        if self.blunt:                                   # the strip, where it comes nearer near the foot's span
+            n = np.flatnonzero((t1 < self.TE_ROWS) | (t1 > M - 1 - self.TE_ROWS))
+            gaps = np.linalg.norm(np.diff(surface.points[:, self.wing.nose_at], axis=0), axis=1)
+            offsets = np.arange(-self.BAND_MM, self.BAND_MM + 1e-9, self.BAND_STEP_MM)
+            per_mm = 1.0 / gaps[np.clip(np.floor(s1[n]).astype(int), 0, len(gaps) - 1)]
+            span = np.clip(s1[n, None] + offsets * per_mm[:, None], self.root_sigma, self.seam_sigma)
+            ends = surface.rows_at(span.ravel(), which=[0, M - 1])[0].reshape(*span.shape, 2, 3)
+            edge = ends[:, :, 1] - ends[:, :, 0]
+            lam = np.clip(((points[n, None] - ends[:, :, 0]) * edge).sum(2) / np.maximum((edge * edge).sum(2), 1e-300),
+                          0, 1)
+            gap = np.linalg.norm(ends[:, :, 0] + lam[..., None] * edge - points[n, None], axis=2)
+            k = gap.argmin(axis=1)
+            nearer = gap.min(axis=1) < best[n] + self.BAND_STEP_MM ** 2 / np.maximum(best[n], 1e-3)
+            n, lam, at = n[nearer], lam[nearer, k[nearer]], span[nearer, k[nearer]]
+            if len(n):
+                a, b, dist, foot = offset._station_foot(self._wing_strip, points[n], lam, at, ((0.0, 1.0), bounds[1]))
+                self._keep(points, out, best, n, dist, foot, a, b, self.WING_STRIP)
+
+    @staticmethod
+    def _beyond_ridge(gap, foot):
+        """Which samples of each row of gap (n, M) have the distance rise somewhere between them and the foot's."""
+        out = np.zeros(gap.shape, bool)
+        index = np.arange(gap.shape[1])
+        for flip in (False, True):
+            g, f = (gap[:, ::-1], gap.shape[1] - 1 - foot) if flip else (gap, foot)
+            past = np.where(index >= f[:, None], g, -np.inf)
+            highest = np.maximum.accumulate(past, axis=1)
+            beyond = (index > f[:, None] + 1) & (g < np.pad(highest[:, :-1], ((0, 0), (1, 0)), constant_values=-np.inf)
+                                                 - 1e-9)
+            out |= beyond[:, ::-1] if flip else beyond
+        return out
+
+    @staticmethod
+    def _ridge(gap, at, foot):
+        """Whether the distance rises between a sample and the foot's: only then can it lead to another foot."""
+        lo, hi = sorted((int(at), int(foot)))
+        return hi - lo > 1 and gap[lo + 1:hi].max() > max(gap[at], gap[foot]) + 1e-9
+
+    def _keep(self, points, out, best, n, dist, foot, a, b, strip):
+        """Take each search's foot where it is nearer than the best so far, with its sign."""
+        for m in np.flatnonzero(dist < best[n]):
+            k = n[m]
+            if dist[m] >= best[k]:                       # a point may have several searches
+                continue
+            best[k] = dist[m]
+            if strip is None:
+                normal = self.wing.frame([a[m]], [b[m]])["N"][0]
+                inside = (points[k] - foot[m]) @ normal >= 0
+                out["patch"][k] = self.WING_UPPER if a[m] <= self.wing.nose_at else self.WING_LOWER
+            else:
+                inside = (points[k] - foot[m]) @ self.cap.chord <= 0
+                out["patch"][k] = strip
+            out["distance"][k] = dist[m] if inside else -dist[m]
+            out["foot"][k], out["params"][k] = foot[m], (a[m], b[m])
+
     def wall(self, points):
         """distance() in pieces that keep its memory down."""
         return np.concatenate([self.distance(points[i:i + DISTANCE_CHUNK])["distance"]
