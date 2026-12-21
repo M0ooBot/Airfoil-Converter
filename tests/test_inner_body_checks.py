@@ -1,5 +1,7 @@
-"""The inner-body checkers of design/inner-bodies/spike: sound bodies pass, damaged or misplaced ones fail. Each limit has
-a body or an input that only it stops.
+"""The checkers of built inner bodies: sound bodies pass, damaged or misplaced ones fail. Each limit has a body or an input
+that only it stops. What reads and judges a solid is tried on both STEP checkers: S3F's in design/inner-bodies/spike, kept
+as the record, and airfoil_converter.tip.step_check, made from it for any wing. How the latter reads its bundles is tested
+in test_tip_inner_bundle.py.
 
 The bodies are capsules: a cylinder along -x with its flat root at x = 0 and a round end, three faces like the real ones,
 inside an outer capsule, so every wall and gap is known exactly.
@@ -22,11 +24,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "design" / "inner-b
 import check_gap  # noqa: E402
 import check_step  # noqa: E402
 
+from airfoil_converter.tip import step_check  # noqa: E402
+
+CHECKERS = {"spike": check_step, "general": step_check}
+
 OUTER, LENGTH = 10.0, 30.0
 
 
 class Capsule:
     """The outer skin, and heights along the axis."""
+
+    outboard = np.array([-1.0, 0.0, 0.0])
 
     def height(self, points):
         return -np.asarray(points, float)[:, 0]
@@ -73,8 +81,14 @@ def planned(d, name="body", **changes):
     return SimpleNamespace(**{**plan, **changes})
 
 
+@pytest.fixture(params=CHECKERS)
+def checker(request, monkeypatch):
+    """Runs a test on each STEP checker in turn: check_step is the one under test."""
+    monkeypatch.setitem(globals(), "check_step", CHECKERS[request.param])
+
+
 @pytest.fixture
-def occ(monkeypatch):
+def occ(checker, monkeypatch):
     pytest.importorskip("OCP")
     monkeypatch.setattr(check_step, "CELLS_MM", {"wing": 2.0, "winglet": 2.0, "edge": 2.0, "cap": 1.5, "crest": 0.7})
 
@@ -224,7 +238,7 @@ def test_a_tolerance_that_could_hide_a_slit_fails(occ, kind):
     assert body.record["valid"] and body.failures == [f"an {kind} has a tolerance of 3e-05 mm, over 1e-05"]
 
 
-def test_the_skin_is_sampled_as_finely_as_the_readme_says():
+def test_the_skin_is_sampled_as_finely_as_the_readme_says(checker):
     pytest.importorskip("OCP")
 
     class Wing(Capsule):
@@ -287,12 +301,37 @@ def test_a_face_too_many_fails(occ):
 def test_a_root_off_the_centreline_fails(occ, by):
     # inside what the ends may miss
     body = check(moved(capsule(8.5), by, 0, 0), 1.5)
-    assert says(body, "0 of them the root at x = 0") and not says(body, "the ends miss")
+    assert says(body, "0 of them the root") and not says(body, "the ends miss")
 
 
 def test_a_root_end_short_of_the_centreline_fails(occ):
     body = check(moved(capsule(8.5, length=LENGTH - 0.1), -0.1, 0, 0), 1.5)
-    assert says(body, "the ends miss their plan: top +0.000 mm, root x -0.100 mm")
+    assert says(body, "the ends miss their plan: top +0.000 mm, root") and says(body, " -0.100 mm")
+
+
+def test_the_root_is_square_to_the_wings_own_span():
+    """The general checker's wings may run along any axis: this one along +y."""
+    pytest.importorskip("OCP")
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform
+    from OCP.gp import gp_Ax1, gp_Dir, gp_Pnt, gp_Trsf
+
+    turn = gp_Trsf()
+    turn.SetRotation(gp_Ax1(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1)), -math.pi / 2)            # -x to +y
+    roots = [face for face in step_check.parts(BRepBuilderAPI_Transform(capsule(8.5), turn, True).Shape(), "face")
+             if step_check.is_root(face, np.array([0.0, 1.0, 0.0]))]
+    assert len(roots) == 1 and not step_check.is_root(roots[0])
+
+
+def test_wall_a_rounded_nose_took_off_is_allowed_there_alone(checker):
+    if check_step is not step_check:
+        pytest.skip("the spike has no rounded noses")
+    pytest.importorskip("OCP")
+    # 0.02 mm too much wall all over, allowed within 1 mm of the planned edge along the top of the cylinder
+    band = check(capsule(8.48), 1.5, rounded=(1.0, 0.02))
+    assert says(band, "wall over the depth below the cap")
+    assert not says(check(capsule(8.48), 1.5, rounded=(100.0, 0.02)), "wall")
+    assert says(check(capsule(8.48), 1.5, rounded=(100.0, 0.01)), "wall over the depth")
+    assert np.array_equal(band.rounded(np.array([[-10.0, 0, 8.48], [-10.0, 0, -8.48]])), [0.02, 0.0])
 
 
 def test_the_wall_limit_holds_both_ways(occ):
@@ -508,6 +547,8 @@ def wafer_cap():
 class Around:
     """Whatever lies round a wafer: heights along -x, and a wall 0.1 mm over the depth."""
 
+    outboard = np.array([-1.0, 0.0, 0.0])
+
     def height(self, points):
         return -np.asarray(points, float)[:, 0]
 
@@ -518,8 +559,8 @@ class Around:
         return np.full(len(points), 1.1), np.full(len(points), "wing", dtype=object)
 
 
-@pytest.fixture(scope="module")
-def cap_of_wafer():
+@pytest.fixture
+def cap_of_wafer(checker):
     return wafer_cap()
 
 
