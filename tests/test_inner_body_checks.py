@@ -238,6 +238,12 @@ def test_the_skin_is_sampled_as_finely_as_the_readme_says():
     assert set(told) == {"2.5", "1.5", "0.5", "0.2", "0.1"}
     for cell, furthest in (("2.5", 3.1), ("1.5", 1.8), ("0.5", 0.7), ("0.2", 0.25), ("0.1", 0.12)):
         assert told[cell] <= furthest, (cell, told[cell])
+    # the skin within 0.9 mm of the planned edge line (along the top of the cylinder) has a sample within 0.7 mm
+    from scipy.spatial import cKDTree
+
+    turn = np.pi / 2 + np.linspace(-0.9, 0.9, 19) / 8.5
+    band = np.array([[-x, 8.5 * math.cos(t), 8.5 * math.sin(t)] for x in np.arange(1, 29, 0.1) for t in turn])
+    assert cKDTree(body.points).query(band)[0].max() <= 0.7
 
 
 def test_two_solids_fail(occ):
