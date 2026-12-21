@@ -12,7 +12,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .offset import Plane
+from .offset import Plane, _segment_crossings
 
 FORMAT = "wing-outer-sections"
 VERSION = 1
@@ -74,10 +74,14 @@ def parse_outer_sections(data):
     inner_side = np.cross(aft, up)
     planes = tuple(_plane(name, loop, nose, inner_side if k == 0 else None)
                    for k, (name, loop) in enumerate(zip(names, points)))
+    if planes[0].a @ aft <= 0:
+        raise OuterFileError(f"The axes do not match the sections: aft points forward along {names[0]}")
     off = np.abs(points[0] @ outboard).max()
     if off > PLANAR_MM:
         raise OuterFileError(f"The first section, {names[0]}, stands up to {off:.3g} mm off the centre plane")
     _in_order(names, points, planes)
+    if tip is not None and (planes[-1].origin - tip) @ planes[-1].n <= PLANAR_MM:
+        raise OuterFileError(f"tip_point does not lie beyond the last section, {names[-1]}")
     return OuterSections(document["name"], document["source"], sha256(data).hexdigest(), outboard, up, aft, nose,
                          names, kinds, points, planes, tip)
 
@@ -157,7 +161,25 @@ def _plane(name, loop, nose, root_normal):
         raise OuterFileError(f"Section {name} does not run from its upper trailing edge to the nose to the lower one")
     a = 0.5 * (loop[0] + loop[-1]) - loop[nose]
     a = a - (a @ normal) * normal
-    return Plane(loop[nose], a, np.cross(normal, a))
+    plane = Plane(loop[nose], a, np.cross(normal, a))
+    outline = plane.to_2d(loop)
+    along = outline[:, 0]
+    if along.argmin() != nose:
+        raise OuterFileError(f"In section {name}, point {nose} (nose_index) is not the most forward point: "
+                             f"point {along.argmin()} is")
+    back = np.flatnonzero(np.r_[np.diff(along[:nose + 1]) >= 0, np.diff(along[nose:]) <= 0])
+    if len(back):
+        at = back[0] + (1 if back[0] < nose else 0)
+        raise OuterFileError(f"Section {name} does not run from its upper trailing edge to the nose to the lower one: "
+                             f"point {at} turns back along the chord")
+    closed = np.vstack([outline, outline[:1]])
+    crossings = [(i, j) for i, j, _, _ in _segment_crossings(closed, closed, same=True)
+                 if (i, j) != (0, len(loop) - 1) and not (np.array_equal(loop[0], loop[-1]) and j >= len(loop) - 2
+                                                          and i == 0)]
+    if crossings:
+        raise OuterFileError(f"Section {name} crosses itself (between points {crossings[0][0]} and "
+                             f"{crossings[0][1]})")
+    return plane
 
 
 def _in_order(names, points, planes):

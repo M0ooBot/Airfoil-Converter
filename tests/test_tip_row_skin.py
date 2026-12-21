@@ -110,6 +110,31 @@ def swap_points(n):
     return lambda document: document["sections"][n]["points"].reverse()
 
 
+def roll(n, by):
+    return lambda document: document["sections"][n].update(points=np.roll(document["sections"][n]["points"], by, axis=0).tolist())
+
+
+def swap_two(n, i):
+    def apply(document):
+        points = document["sections"][n]["points"]
+        points[i], points[i + 1] = points[i + 1], points[i]
+    return apply
+
+
+def figure_eight(document):
+    """Upper and lower change places over the aft 25 points of s01."""
+    points = np.array(document["sections"][1]["points"])
+    upper, lower = np.arange(25), len(points) - 1 - np.arange(25)
+    up = points[:, 1].copy()
+    points[upper, 1], points[lower, 1] = up[lower], up[upper]
+    document["sections"][1]["points"] = points.tolist()
+
+
+def flip_up_and_aft(document):
+    for key in ("up", "aft"):
+        document["axes"][key] = [-v for v in document["axes"][key]]
+
+
 def lean_back(document):
     """Turn the last section about an upright line through its middle until it cuts the one before."""
     points = np.array(document["sections"][2]["points"])
@@ -147,6 +172,13 @@ def lean_back(document):
     (swap_points(0), "s00 does not run from its upper trailing edge"),
     (swap_points(1), "s01 repeats s00 or does not stand outboard"),
     (lean_back, "Sections s01 and s02 cross"),
+    (change(["nose_index"], HALF - 10), "In section s00, point 70 \\(nose_index\\) is not the most forward point: point 80"),
+    (change(["nose_index"], HALF + 25), "In section s00, point 105 \\(nose_index\\) is not the most forward"),
+    (swap_two(1, 30), "s01 does not run from its upper trailing edge to the nose to the lower one: point 31 turns back"),
+    (figure_eight, "Section s01 crosses itself"),
+    (flip_up_and_aft, "The axes do not match the sections: aft points forward along s00"),
+    (change(["tip_point"], [-5.0, 0.0, -50.0]), "tip_point does not lie beyond the last section, s02"),
+    (change(["tip_point"], [-20.0, 0.0, -50.0]), "tip_point does not lie beyond the last section, s02"),
     (change(["tip_point"], [1.0, 2.0]), "tip_point must be one point"),
     (change(["tip_point"], [1.0, 2.0, math.nan]), "tip_point holds a number that is not finite"),
 ])
@@ -157,8 +189,16 @@ def test_a_bad_file_is_refused_naming_the_section(spoil, message):
         read(bad)
 
 
+@pytest.mark.parametrize("by", [1, 5, -3])
+def test_points_moved_round_a_blunt_section_are_refused(by):
+    bad = document(straight((0.0, 10.0, 20.0), strip=1.0))
+    roll(1, by)(bad)
+    with pytest.raises(outer_file.OuterFileError, match=f"In section s01, point 80 .* point {80 + by}"):
+        read(bad)
+
+
 def test_sections_whose_planes_meet_outside_them_do_not_cross():
-    good = copy.deepcopy(GOOD)
+    good = copy.deepcopy({**GOOD, "tip_point": None})
     shift(2, 40.0 * OUTBOARD)(good)
     lean_back(good)                                 # the same turn as the crossing case, clear of the section before
     assert len(read(good).planes) == 3

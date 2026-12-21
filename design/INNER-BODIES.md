@@ -92,7 +92,10 @@ committed in both repos as a test fixture (byte-identical).
 - A blunt trailing edge is the gap between the first and last point; a sharp one repeats the point exactly.
 - `tip_point` is where the outer cap closes, if it closes on a point.
 - Full double precision, no rounding. The reader refuses an unknown version, non-finite numbers, crossing or repeated
-  sections, and uneven point counts, naming the section.
+  sections, and uneven point counts, naming the section. It also refuses, naming the section: a nose_index that is not
+  the section's most forward point, points that do not run upper trailing edge, nose, lower trailing edge (each half
+  moving steadily along the chord), a section that crosses itself, axes that are not right-handed (outboard = up x aft)
+  or whose aft runs forward along the first section, and a tip_point that does not lie beyond the last section.
 
 ### Step 1. One skin model for every wing (Converter, `tip/offset.py`)
 
