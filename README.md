@@ -717,7 +717,7 @@ python -m airfoil_converter.swboundary C:\work\wing\tip-bundle --inner C:\work\w
 ```
 
 Both bundles are validated first; the inner one must name the outer one's
-manifest in its `offset-report.json` and record no refusal, and an inner
+manifest in its `offset-report.json` and record no refusal, and such an inner
 bundle given alone is refused. The outer Boundary is built as above, then the
 inner curves, tip point and Boundary go into the same part with no merge, and
 the part must hold exactly two fault-free solids. One STEP holds both. If
@@ -732,55 +732,74 @@ otherwise nothing is exported.
 and leave `tip_point` alone once the Boundary exists. SolidWorks can spend
 minutes re-solving the curves.
 
+A bundle of a set of inner bodies (below) is built on its own, in a new part, by the same command without `--inner`.
+Given the set's folder instead, the one with `inner-bodies.json` in it, the command builds every body in its own new
+part and its own folder under `--out`. One that fails does not stop the others: it exits with 3 and
+`inner-bodies-receipt.json` says which were built. It opens and changes no existing part.
+
 ### Inner offset
 
-`build_tip` can also write the inner body of a shell: give it
-`"offset": {"inward_mm": 1.2}` and a `folder`; the inner bundle goes beside it,
-in the same folder name with `-inner` appended, or in `offset.folder`. The two
-folders must be apart: neither may be the other or lie inside it. From Python,
-`tip.build.build_tip_offset(...)` returns the outer bundle, byte for byte what
-`build_tip` writes, the inner one, and the reason when the offset is refused.
+An inner body is the wing offset inward by the true 3D distance and ended in its own round cap, which closes inside the
+offset at half chord. [design/INNER-BODIES.md](design/INNER-BODIES.md) has the rules and what SolidWorks built. There are
+two ways to make one.
 
-Every section of the outer bundle, wing and cap alike, is offset as the Wing
-tab offsets a rib: each point of the skin is moved the offset along its
-normal, in 3D, the move is slid along the span until it lands in the
-section's plane, and the offset is trimmed where it crosses itself or the
-other skin. The skin is modelled as SolidWorks draws it on the wing (its
-sections and a guide through every point of them) and from the cap law on the
-cap. Where the nose is tighter than the offset the inner section comes to a
-crease. Cap sections thinner than twice the offset have no inner section; the
-inner body closes on its own tip point, the last point along the span still
-the offset clear of the skin. Over its last millimetre its guides follow the
-closing body's own sections on to within 0.012 mm of that point, each keeping
-its chord position relative to the tip, so they close on it smoothly. Each
-section is written from its own offset points in two halves cut at the offset
-of the outer section's nose (or, where a crease has swallowed that, at the
-crease where the upper and lower offsets meet), with a point at every guide's
-chord fraction; a section is added between two whose blend strays more than
-0.005 mm from the wall, thick or thin.
+**Beside the outer body.** Give `build_tip` `"offset": {"inward_mm": 1.2}` and a `folder`. The inner bundle goes in the
+same folder name with `-inner` appended, or in `offset.folder`. The two folders must be apart: neither may be the other
+or lie inside it. Everything in it is named `inner_...`, so `swboundary --inner` can build it in the outer body's part.
+From Python, `tip.build.build_tip_offset(...)` returns the outer bundle, byte for byte what `build_tip` writes, the inner
+one, and the reason when the offset is refused.
 
-A blunt trailing edge stays blunt for small offsets. The inner strip is built
-when it is at least 0.6 % of the inner attachment chord, the narrowest
-SolidWorks has built; a narrower one is refused with the smallest offset that
-closes the edge to a point, solved in 3D.
+**A set of depths, each in its own part.** `"inward_mm"` can be a list: `{"inward_mm": [1.5, 1.65], "pairs": [[1.5,
+1.65]]}`. The folder then holds:
 
-The inner bundle names everything `inner_...` (`inner_tip_point`,
-`inner_tip_boundary`) so it can be built in the same part as the outer one.
-Its `offset-report.json` lists every section and how it was cut, every crease
-with its side and turn angle, the dropped sections, the inner tip, the tip's
-tangent pairs and the wall: on the natural cubics through every written curve,
-between the sections, and from the outer skin inward, with the outer bundle's
-manifest hash and the NumPy and SciPy that built it. The offset is refused when
-the inner body would touch or cross the outer skin, when a drawn curve strays
-more than 0.005 mm off the wall (thicker is allowed next to a corner the
-trimming left), when a gated tangent pair at the inner tip is more than
-0.1° off opposite, when a guide turns between segments in its last
-millimetre by more than the larger of 10° and the outer guides' own largest
-turn there, when two guides
-share a row, when its curves fail the written-curve checks, or when a wing
-section has nothing left inside the offset. A refused offset writes no inner
-bundle, removes an inner bundle an earlier build left in its folder, and says
-that the outer bundle was published.
+- `inner-bodies.json`, the parent manifest: the depths, their pairs, each bundle's hash, notes and flags, and the depths
+  that were refused, with the reason and the deepest depth that works;
+- `outer-sections.json`, the wing the bodies were offset from, and its hash is in the manifest;
+- a bundle per depth, `in150` for 1.5 mm, with every name in it starting `in150_`.
+
+More options go in `offset` for either way:
+
+| Option | Meaning |
+| --- | --- |
+| `pairs` | Depths that nest, a list of two each. A pair shares its cap's start, and the deeper cap is shortened to keep the clearance. For a list of depths only. |
+| `top_seam` | No cap starts below this place. |
+| `starts` | Depth to a pinned place for its cap's start: `{"1.5": {"up": 80}}`. |
+| `reaches` | Depth to a pinned cap reach, mm. |
+| `nose_radius` | One radius, mm, for every inner nose tighter than it. Off by default. |
+
+A place is `{"up": mm}` or `{"outboard": mm}`, where the leading edge passes that coordinate, or a section's name in
+`outer-sections.json` (`wing_s004`). `tip.build.build_tip_offsets(...)` takes the same options in Python.
+
+A wing that comes as a `wing-outer-sections` file, as Wing Builder exports, needs no cap law. Make its set with
+
+```
+python -m airfoil_converter.tip.inner_bundle outer-sections.json --depth 1.5 1.65 --pair 1.5 1.65 --top-seam fin_s036 --out bodies
+```
+
+or `tip.inner_bundle.build_set(...)` in Python. `--start 1.5=up:80`, `--reach 1.5=9.7` and `--nose-radius 0.2` are the
+other options. It exits with 0 when every depth was made and every pair keeps its clearance, 3 when some were, and 1 when
+none was.
+
+Each bundle has two files a tip bundle has not: `offset-report.json`, with the wall on and between the written curves, the
+cap, the guides and the nose rounding, and `check-points.json`, points the finished body should pass through that no
+written curve was made from.
+
+A depth is refused when its wall would be more than 0.005 mm short, or over it below the cap, when no cap fits above the
+top seam, or when a check of its curves fails. A trailing edge that stays blunt at that depth is refused too, because
+SolidWorks has only been shown to build the cap on a sharp one; a deeper offset closes the edge. A refused depth writes no
+bundle, a bundle an earlier build left in its folder is removed, and the others and the outer bundle are still written.
+
+Flags to look at before building: `guide_row_ratio_not_built_before` (SolidWorks has built 0.60 and 0.65),
+`guide_rows_dropped`, `cap_misses_its_conditions` (a pinned start or reach), `creased_nose` (these build) and `notes`.
+
+Through SW-Agent, [design/inner-bodies/build-inner.cs](design/inner-bodies/build-inner.cs) builds one bundle in a new part;
+its only parameter is the bundle's folder. To check what SolidWorks built, from the STEP files (needs cadquery-ocp):
+
+```
+python -m airfoil_converter.tip.step_check bodies in150=in150.STEP in165=in165.STEP --out report.json
+```
+
+It reads the shape, the wall, the cap against the intended one and the gap of every pair, and says PASS or FAIL.
 
 ### Measured shapes
 

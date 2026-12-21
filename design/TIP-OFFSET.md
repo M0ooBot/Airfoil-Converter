@@ -1,5 +1,8 @@
 # Inward offset of a round-capped wing
 
+**Superseded for the inner tip (2026-12-21):** an inner body now ends in its own round cap, not in the offset of the outer
+cap. See [INNER-BODIES.md](INNER-BODIES.md). The rest is kept as the record.
+
 Status: ready for execution. Specified 2026-12-07 against the fork `M0ooBot/Airfoil-Converter` main at efaf020.
 
 ## Goal

@@ -79,7 +79,7 @@ The tip tools report an installation error if called without the dependencies.
 | Tool | Does |
 | --- | --- |
 | `plan_tip(law_source, settings)` | Validate the version 1 cap law source and settings, then return the cap schedule and guide fractions. Writes nothing. |
-| `build_tip(name, wing_stations, law_source, settings, folder=None, project=None, overwrite=False)` | Check the wing-to-cap seam and written geometry, then publish the curves, measurement inputs, Boundary plan, tip point, report and hash manifest inside the workspace. A supplied project is read for feature ownership. |
+| `build_tip(name, wing_stations, law_source, settings, folder=None, project=None, overwrite=False, offset=None)` | Check the wing-to-cap seam and written geometry, then publish the curves, measurement inputs, Boundary plan, tip point, report and hash manifest inside the workspace. A supplied project is read for feature ownership. `offset` also writes the inner body at one depth, or a set of them at several, with a refusal per depth. |
 
 Each input record can be a JSON object or a path in the workspace or a read
 root. Wing stations use the version 1 `wing-builder-law-stations` format and

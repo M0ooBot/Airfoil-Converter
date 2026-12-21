@@ -187,6 +187,27 @@ Least gap in the caps as drawn: 0.1495 (1.50 / 1.65) and 0.1496 (2.50 / 2.65). A
 - MCP `build_tip`'s `offset` takes a list of depths, optional pairs, top seam, pinned starts and nose radius. Same options
   in Python. An outer bundle built without offsets stays byte-identical.
 
+Built in `tip/inner_bundle.py` (the bundles, the parent manifest and the command), `tip/law_wing.py` (a law-built wing's
+outer sections, for `build_tip`), `tip/step_check.py` (the STEP checks for any set) and `inner-bodies/build-inner.cs` (the
+SolidWorks build of any bundle through SW-Agent). The README's "Inner offset" section says how to use them. How the step
+was read where it left room:
+
+- **Two kinds of inner bundle.** One old-style depth is named `inner_` and goes beside the outer body in its part. A list of
+  depths, even of one, is a set of `in150_` bundles, each built alone. Both end in the new cap.
+- **A blunt inner trailing edge** beside an outer body is now refused, as in a set. The old closed tip took one; SolidWorks
+  never built it, and rule 2 is for every wing. The old closed-tip code is gone.
+- **MCP** offsets the wing `build_tip` was given as law stations. A `wing-outer-sections` file, which is how S3F comes, goes
+  through Python or the command line.
+- **The outer file is copied** into the set, so the STEP checks need nothing else.
+- **A law-built wing's cap** is 23 or more rings of its law, closer toward the tip, at the profile parameters of the last
+  wing section's points. On the flared wing and Wing B they stand within 0.003 mm of the exporter's files.
+- **One change to step 2's checks.** Past the last section a round inner nose is now carried on in the model the checks read,
+  as a rounded one already was. Drawn from the 36 guide points alone it was up to 0.07 mm off, and a plain NACA 0014 wing
+  offset 1 mm was refused for it. No curve changes. A trailing edge as round as a nose is still drawn from the guides
+  alone, so a wing with one is refused; no real wing here has one.
+- **Check points** sit halfway between written sections, or at two planes where the sections lean more than 1 deg from each
+  other, and at heights between the cap's rows.
+
 ### Step 4. Wing Builder side
 
 - An exporter writing a `wing-outer-sections` file for any candidate: law-station wings (Wing B, flared) and flying-wing candidates
