@@ -31,12 +31,15 @@ one point is then kept in each cell of CELLS_MM and put on the face itself. The 
 lies from a kept point. A defect narrower than that can go unseen unless it changes the faces. The pair check uses every
 kept point.
 
-How it reads the gap: from each point a search on every face of the other body, started at its nearest samples. A search
-that stops short reads the gap too LARGE, which could hide a contact, so the lowest readings and a random hundred are
-read again by OpenCascade and the pair fails if the search is more than SEARCH_MM above it. Readings that would put the
-gap over its limit below the caps are read again too, and OpenCascade's taken where it is less. Inside or outside is told by
-the face's normal where the nearest point is inside a face, and by a solid classifier where it is on an edge. Where
-the search lands on a part of the surface that was cut away from the face, OpenCascade's distance is used instead.
+How it reads a distance to a body (the pair gap, the check points, how far apart the cap's skins are): from each point a
+Newton search for the nearest point on each face, started on every part of the face's mesh within START_MM of the mesh's
+own nearest. The mesh lies within MESH_MM of the face, so the part holding the true nearest point is among them, and the
+search refines it on the face to well under 1e-4 mm. A search can only read too large, which could lift a gap that is
+too small into the allowed band. So in each pair the 100 lowest readings, the 100 highest and 300 at random are read
+again by OpenCascade (a sixth of a second each, too slow for every point), and the pair fails if the two differ by more
+than SEARCH_MM anywhere; no reading is replaced. Inside or outside is told by the face's normal where the nearest point
+is inside a face, and by a solid classifier where it is on an edge. Where the search lands on a part of the surface that
+was cut away from the face, OpenCascade's distance is used instead.
 """
 
 from __future__ import annotations
@@ -51,6 +54,10 @@ from types import SimpleNamespace
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[2]
+SOURCES = ("design/inner-bodies/spike/spike.json", "design/inner-bodies/spike/check_step.py",
+           "design/inner-bodies/spike/build_spike.py", "src/airfoil_converter/tip/inner.py",
+           "src/airfoil_converter/tip/offset.py")       # what the checks and the intended cap are made from
 sys.path.insert(0, str(HERE))
 
 import build_spike  # noqa: E402
@@ -62,7 +69,7 @@ CAP_GAP_MM = 0.001
 # The last CREST_HEIGHT_MM under the tip, where no section holds the skin, needs up to 0.0094 on the real bodies
 # (in150b); CREST_SHAPE_MM is about three times that.
 SHAPE_MM, CREST_SHAPE_MM, CREST_HEIGHT_MM = 0.020, 0.030, 2.0
-# The real bodies keep 0.95 of the intended thickness where it is 0.02 or more. Under that the skins meet at their
+# The real bodies keep 0.89 (in140) or more of the intended thickness where it is 0.02 or more. Under that the skins meet at their
 # shared edges, and samples there read 0 apart.
 THIN_FRACTION, THIN_FROM_MM = 0.5, 0.02
 TOLERANCE_MM = 1e-5           # the real STEPs read at most 5.2e-7 (in140)
@@ -73,6 +80,7 @@ CREST_MM = 1.0                # the crest region: the cap's last millimetre of h
 EDGE_BAND_MM = 1.0            # this close to the nose or tail line the "edge" cells apply
 CELLS_MM = {"wing": 2.5, "winglet": 1.5, "edge": 0.5, "cap": 0.2, "crest": 0.1}
 MESH_MM, MESH_RAD = 0.02, 0.1
+START_MM, SPLIT_MM = 3 * MESH_MM, 1.0     # where searches start (see above); mesh triangles split to this for finding it
 
 
 # ---------------------------------------------------------------- the solid
@@ -132,6 +140,32 @@ def is_flat(face):
     return BRepAdaptor_Surface(face).GetType() == GeomAbs_Plane
 
 
+def closest_on_triangles(p, tri):
+    """The nearest point of each triangle tri[i] (N, 3, 3) to p[i], and its barycentric weights (Ericson's regions)."""
+    a, b, c = tri[:, 0], tri[:, 1], tri[:, 2]
+    dot = lambda x, y: (x * y).sum(axis=1)  # noqa: E731
+    ab, ac = b - a, c - a
+    d1, d2 = dot(ab, p - a), dot(ac, p - a)
+    d3, d4 = dot(ab, p - b), dot(ac, p - b)
+    d5, d6 = dot(ab, p - c), dot(ac, p - c)
+    va, vb, vc = d3 * d6 - d5 * d4, d5 * d2 - d1 * d6, d1 * d4 - d3 * d2
+    safe = lambda x: np.where(np.abs(x) > 1e-300, x, 1e-300)  # noqa: E731
+    on_ab, on_ac = d1 / safe(d1 - d3), d2 / safe(d2 - d6)
+    on_bc = (d4 - d3) / safe((d4 - d3) + (d5 - d6))
+    total = safe(va + vb + vc)
+    v, w = vb / total, vc / total
+    zero, one = np.zeros_like(d1), np.ones_like(d1)
+    weights = np.select(
+        [((d1 <= 0) & (d2 <= 0))[:, None], ((d3 >= 0) & (d4 <= d3))[:, None], ((vc <= 0) & (d1 >= 0) & (d3 <= 0))[:, None],
+         ((d6 >= 0) & (d5 <= d6))[:, None], ((vb <= 0) & (d2 >= 0) & (d6 <= 0))[:, None],
+         ((va <= 0) & (d4 - d3 >= 0) & (d5 - d6 >= 0))[:, None]],
+        [np.column_stack([one, zero, zero]), np.column_stack([zero, one, zero]), np.column_stack([1 - on_ab, on_ab, zero]),
+         np.column_stack([zero, zero, one]), np.column_stack([1 - on_ac, zero, on_ac]),
+         np.column_stack([zero, 1 - on_bc, on_bc])],
+        np.column_stack([1 - v - w, v, w]))
+    return (weights[:, :, None] * tri).sum(axis=1), weights
+
+
 class Face:
     """One skin face: samples all over it (uv, and near where they lie), and the search for the nearest point on it."""
 
@@ -150,11 +184,13 @@ class Face:
         self.bounds = BRepTools.UVBounds_s(face)
         self.out = -1.0 if face.Orientation() == TopAbs_REVERSED else 1.0
         BRepMesh_IncrementalMesh(face, MESH_MM, False, MESH_RAD, True)
-        mesh = BRep_Tool.Triangulation_s(face, TopLoc_Location())
+        place = TopLoc_Location()
+        mesh = BRep_Tool.Triangulation_s(face, place)
         if mesh is None or not mesh.HasUVNodes():
             raise ValueError("A face could not be triangulated")
-        count = range(1, mesh.NbNodes() + 1)
-        nodes = np.array([(q.X(), q.Y(), q.Z(), p.X(), p.Y()) for q, p in ((mesh.Node(i), mesh.UVNode(i)) for i in count)])
+        count, move = range(1, mesh.NbNodes() + 1), place.Transformation()          # a moved face's mesh is not moved
+        nodes = np.array([(q.X(), q.Y(), q.Z(), p.X(), p.Y())
+                          for q, p in ((mesh.Node(i).Transformed(move), mesh.UVNode(i)) for i in count)])
         corners = np.array([mesh.Triangle(i).Get() for i in range(1, mesh.NbTriangles() + 1)]) - 1
         samples, todo = [nodes], nodes[corners]                      # (T, 3, xyzuv)
         while len(todo):
@@ -170,6 +206,48 @@ class Face:
         samples = np.vstack(samples)
         self.near, self.uv = samples[:, :3], samples[:, 3:]
         self.tree = cKDTree(self.near)
+        # the mesh, split until no side is longer than SPLIT_MM, to find where to start the search for a nearest point
+        done, todo = [], nodes[corners]
+        while len(todo):
+            sides = np.stack([np.linalg.norm(todo[:, a, :3] - todo[:, b, :3], axis=1) for a, b in ((0, 1), (1, 2), (2, 0))])
+            long = sides.max(axis=0) > SPLIT_MM
+            done.append(todo[~long])
+            turn = (sides.argmax(axis=0)[long][:, None] + np.arange(3)) % 3
+            a, b, c = np.moveaxis(todo[long][np.arange(int(long.sum()))[:, None], turn], 1, 0)
+            half = 0.5 * (a + b)
+            todo = np.concatenate([np.stack([a, half, c], 1), np.stack([half, b, c], 1)])
+        self.mesh = np.concatenate(done)                                         # (T, 3, xyzuv)
+        centres = self.mesh[:, :, :3].mean(axis=1)
+        self.centres = cKDTree(centres)
+        self.reach = float(np.linalg.norm(self.mesh[:, :, :3] - centres[:, None], axis=2).max())
+
+    def starts(self, points):
+        """Where to start the search for each point's nearest point on the face: the nearest point of each part of the
+        mesh within START_MM of the mesh's own nearest, one to a MESH_MM cube. Returns the mesh's distance from each point,
+        and the starts as point rows and uv."""
+        import itertools
+
+        tri = self.mesh[:, :, :3]
+        _, near = self.centres.query(points, k=min(8, len(tri)))
+        near = near.reshape(len(points), -1)
+        rows = np.repeat(np.arange(len(points)), near.shape[1])
+        upper = np.full(len(points), np.inf)
+        np.minimum.at(upper, rows, np.linalg.norm(points[rows] - closest_on_triangles(points[rows], tri[near.ravel()])[0],
+                                                  axis=1))
+        # a part within D of a point has its centre within D + reach of it
+        found = self.centres.query_ball_point(points, upper + START_MM + self.reach)
+        counts = np.array([len(f) for f in found])
+        rows, parts = np.repeat(np.arange(len(points)), counts), np.fromiter(itertools.chain.from_iterable(found), int,
+                                                                              int(counts.sum()))
+        foot, weights = closest_on_triangles(points[rows], tri[parts])
+        dist = np.linalg.norm(points[rows] - foot, axis=1)
+        best = np.full(len(points), np.inf)
+        np.minimum.at(best, rows, dist)
+        keep = dist <= best[rows] + START_MM
+        rows, foot = rows[keep], foot[keep]
+        uv = (weights[keep][:, :, None] * self.mesh[parts[keep], :, 3:]).sum(axis=1)
+        first = np.unique(np.column_stack([rows, np.floor(foot / MESH_MM)]), axis=0, return_index=True)[1]
+        return best, rows[first], uv[first]
 
     def at(self, rows):
         points = (self.surface.Value(float(u), float(v)) for u, v in self.uv[rows])
@@ -298,28 +376,34 @@ class Body:
         region = np.where(h > 0, "cap", np.asarray(region, dtype=object))
         return np.where(h > self.planned.reach - CREST_MM, "crest", region)
 
+    def nearest(self, points, faces):
+        """Each point's nearest point on the faces numbered: its distance, whether the point is inside the body by that
+        face (None where the normal cannot say), and whether it was cut away from the face."""
+        points = np.asarray(points, float)
+        out, inside, cut = np.full(len(points), np.inf), np.full(len(points), None, dtype=object), np.zeros(len(points), bool)
+        if not len(points):
+            return out, inside, cut
+        found = [(n, *self.faces[n].starts(points)) for n in faces]
+        mesh = np.min([f[1] for f in found], axis=0)
+        for n, near, rows, uv in found:
+            use = near[rows] <= mesh[rows] + START_MM
+            for i, (u, v) in zip(rows[use].tolist(), uv[use]):
+                dist, side, gone = self.faces[n].foot(points[i], u, v)
+                if dist < out[i]:
+                    out[i], inside[i], cut[i] = dist, side, gone
+        return out, inside, cut
+
     def gap(self, points):
         """Each point's distance to this body's skin, positive when the point is inside the body."""
         from OCP.BRepClass3d import BRepClass3d_SolidClassifier
         from OCP.TopAbs import TopAbs_OUT
         from OCP.gp import gp_Pnt
 
-        out, inside = np.full(len(points), np.inf), np.zeros(len(points), dtype=object)
-        cut = np.zeros(len(points), bool)
-        near = [face.tree.query(points, k=min(4, len(face.near))) for face in self.faces]
-        for i, point in enumerate(points):
-            order = sorted(range(len(self.faces)), key=lambda n: near[n][0][i, 0])
-            for n in order:
-                # a sample stands within a cell of every place on its face
-                if near[n][0][i, 0] > out[i] + 2 * max(CELLS_MM.values()):
-                    continue
-                for seed in dict.fromkeys(near[n][1][i, [0, 1, -1]].tolist()):
-                    dist, side, gone = self.faces[n].foot(point, *self.faces[n].uv[seed])
-                    if dist < out[i]:
-                        out[i], inside[i], cut[i] = dist, side, gone
+        points = np.asarray(points, float)
+        out, inside, cut = self.nearest(points, range(len(self.faces)))
         if cut.any():
             # the surface goes on where the face does not: only the face counts
-            out[cut], inside[cut] = self.distance_by_opencascade(np.asarray(points)[cut], self.faces), None
+            out[cut], inside[cut] = self.distance_by_opencascade(points[cut], self.faces), None
         classifier = BRepClass3d_SolidClassifier(self.solids[0])
         for i in [i for i, side in enumerate(inside) if side is None]:
             classifier.Perform(gp_Pnt(*map(float, points[i])), 1e-7)
@@ -329,24 +413,18 @@ class Body:
     def apart(self, points, owner, skin):
         """Each point's distance to the faces of the other skin than its own face's, negative where it lies outside the
         body by them: there the two skins have crossed. owner is each point's face, skin each face's skin (-1 none)."""
-        out, sign = np.full(len(points), np.inf), np.ones(len(points))
-        cut = np.zeros(len(points), bool)
-        for n, face in enumerate(self.faces):
-            rows = np.flatnonzero((skin[n] >= 0) & (skin[owner] >= 0) & (skin[owner] != skin[n]))
-            if not len(rows):
+        out = np.full(len(points), np.inf)
+        for k in np.unique(skin[owner][skin[owner] >= 0]):
+            rows = np.flatnonzero(skin[owner] == k)
+            others = [n for n in range(len(self.faces)) if skin[n] >= 0 and skin[n] != k]
+            if not others:
                 continue
-            near = face.tree.query(points[rows], k=min(4, len(face.near)))[1]
-            for j, i in enumerate(rows):
-                for seed in dict.fromkeys(near[j, [0, 1, -1]].tolist()):
-                    dist, inside, gone = face.foot(points[i], *face.uv[seed])
-                    if dist < out[i]:
-                        out[i], sign[i], cut[i] = dist, -1.0 if inside is False else 1.0, gone
-        for k in np.unique(skin[owner[cut]]):
-            # nearest on the surface where it was cut away from the face: only the faces count
-            rows = np.flatnonzero(cut & (skin[owner] == k))
-            out[rows] = self.distance_by_opencascade(points[rows], [f for n, f in enumerate(self.faces)
-                                                                     if skin[n] >= 0 and skin[n] != k])
-        return sign * out
+            dist, inside, cut = self.nearest(points[rows], others)
+            if cut.any():
+                # nearest on the surface where it was cut away from the face: only the faces count
+                dist[cut] = self.distance_by_opencascade(points[rows][cut], [self.faces[n] for n in others])
+            out[rows] = np.where(inside == False, -dist, dist)  # noqa: E712
+        return out
 
     def distance_by_opencascade(self, points, faces):
         from OCP.BRep import BRep_Builder
@@ -472,19 +550,13 @@ def check_pair(first, second, outer):
     capped = outer.height(points) > min(shallow.planned.start, deep.planned.start)
     names = np.where(capped & ~np.isin(deep.region, ("cap", "crest")), "cap", deep.region)
     gap = shallow.gap(points)
-    lowest = np.argsort(gap)[:100]
-    again = np.union1d(lowest, np.random.default_rng(0).choice(len(points), min(100, len(points)), replace=False))
-    over = np.abs(gap[again]) - shallow.distance_by_opencascade(points[again], shallow.faces)
-    # It reads too much too where it would put the gap over its limit below the caps (one point of the 1.40 / 1.50
-    # pair, on the creased nose), so there OpenCascade's distance is taken when less.
-    high = np.flatnonzero(~capped & (gap - clearance > GAP_MM))
-    searched = np.abs(gap[high])
-    if len(high):
-        gap[high] = np.sign(gap[high]) * np.minimum(searched, shallow.distance_by_opencascade(points[high], shallow.faces))
+    order = np.argsort(gap)
+    again = np.unique(np.concatenate([order[:100], order[-100:],
+                                      np.random.default_rng(0).choice(len(points), min(300, len(points)), replace=False)]))
+    differ = np.abs(np.abs(gap[again]) - shallow.distance_by_opencascade(points[again], shallow.faces))
     record = {"shallow": shallow.name, "deep": deep.name, "clearance_mm": clearance, "points": len(points),
-              "gap": spread(gap, names, points), "search_over_opencascade_mm": float(over.max()),
-              "over_the_limit_read_again": {"points": len(high),
-                                            "most_read_less_mm": float((searched - np.abs(gap[high])).max(initial=0.0))}}
+              "gap": spread(gap, names, points),
+              "search_against_opencascade": {"points": len(again), "most_apart_mm": float(differ.max())}}
     off, failures = gap - clearance, []
     for wrong, text in ((~capped & (np.abs(off) > GAP_MM), f"gap off {clearance:.2f} mm below the caps"),
                         (capped & (off < -CAP_GAP_MM), f"gap under {clearance:.2f} mm in the caps")):
@@ -493,8 +565,10 @@ def check_pair(first, second, outer):
     if (gap <= 0).any():
         failures.append(f"the deeper body touches or leaves the shallower: {gap.min():.4f} mm at "
                         f"{points[gap.argmin()].round(2).tolist()} ({int((gap <= 0).sum())} points)")
-    if over.max() > SEARCH_MM:
-        failures.append(f"the gap search read {over.max():.4f} mm more than OpenCascade")
+    if differ.max() > SEARCH_MM:
+        worst = again[differ.argmax()]
+        failures.append(f"the gap search and OpenCascade differ by {differ.max():.4f} mm at {points[worst].round(2).tolist()} "
+                        f"({int((differ > SEARCH_MM).sum())} of {len(again)} points read by both)")
     return {**record, "failures": failures, "passes": not failures}
 
 
@@ -665,8 +739,7 @@ def main():
     named = dict(item.split("=", 1) for item in args.bodies if "=" in item)
     if len(named) != len(args.bodies) or any(n not in named for pair in args.pair for n in pair):
         parser.error("bodies are NAME=STEP, each name once, and a pair names two of them")
-    spike = (HERE / "spike.json").read_bytes()
-    settings = json.loads(spike)
+    settings = json.loads((HERE / "spike.json").read_bytes())
     wing = build_spike.Wing(args.repo.resolve(), settings)
     outer, planned = S3F(wing), {name: read_bundle(args.bundles, name, wing, settings) for name in named}
     bodies = {}
@@ -682,8 +755,9 @@ def main():
     limits = {"wall_mm": WALL_MM + FOLLOW_MM, "gap_mm": GAP_MM, "cap_gap_mm": CAP_GAP_MM, "shape_mm": SHAPE_MM,
               f"shape_in_the_last_{CREST_HEIGHT_MM:g}_mm_mm": CREST_SHAPE_MM, "skins_apart_share": THIN_FRACTION,
               "skins_apart_from_intended_mm": THIN_FROM_MM, "tolerance_mm": TOLERANCE_MM}
-    report = {"spike_json_sha256": sha256(spike).hexdigest(),
-              "check_step_sha256": sha256(Path(__file__).read_bytes()).hexdigest(), "limits": limits, "cells_mm": CELLS_MM,
+    sources = {path: sha256((ROOT / path).read_bytes().replace(b"\r\n", b"\n")).hexdigest() for path in SOURCES}
+    report = {"sources_sha256": {"of": "each file with CRLF read as LF, the bytes git stores", **sources},
+              "limits": limits, "cells_mm": CELLS_MM,
               "bodies": {name: b.record for name, b in bodies.items()}, "pairs": pairs}
     if args.out:
         args.out.write_text(json.dumps(report, indent=1) + "\n")

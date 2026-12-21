@@ -343,21 +343,78 @@ def test_a_search_that_reads_more_than_opencascade_fails(occ, monkeypatch):
     monkeypatch.setattr(check_step.Body, "distance_by_opencascade",
                         lambda self, points, faces: true(self, points, faces) - 0.005)
     failures = check_step.check_pair(shallow, deep, Capsule())["failures"]
-    assert len(failures) == 1 and "more than OpenCascade" in failures[0]
+    assert len(failures) == 1 and "the gap search and OpenCascade differ by 0.0050 mm" in failures[0]
 
 
-def test_a_gap_read_too_wide_by_a_search_that_stops_short_is_read_again(occ, monkeypatch):
-    # one point read 0.02 mm too far, as one of 80,000 on a real pair, outside the hundred checked at random
+def wavy():
+    """A block 30 x 12 mm whose top has eight waves along x, 3 to 5 mm high: a skin with many hollows to search."""
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakeWire
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakePrism
+    from OCP.GeomAPI import GeomAPI_Interpolate
+    from OCP.TColgp import TColgp_HArray1OfPnt
+    from OCP.gp import gp_Pnt, gp_Vec
+
+    x = np.linspace(30, 0, 241)
+    rows = TColgp_HArray1OfPnt(1, len(x))
+    for i, (a, b) in enumerate(zip(x, 3 + 2 * np.sin(8 * np.pi * x / 30) ** 2)):
+        rows.SetValue(i + 1, gp_Pnt(float(a), 0, float(b)))
+    top = GeomAPI_Interpolate(rows, False, 1e-9)
+    top.Perform()
+    wire = BRepBuilderAPI_MakeWire()
+    wire.Add(BRepBuilderAPI_MakeEdge(top.Curve()).Edge())
+    for a, b in (((0, 0, 3), (0, 0, 0)), ((0, 0, 0), (30, 0, 0)), ((30, 0, 0), (30, 0, 3))):
+        wire.Add(BRepBuilderAPI_MakeEdge(gp_Pnt(*a), gp_Pnt(*b)).Edge())
+    solid = BRepPrimAPI_MakePrism(BRepBuilderAPI_MakeFace(wire.Wire()).Face(), gp_Vec(0, 12, 0)).Shape()
+    plan = SimpleNamespace(name="wavy", d=1.5, start=np.inf, reach=1.0, tip=np.zeros(3), faces=6, edges=np.zeros((1, 3)))
+    return check_step.Body(solid, plan, Capsule())
+
+
+def test_the_gap_search_finds_the_nearest_point_on_a_skin_of_many_hollows(occ):
+    body = wavy()
+    rng = np.random.default_rng(0)
+    points = np.column_stack([rng.uniform(4, 26, 800), rng.uniform(1, 11, 800), rng.uniform(1, 4.5, 800)])
+    points = points[points[:, 2] < 2.95 + 2 * np.sin(8 * np.pi * points[:, 0] / 30) ** 2]
+    # and 0.125 mm under the waves, up to the side walls
+    top = next(face for face in body.faces if face.near[:, 2].max() > 4)
+    under = []
+    inside = np.flatnonzero((top.near[:, 1] > 0.05) & (top.near[:, 1] < 11.95))
+    for u, v in top.uv[rng.choice(inside, 800)]:
+        at, a, b, *_ = top.jet(u, v)
+        normal = np.cross(a, b) * top.out
+        under.append(at - 0.125 * normal / np.linalg.norm(normal))
+    points = np.vstack([points, under])
+    gap = body.gap(points)
+    assert (gap > 0).all()
+    assert np.abs(gap - body.distance_by_opencascade(points, body.faces)).max() < 1e-6
+
+
+@pytest.mark.parametrize("in_the_caps", [False, True])
+def test_a_gap_too_small_never_reads_as_allowed(occ, in_the_caps):
+    # 0.125 mm from the side wall and 0.15 mm under the bottom of a hollow: the true gap is 0.125, 0.025 short of 0.15
+    shallow, point = wavy(), np.array([[18.75, 11.875, 2.85]])
+    assert shallow.distance_by_opencascade(point, shallow.faces)[0] == pytest.approx(0.125, abs=1e-9)
+    deep = SimpleNamespace(name="deep", d=1.65, points=point, region=np.array(["wing"], dtype=object),
+                           planned=SimpleNamespace(start=-1.0 if in_the_caps else np.inf))
+    outer = SimpleNamespace(height=lambda points: np.zeros(len(points)))
+    pair = check_step.check_pair(shallow, deep, outer)
+    text = "gap under 0.15 mm in the caps: -0.0250" if in_the_caps else "gap off 0.15 mm below the caps: -0.0250"
+    assert [failure for failure in pair["failures"] if failure.startswith(text)], pair["failures"]
+
+
+@pytest.mark.parametrize("where", ["lowest", "highest", "random"])
+def test_a_search_off_opencascade_fails_the_pair_wherever_it_is_read(occ, monkeypatch, where):
+    # one point read 0.0101 mm off (as the old search did on the 1.40 / 1.50 pair): among the lowest readings, the
+    # highest, or the 300 at random
     shallow, deep = check(capsule(8.5), 1.5), check(capsule(8.35), 1.65)
-    checked = np.random.default_rng(0).choice(len(deep.points), 100, replace=False)
-    wrong = deep.points[next(i for i in range(len(deep.points)) if i not in checked and deep.points[i, 0] > -10)]
+    checked = set(np.random.default_rng(0).choice(len(deep.points), min(300, len(deep.points)), replace=False).tolist())
+    i = next(iter(checked)) if where == "random" else \
+        next(i for i in range(len(deep.points)) if i not in checked and deep.points[i, 0] > -10)
+    wrong = deep.points[i]
+    by = -0.0101 if where == "lowest" else 0.0101
     true = check_step.Body.gap
-    monkeypatch.setattr(check_step.Body, "gap",
-                        lambda self, points: true(self, points) + 0.02 * (points == wrong).all(axis=1))
+    monkeypatch.setattr(check_step.Body, "gap", lambda self, points: true(self, points) + by * (points == wrong).all(axis=1))
     pair = check_step.check_pair(shallow, deep, Capsule())
-    assert pair["passes"], pair["failures"]
-    assert pair["over_the_limit_read_again"]["points"] == 1
-    assert pair["over_the_limit_read_again"]["most_read_less_mm"] == pytest.approx(0.02, abs=1e-6)
+    assert any("the gap search and OpenCascade differ by 0.0101 mm" in text for text in pair["failures"]), pair["failures"]
 
 
 def test_a_touching_pair_fails(occ):
@@ -495,6 +552,17 @@ def test_a_cap_with_one_skin_twice_fails(cap_of_wafer, monkeypatch):
 
     body = check_wafer(0.0, SimpleNamespace(off=upper_only), monkeypatch)
     assert body.record["cap_skin_of_each_face"] == [0, 0] and says(body, "no face is the cap's lower skin")
+
+
+def test_a_face_is_the_skin_most_of_its_samples_lie_on(cap_of_wafer, monkeypatch):
+    # an eighth of the upper face read 50 mm off the upper skin does not make it the lower
+    def far_at_the_tail(points):
+        off, thick = cap_of_wafer.off(points)
+        off[0] += np.where(np.asarray(points)[:, 2] > 3.0, 50.0, 0.0)
+        return off, thick
+
+    body = check_wafer(0.0, SimpleNamespace(off=far_at_the_tail), monkeypatch)
+    assert sorted(body.record["cap_skin_of_each_face"]) == [0, 1] and says(body, "the cap is off its shape")
 
 
 def test_cap_skins_too_close_fail(cap_of_wafer, monkeypatch):
