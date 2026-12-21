@@ -33,7 +33,10 @@ clearance each).
    leaves the true section. (A fresh Wing Builder morph cap was tried and cuts 0.0004-0.27 mm into the wall on S3F.)
 3. **Where the cap goes.** Start above the top print seam given by the caller, where the body is at least 1.0 mm thick;
    reach 0.35 of the chord there; end at least 0.3 mm below the height where the true offset runs out; side-view outline
-   radius at least 5 mm. Default is the furthest start that meets all four. The caller may pin a start.
+   radius at least 5 mm; and its guides drawn at row ratio 0.60 or 0.65 with no rows dropped (rule 7), the layouts
+   SolidWorks has built. Default is the furthest start that meets all five. Only when no start meets the fifth does it fall
+   back to the furthest that meets the first four, with ratio 0.70 or rows dropped, flagged as never built. The caller may
+   pin a start.
 4. **Pairs.** The caller may name depth pairs. A pair shares its start plane, and the deeper body's reach is shortened
    until the gap between the caps is at least the pair's clearance less 0.001 mm.
 5. **Nose rounding** is off by default. When asked for, one radius applies to both bodies of a pair. Report the extra wall
