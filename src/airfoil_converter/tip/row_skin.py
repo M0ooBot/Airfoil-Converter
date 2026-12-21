@@ -64,16 +64,18 @@ class RowSkin(offset.OuterSkin):
             for lam in np.linspace(0.0, 1.0, 9):
                 clouds.append((1 - lam) * ends[:, 0] + lam * ends[:, 1])
                 labels.append(np.column_stack([np.full(len(at), self.WING_STRIP), np.full(len(at), lam), at]))
+        self.sigmas = sigmas
         self.cloud, self.labels = np.vstack(clouds), np.vstack(labels)
         self.tree = cKDTree(self.cloud)
 
     # Rescans for nearer feet that the cloud's seeds missed, from every local minimum of the distance with a rise
-    # between it and the foot found: along the section through the foot, along its row within SPAN_REACH stations
-    # (SPAN_STEP of a station apart), and along a blunt strip within BAND_MM of the span (BAND_STEP_MM apart).
-    RESCAN_CHUNK = 100
-    BAND_MM, BAND_STEP_MM, SPAN_REACH, SPAN_STEP = 1.0, 0.1, 4.0, 0.125
+    # between it and the foot found: along the section through the foot, if within RESCAN_REACH_MM of the foot's own
+    # distance, and along its row over the cloud's SPAN_SAMPLES spans either side; and from a blunt strip near by.
+    RESCAN_CHUNK = 1000
+    RESCAN_REACH_MM = 3.0
     RESCAN_SEEDS = 4
-    TE_ROWS = 6
+    SPAN_SAMPLES = 16
+    STRIP_REACH_MM = 1.0
 
     def distance(self, points, **options):
         """OuterSkin.distance, then searched again from every other place that could hold a nearer foot.
@@ -94,55 +96,50 @@ class RowSkin(offset.OuterSkin):
         t1, s1 = out["params"][:, 0].copy(), out["params"][:, 1].copy()
         on_strip = out["patch"] == self.WING_STRIP
         t1[on_strip] = np.where(t1[on_strip] < 0.5, 0.0, M - 1.0)          # a strip foot's lam, as a row
-        seeds = []
-        # along the section through the foot: every local minimum beyond a rise from the foot, near enough that a
-        # foot of its own within BAND_MM of the span could be nearer than the one found
+        # along the section through the foot
         foot_row = np.clip(np.round(t1), 0, M - 1).astype(int)
-        level = np.linalg.norm(surface.rows_at(s1)[0] - points[:, None], axis=2)      # (n, M)
-        low = (level <= np.pad(level, ((0, 0), (1, 0)), constant_values=np.inf)[:, :-1]) & (
-            level <= np.pad(level, ((0, 0), (0, 1)), constant_values=np.inf)[:, 1:])
-        n, i = np.nonzero(low & self._beyond_ridge(level, foot_row) & (level < best[:, None] + 3 * self.BAND_MM))
+        level = np.linalg.norm(surface.points_at(s1) - points[:, None], axis=2)      # (n, M)
+        n, i = np.nonzero(self._lowest(level) & self._beyond_ridge(level, foot_row)
+                          & (level < best[:, None] + self.RESCAN_REACH_MM))
         order = np.lexsort((level[n, i], n))
         n, i = n[order], i[order]
         keep = np.arange(len(n)) - np.searchsorted(n, n) < self.RESCAN_SEEDS
-        seeds.append((n[keep], i[keep].astype(float), s1[n[keep]]))
+        n, i = n[keep], i[keep]
+        if len(n):
+            a, b, dist, foot = offset._station_foot(self._wing_eval, points[n], i.astype(float), s1[n], bounds)
+            self._keep(points, out, best, n, dist, foot, a, b, None)
         # along the span through its row
-        span = np.clip(s1[:, None] + np.arange(-self.SPAN_REACH, self.SPAN_REACH + 1e-9, self.SPAN_STEP),
-                       self.root_sigma, self.seam_sigma)
+        reach = self.SPAN_SAMPLES
+        near = np.searchsorted(0.5 * (self.sigmas[1:] + self.sigmas[:-1]), s1)
+        span = self.sigmas[np.clip(near[:, None] + np.arange(-reach, reach + 1), 0, len(self.sigmas) - 1)]
         along = surface._rows_near(span.ravel(), np.repeat(foot_row, span.shape[1])[:, None])[0][:, 0]
         along = along.reshape(len(points), -1, 3)
         gap = np.linalg.norm(along - points[:, None], axis=2)
         step = np.linalg.norm(np.diff(along, axis=1), axis=2)
         margin = 0.5 * np.maximum(np.pad(step, ((0, 0), (1, 0))), np.pad(step, ((0, 0), (0, 1))))
-        low = (gap <= np.pad(gap, ((0, 0), (1, 0)), constant_values=np.inf)[:, :-1]) & (
-            gap <= np.pad(gap, ((0, 0), (0, 1)), constant_values=np.inf)[:, 1:])
-        n, j = np.nonzero(low & (gap < best[:, None] + margin) & (np.abs(span - s1[:, None]) > 2 * self.SPAN_STEP))
-        centre = np.abs(span - s1[:, None]).argmin(axis=1)
-        apart = np.array([self._ridge(gap[a], b, centre[a]) for a, b in zip(n, j)], bool)
-        n, j = n[apart], j[apart]
-        seeds.append((n, t1[n], span[n, j]))
-        n = np.concatenate([s[0] for s in seeds])
+        n, j = np.nonzero(self._lowest(gap) & self._beyond_ridge(gap, np.full(len(points), reach))
+                          & (gap < gap[:, reach, None] + margin))
         if len(n):
-            a, b, dist, foot = offset._station_foot(self._wing_eval, points[n], np.concatenate([s[1] for s in seeds]),
-                                                    np.concatenate([s[2] for s in seeds]), bounds)
+            a, b, dist, foot = offset._station_foot(self._wing_eval, points[n], t1[n], span[n, j], bounds)
             self._keep(points, out, best, n, dist, foot, a, b, None)
-        if self.blunt:                                   # the strip, where it comes nearer near the foot's span
-            n = np.flatnonzero((t1 < self.TE_ROWS) | (t1 > M - 1 - self.TE_ROWS))
-            gaps = np.linalg.norm(np.diff(surface.points[:, self.wing.nose_at], axis=0), axis=1)
-            offsets = np.arange(-self.BAND_MM, self.BAND_MM + 1e-9, self.BAND_STEP_MM)
-            per_mm = 1.0 / gaps[np.clip(np.floor(s1[n]).astype(int), 0, len(gaps) - 1)]
-            span = np.clip(s1[n, None] + offsets * per_mm[:, None], self.root_sigma, self.seam_sigma)
-            ends = surface.rows_at(span.ravel(), which=[0, M - 1])[0].reshape(*span.shape, 2, 3)
-            edge = ends[:, :, 1] - ends[:, :, 0]
-            lam = np.clip(((points[n, None] - ends[:, :, 0]) * edge).sum(2) / np.maximum((edge * edge).sum(2), 1e-300),
-                          0, 1)
-            gap = np.linalg.norm(ends[:, :, 0] + lam[..., None] * edge - points[n, None], axis=2)
-            k = gap.argmin(axis=1)
-            nearer = gap.min(axis=1) < best[n] + self.BAND_STEP_MM ** 2 / np.maximum(best[n], 1e-3)
-            n, lam, at = n[nearer], lam[nearer, k[nearer]], span[nearer, k[nearer]]
+        if self.blunt:                                   # the strip, where it is little further off at the foot's span
+            ends = surface.rows_at(s1, which=[0, M - 1])[0]
+            edge = ends[:, 1] - ends[:, 0]
+            lam = np.clip(((points - ends[:, 0]) * edge).sum(1) / np.maximum((edge * edge).sum(1), 1e-300), 0.0, 1.0)
+            gap = np.linalg.norm(ends[:, 0] + lam[:, None] * edge - points, axis=1)
+            n = np.flatnonzero(~on_strip & (gap < best + self.STRIP_REACH_MM))
             if len(n):
-                a, b, dist, foot = offset._station_foot(self._wing_strip, points[n], lam, at, ((0.0, 1.0), bounds[1]))
+                a, b, dist, foot = offset._station_foot(self._wing_strip, points[n], lam[n], s1[n],
+                                                        ((0.0, 1.0), bounds[1]))
                 self._keep(points, out, best, n, dist, foot, a, b, self.WING_STRIP)
+
+    @staticmethod
+    def _lowest(gap):
+        """Which samples of each row of gap are no further than either neighbour."""
+        out = np.ones(gap.shape, bool)
+        out[:, 1:] &= gap[:, 1:] <= gap[:, :-1]
+        out[:, :-1] &= gap[:, :-1] <= gap[:, 1:]
+        return out
 
     @staticmethod
     def _beyond_ridge(gap, foot):
@@ -157,12 +154,6 @@ class RowSkin(offset.OuterSkin):
                                                  - 1e-9)
             out |= beyond[:, ::-1] if flip else beyond
         return out
-
-    @staticmethod
-    def _ridge(gap, at, foot):
-        """Whether the distance rises between a sample and the foot's: only then can it lead to another foot."""
-        lo, hi = sorted((int(at), int(foot)))
-        return hi - lo > 1 and gap[lo + 1:hi].max() > max(gap[at], gap[foot]) + 1e-9
 
     def _keep(self, points, out, best, n, dist, foot, a, b, strip):
         """Take each search's foot where it is nearer than the best so far, with its sign."""

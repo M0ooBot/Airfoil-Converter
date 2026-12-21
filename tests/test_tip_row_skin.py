@@ -265,6 +265,43 @@ def test_the_distance_finds_the_nearer_of_two_feet_round_a_creased_nose():
         assert abs(found[0] - abs(measured["distance"][n])) < 1e-9
 
 
+def nearest(wing, point, rows, sigmas):
+    """The distance from a point to a stretch of the skin, by closing in on the nearest of a grid."""
+    surface = wing.patch.surface
+    for _ in range(8):
+        grid = np.array([surface.sample(s, rows) for s in sigmas])
+        gap = np.linalg.norm(grid - point, axis=2)
+        k, i = np.unravel_index(gap.argmin(), gap.shape)
+        rows, sigmas = (np.linspace(x[max(n - 1, 0)], x[min(n + 1, len(x) - 1)], 41)
+                        for x, n in ((rows, i), (sigmas, k)))
+    return gap.min()
+
+
+def test_the_distance_finds_the_nearer_side_of_a_kink_along_the_span(monkeypatch):
+    # past 40 mm the wing climbs at 60 degrees: seen from inside, its lower skin is a valley with a foot on each side
+    spans = (0.0, 20.0, 39.75, 40.0, 40.25, 60.0, 80.0)
+    wing = wing_of([place(loop(100.0), s * OUTBOARD + 1.7 * max(0.0, s - 40.0) * UP) for s in spans])
+    point = np.array([-39.568, -4.040, -57.404])
+    true = min(nearest(wing, point, np.arange(110.0, 131.0), np.linspace(*ends, 101))
+               for ends in ((1.8, 2.0), (2.0, 3.0), (3.0, 4.0), (4.0, 4.2)))
+    assert abs(wing.skin.distance(point)["distance"][0] - true) < 1e-6
+    monkeypatch.setattr(row_skin.RowSkin, "SPAN_SAMPLES", 0)
+    assert wing.skin.distance(point)["distance"][0] > true + 0.04
+
+
+def test_the_distance_finds_a_blunt_strip_nearer_than_the_skins(monkeypatch):
+    # the strip's cloud stands wider apart than the skins', whose nearest sample can win though the strip is nearer
+    half = 240
+    monkeypatch.setitem(globals(), "HALF", half)
+    monkeypatch.setitem(globals(), "X", 0.5 * (1 - np.cos(np.pi * np.arange(half + 1) / half)))
+    wing = wing_of(straight((0.0, 30.0, 70.0, 100.0), strip=3.0, sweep=0.6))
+    point = np.array([-35.45096, -1.25225, -121.00537])
+    true = (0.6 * 35.45096 + 100.0 - 121.00537) / math.hypot(1.0, 0.6)          # to the flat, swept strip
+    assert abs(wing.skin.distance(point)["distance"][0] - true) < 1e-6
+    monkeypatch.setattr(row_skin.RowSkin, "STRIP_REACH_MM", -1e9)
+    assert wing.skin.distance(point)["distance"][0] > true + 0.04
+
+
 def test_a_constant_section_is_offset_as_in_2d_at_any_plane():
     wing = wing_of(straight((0.0, 30.0, 70.0, 100.0)))
     body = wing.offset(1.5)
