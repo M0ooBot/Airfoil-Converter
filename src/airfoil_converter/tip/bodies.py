@@ -28,7 +28,11 @@ WALL_MM = 0.005
 CAP_LEVELS = (0.95, 0.90, 0.84, 0.78, 0.71, 0.64, 0.56, 0.46, 0.34)
 CAP_SECTION_UP_TO = 0.15          # of the reach
 # Past the last height each row stands at this times the s before it: the first that keeps the guides within the turn.
-ROW_RATIOS = (0.60, 0.65)
+# SolidWorks has built 0.60 and 0.65. Closer rows turn less each, so 0.70 is there for a cap neither will do for; it has
+# not been tried. Where none will do, a guide's last rows are dropped, at the proven ratios first.
+PROVEN_RATIOS = (0.60, 0.65)
+ROW_RATIOS = (*PROVEN_RATIOS, 0.70)
+CUT_RATIOS = (0.65, 0.60, 0.70)
 # The most a guide may turn between two rows near the tip. The outer sections do not carry the outer guides' last rows,
 # so this is what S3F's own outer guides turn there, which SolidWorks builds.
 TURN_LIMIT_DEG = 26.11
@@ -259,20 +263,27 @@ def _close(wing, body, depth, placed, fractions, turn_limit, note):
     tip = cap.tip
     tip_row = writer.format_points([tuple(tip)]).removesuffix(writer.LINE_ENDING)
     tip = np.array(inner.xyz(tip_row))
-    tried = {}
-    for ratio in ROW_RATIOS:
-        rows, reached = _guide_rows(cap, drawn, names, ratio, cap.tip)
-        turn = inner.guide_arrival({names[k][0]: np.vstack([*v, tip]) for k, v in rows.items()}, cap.up)["max_turn_deg"]
-        tried[ratio] = turn, rows, reached
-        if turn <= turn_limit:
-            break
-    else:
-        ratio = min(tried, key=lambda r: tried[r][0])
-    _, rows, reached = tried[ratio]
-    approach = {key: rows[key][len(drawn):] for key in names}
-    guides = {key: np.vstack([*rows[key], tip]) for key in names}
-    used = {key: list(range(len(approach[key]))) for key in names}
-    dropped = inner._truncate_arrival(guides, approach, used, names, turn_limit)
+    made, cut = {}, {}
+    turn_of = lambda rows: inner.guide_arrival(rows, cap.up)["max_turn_deg"]  # noqa: E731
+
+    def turn_at(ratio):
+        try:
+            made[ratio] = _guide_rows(cap, drawn, names, ratio, cap.tip)
+        except offset.OffsetRefusal:                 # a section just under the tip that cannot be made
+            return math.inf
+        return turn_of({key: np.vstack([*rows, tip]) for key, rows in made[ratio][0].items()})
+
+    def turn_cut(ratio):
+        if ratio not in made:
+            return math.inf
+        cut[ratio] = _cut_guides(made[ratio][0], drawn, names, tip, turn_limit)
+        return turn_of(cut[ratio][0])
+
+    ratio, turns = _row_ratio(turn_at, turn_cut, turn_limit)
+    if ratio not in made:
+        raise offset.OffsetRefusal("The sections just under the cap's tip cannot be made")
+    guides, approach, dropped = cut.get(ratio) or _cut_guides(made[ratio][0], drawn, names, tip, turn_limit)
+    reached = made[ratio][1]
     pairs, readings = inner._tangent_pairs(guides, names, drawn[-1]["axis"], tip, False, cap.up, approach, CLOSE_AT,
                                            END_MOVE_MM)
     note(f"{d:g} mm: guides at row ratio {ratio:g}")
@@ -291,7 +302,8 @@ def _close(wing, body, depth, placed, fractions, turn_limit, note):
                 "start_mm": base.origin.tolist(), "tip_mm": tip.tolist(), "closes_at_chord": CLOSE_AT,
                 "shrinks": "along the camber line and in thickness" if camber else "as a whole",
                 "stands_out_of_true_section_mm": leaves, "section_at_s": level},
-        "guide_row_ratio": ratio, "guide_turn_by_ratio_deg": {str(r): t[0] for r, t in tried.items()},
+        "guide_row_ratio": ratio, "guide_row_ratio_built_before": ratio in PROVEN_RATIOS,
+        "guide_turn_by_ratio_deg": {str(r): t if math.isfinite(t) else None for r, t in turns.items()},
         "last_rows_dropped": dropped, "sections_below_cap": below,
         "added_sections": sum(bool(s.get("refined")) for s in sections), "wall_below_cap": wall,
         "guides_off_the_cap": _off_cap(cap, guides, names, levels),
@@ -302,6 +314,26 @@ def _close(wing, body, depth, placed, fractions, turn_limit, note):
     first = max(0, below - 3)
     return ClosedBody(d, stem, sections, drawn, named, dict(names.values()), tip, tip_row, pairs, report["cap"], report,
                       inner.InnerModel(model_sections[first:]), below - first)
+
+
+def _row_ratio(turn_at, turn_cut, limit):
+    """The row ratio to use, and the most any guide turns at each that was tried: the first of ROW_RATIOS within the
+    limit, or else the first of CUT_RATIOS that is within it with the guides' last rows dropped."""
+    turns = {}
+    for ratio in ROW_RATIOS:
+        turns[ratio] = turn_at(ratio)
+        if turns[ratio] <= limit:
+            return ratio, turns
+    return next((ratio for ratio in CUT_RATIOS if turn_cut(ratio) <= limit), CUT_RATIOS[0]), turns
+
+
+def _cut_guides(rows, drawn, names, tip, limit):
+    """Each guide's rows with the tip, its rows past the last section, and how many of its last were dropped because it
+    turned more than the limit into the tip."""
+    approach = {key: rows[key][len(drawn):] for key in names}
+    guides = {key: np.vstack([*rows[key], tip]) for key in names}
+    used = {key: list(range(len(approach[key]))) for key in names}
+    return guides, approach, inner._truncate_arrival(guides, approach, used, names, limit)
 
 
 def _guide_rows(cap, drawn, names, ratio, tip):

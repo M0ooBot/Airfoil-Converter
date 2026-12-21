@@ -110,9 +110,9 @@ def test_the_default_start_keeps_the_outline_round():
 
 
 def test_the_start_is_the_furthest_of_two_stretches_that_meet_the_conditions():
-    # thick enough from 0 to 40 and again from 60 to 80 mm
-    body = Stub(lambda z: 60.0, lambda z: 3.0 if z < 40 or 60 < z <= 80 else 0.9, 130.0)
-    assert closing.place([body])[0] == pytest.approx(80.0, abs=0.011)
+    # thick enough from 0 to 40 and again from 60 to 62 mm
+    body = Stub(lambda z: 60.0, lambda z: 3.0 if z < 40 or 60 < z <= 62 else 0.9, 130.0)
+    assert closing.place([body])[0] == pytest.approx(62.0, abs=0.011)
 
 
 def test_no_cap_starts_below_the_top_print_seam():
@@ -584,12 +584,23 @@ def test_a_cap_out_of_the_true_section_is_refused(monkeypatch):
     assert "out of the true section" in result.refused[1.0] and "Depth is not the cause" in result.refused[1.0]
 
 
+@pytest.mark.parametrize("turns, cut, chosen", [
+    ({0.60: 26.11}, {}, 0.60), ({0.60: 27.0, 0.65: 26.0}, {}, 0.65), ({0.60: 27.0, 0.65: 28.0, 0.70: 25.0}, {}, 0.70),
+    ({0.60: 36.0, 0.65: 35.0, 0.70: math.inf}, {0.65: 24.0}, 0.65),
+    ({0.60: 36.0, 0.65: 35.0, 0.70: 29.0}, {0.65: 27.4, 0.60: 26.0}, 0.60),
+    ({0.60: 36.0, 0.65: 35.0, 0.70: 29.0}, {0.65: 27.4, 0.60: 31.0, 0.70: 23.0}, 0.70),
+    ({0.60: 36.0, 0.65: 35.0, 0.70: 29.0}, {0.65: 27.4, 0.60: 31.0, 0.70: 27.0}, 0.65)])
+def test_the_proven_ratios_come_first_and_rows_are_dropped_last(turns, cut, chosen):
+    # a KeyError here would be a ratio tried out of turn
+    assert bodies._row_ratio(turns.__getitem__, cut.__getitem__, 26.11) == (chosen, turns)
+
+
 def test_the_row_ratio_is_chosen_by_the_measured_turn(made):
     wing, _ = made
     pin = {0.95: {"outboard": 60.0}}
     build = lambda limit: bodies.build(wing, [0.95], starts=pin, turn_limit_deg=limit)  # noqa: E731
     report = build(90.0).bodies[0.95].report
-    assert report["guide_row_ratio"] == 0.60 and list(report["guide_turn_by_ratio_deg"]) == ["0.6"]
+    assert report["guide_row_ratio"] == 0.60 and report["guide_row_ratio_built_before"] and list(report["guide_turn_by_ratio_deg"]) == ["0.6"]
     first = report["guide_turn_by_ratio_deg"]["0.6"]
     report = build(first - 0.05).bodies[0.95].report
     assert report["guide_row_ratio"] == 0.65

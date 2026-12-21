@@ -130,6 +130,48 @@ Known limits, left as they are:
 Rules 2-6. The guides end on the cap's tip point with opposite guides in line there, as the outer recipe needs. Remove
 the old closed-tip code (`_approach`, `_lens` and friends) once nothing uses it.
 
+Built in `tip/closing.py` (the cap, its start, pairs), `tip/rounding.py` (noses) and `tip/bodies.py` (one body per depth,
+its guides, measurements and refusals). `bodies.build(wing, depths, pairs, top_seam, starts, reaches, nose_radius)` returns
+the bodies in memory; files are step 3's. The old closed-tip code stays until step 3, because today's `--inner` uses it.
+
+How the rules were read where they left room:
+
+- **Turn limit.** A `wing-outer-sections` file does not carry the outer guides' last rows, so their own turn cannot be
+  measured. The limit is 26.11 deg, what S3F's outer guides turn, which SolidWorks builds. The caller can give another.
+- **Row ratio.** 0.60, then 0.65. Where both turn a guide past the limit, 0.70 is tried, which SolidWorks has not built
+  (`guide_row_ratio_built_before` is false). Where that fails too, the guide's last rows are dropped, as the spike does.
+- **Pairs.** The clearance is the difference of the depths. The shared start is the furthest that works with the deeper
+  cap already shortened. The plan uses half of the 0.001 mm; if the drawn caps still lose it, the reach is cut by 1 % and
+  the body made again. Depths joined by several pairs all share one start.
+- **Pins.** A pinned start or reach is taken as long as there are offset sections up to the cap's end. Whatever else it
+  misses is listed in the body's `cap.misses`.
+- **A blunt inner trailing edge** is refused: the cap recipe is proven for a sharp one only.
+- **No top seam given** means the cap may start anywhere on the wing.
+
+What the defaults choose (2026-12-21; S3F with its top seam at fin_s036, the other two with none), in mm. Start is the
+height of the leading edge there, for the flared wing the distance outboard. With the spike's pinned starts and reaches the
+six S3F bodies match the spike's written sections, tip points and guide rows in the cap to 1e-8 mm.
+
+| Wing, depth | Start | Reach | End below run-out | Thick at start | Least outline radius | Wall minus depth in the cap | Row ratio | Guides off the cap |
+|---|---|---|---|---|---|---|---|---|
+| S3F 1.40 | 81.83 | 9.66 | 3.03 | 1.65 | 5.00 | 0.000 / 0.356 | 0.70, 5 rows dropped on two guides | 0.049 |
+| S3F 1.50 (pair) | 80.72 | 9.49 | 3.67 | 1.56 | 5.54 | 0.000 / 0.332 | 0.65 | 0.004 |
+| S3F 1.65 (pair) | 80.72 | 8.47, from 8.52 | 3.36 | 1.26 | 5.00 | 0.000 / 0.234 | 0.70 | 0.004 |
+| S3F 2.50 (pair) | 60.63 | 10.20 | 5.25 | 1.30 | 8.07 | 0.000 / 0.233 | 0.60 | 0.005 |
+| S3F 2.60 | 61.85 | 8.86 | 3.06 | 1.00 | 5.56 | 0.000 / 0.137 | 0.65 | 0.003 |
+| S3F 2.65 (pair) | 60.63 | 8.70, from 8.94 | 3.31 | 1.00 | 6.22 | 0.000 / 0.146 | 0.60 | 0.004 |
+| Flared 0.8 | 437.20 out | 31.54 | 0.40 | 7.73 | 5.07 | -0.002 / 2.206 | 0.65, 3 rows dropped on one guide | 0.020 |
+| Flared 1.2 | 438.11 out | 29.82 | 0.40 | 6.93 | 5.02 | 0.000 / 1.907 | 0.70 | 0.015 |
+| Wing B 0.8 | 103.56 | 16.30 | 1.12 | 3.88 | 5.00 | -0.001 / 1.077 | 0.65 | 0.010 |
+| Wing B 1.5 | 102.39 | 13.37 | 3.60 | 2.55 | 5.00 | 0.000 / 0.818 | 0.60 | 0.006 |
+
+Least gap in the caps as drawn: 0.1495 (1.50 / 1.65) and 0.1496 (2.50 / 2.65). At 4 mm S3F is refused, naming 3.62.
+
+- **Dropped rows** cut the inside of the guide's last bend, within 0.05 mm of the S3F tip, so the cap is up to 0.05 mm
+  smaller there and the wall thicker. At the pinned start of 80.0 the 1.40 body needs none.
+- **The flared wing's long caps** keep the nine row heights, now 3 mm apart, and its guides run up to 0.02 mm off the
+  intended cap between them. The wall holds.
+
 ### Step 3. Bundles and executor (Converter)
 
 - One bundle per depth in today's format, names prefixed by depth (`in150_`, `in265_`), each with its offset report. One
