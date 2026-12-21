@@ -473,7 +473,7 @@ def _arrival(points):
     return v / np.linalg.norm(v)
 
 
-def _tangent_pairs(guide_rows, names, axis, tip, blunt, span, approach_rows, tip_fraction):
+def _tangent_pairs(guide_rows, names, axis, tip, blunt, span, approach_rows, tip_fraction, end_move_mm=END_MOVE_MM):
     """The inner tip's tangent pairs, from the inner guides' own geometry, end-corrected and checked.
 
     The inner body closes on a ridge: its closing sections shrink along their own chord line onto the tip, the
@@ -488,7 +488,7 @@ def _tangent_pairs(guide_rows, names, axis, tip, blunt, span, approach_rows, tip
     nearest the tip's chord position.
 
     Each gated pair's guides get the outer guides' end correction (guides.end_correction): the last approach row
-    is moved, by at most END_MOVE_MM, so the natural cubic SolidWorks draws arrives square to the span along the
+    is moved, by at most end_move_mm, so the natural cubic SolidWorks draws arrives square to the span along the
     pair's common direction. The pair is then checked against swcom.GUIDE_TANGENT_LIMIT_DEG.
     """
     from ..swcom import GUIDE_TANGENT_LIMIT_DEG
@@ -527,7 +527,7 @@ def _tangent_pairs(guide_rows, names, axis, tip, blunt, span, approach_rows, tip
                     raise offset.OffsetRefusal(f"Guide {names[key][0]} has no approach row to end-correct")
                 rows = guide_rows[key]
                 try:
-                    corrected, span_move, plane_move, _, _ = end_correction(rows, span, target, END_MOVE_MM)
+                    corrected, span_move, plane_move, _, _ = end_correction(rows, span, target, end_move_mm)
                 except ValueError as error:
                     raise offset.OffsetRefusal(f"Guide {names[key][0]}: {error}") from error
                 rows[-2] = corrected

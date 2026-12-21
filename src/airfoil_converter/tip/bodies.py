@@ -32,6 +32,9 @@ ROW_RATIOS = (0.60, 0.65)
 # The most a guide may turn between two rows near the tip. The outer sections do not carry the outer guides' last rows,
 # so this is what S3F's own outer guides turn there, which SolidWorks builds.
 TURN_LIMIT_DEG = 26.11
+# The last row before the tip may move this far to bring two guides in line there. S3F needs 0.00005 mm; a cap three
+# times as long needs 0.001, still far under the 0.01 mm the printer can show.
+END_MOVE_MM = 0.002
 GAP_FRACTIONS = (0.25, 0.5, 0.75)
 
 
@@ -250,7 +253,8 @@ def _close(wing, body, depth, placed, fractions, turn_limit, note):
     guides = {key: np.vstack([*rows[key], tip]) for key in names}
     used = {key: list(range(len(approach[key]))) for key in names}
     dropped = inner._truncate_arrival(guides, approach, used, names, turn_limit)
-    pairs, readings = inner._tangent_pairs(guides, names, drawn[-1]["axis"], tip, False, cap.up, approach, CLOSE_AT)
+    pairs, readings = inner._tangent_pairs(guides, names, drawn[-1]["axis"], tip, False, cap.up, approach, CLOSE_AT,
+                                           END_MOVE_MM)
     note(f"{d:g} mm: guides at row ratio {ratio:g}")
 
     levels = [level, *reached]
