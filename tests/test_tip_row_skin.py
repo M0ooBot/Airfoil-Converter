@@ -370,6 +370,28 @@ def test_a_search_the_secant_loses_is_bracketed():
     assert offset._bracketed(lambda s: 1 + 0 * s, lost, np.ones(2), 2.0, -0.5, 10.0)[0].tolist() == lost.tolist()
 
 
+UNEVEN = (0.0, 40.0, 120.0, 120.5, 121.0, 200.0, 280.0)
+
+
+def test_a_search_the_secant_loses_in_a_section_is_bracketed_there(monkeypatch):
+    # stations 80 mm and 0.5 mm apart: the plane search's parameter jumps there and the secant loses some points
+    wing = wing_of(straight(UNEVEN, chord=lambda s: 200.0 - 0.3 * s, sweep=0.5))
+    rescued, real = [], offset._bracketed
+
+    def spy(*args, **kwargs):
+        found = real(*args, **kwargs)
+        rescued.append(int((found[1] <= offset.PLANE_MISS_LIMIT_MM).sum()))
+        return found
+
+    monkeypatch.setattr(offset, "_bracketed", spy)
+    section = wing.section(wing.plane_at(3.5), 1.5, 3.5)
+    assert sum(rescued) > 10
+    assert np.abs(wing.skin.wall(section["points"]) - 1.5).max() < 1e-6
+    monkeypatch.setattr(offset, "_bracketed", lambda g, s, miss, *args, **kwargs: (s, miss))
+    with pytest.raises(offset.OffsetRefusal):
+        wing.section(wing.plane_at(3.5), 1.5, 3.5)
+
+
 def test_a_piece_short_of_the_depth_anywhere_is_not_kept(monkeypatch):
     # a section crossing itself (the reader refuses it, so it is let through here) leaves an offset piece that is
     # clear at most points but 6e-3 mm short between them
