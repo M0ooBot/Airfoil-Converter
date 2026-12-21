@@ -109,7 +109,7 @@ class RowSkin(offset.OuterSkin):
         if len(n):
             a, b, dist, foot = offset._station_foot(self._wing_eval, points[n], i.astype(float), s1[n], bounds)
             self._keep(points, out, best, n, dist, foot, a, b, None)
-        # along the span through its row
+        # along the span through its row (this row only: it can miss at a swept kink, INNER-BODIES.md step 1)
         reach = self.SPAN_SAMPLES
         near = np.searchsorted(0.5 * (self.sigmas[1:] + self.sigmas[:-1]), s1)
         span = self.sigmas[np.clip(near[:, None] + np.arange(-reach, reach + 1), 0, len(self.sigmas) - 1)]

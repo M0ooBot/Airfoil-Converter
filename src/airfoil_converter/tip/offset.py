@@ -863,7 +863,10 @@ def inner_section(patch, plane, d, start, skin, samples=None, valid_tolerance=VA
     # no crossing found, so a piece mostly clear and nowhere short by more than a hair is kept too.
     cuts = sorted(nodes)
     spans = list(zip(cuts, cuts[1:] + [cuts[0] + n])) if cuts else [(0, n)]
-    bare = [m for m, (lo, hi) in enumerate(spans) if hi - lo < 2]          # with no point inside: measure its middle
+    # A piece with no point inside is measured at its middle. It takes two crossings within about 1e-5 mm on one skin,
+    # as where a blunt edge is just closing. No test turns on the answer: where such pieces were found, the section
+    # came out the same with them kept or dropped.
+    bare = [m for m, (lo, hi) in enumerate(spans) if hi - lo < 2]
     middles = [0.5 * (pts3[spans[m][0] % n] + pts3[spans[m][1] % n]) for m in bare]
     known = np.array([base.get(w, -1) for w in where])
     fresh = np.flatnonzero(known < 0)

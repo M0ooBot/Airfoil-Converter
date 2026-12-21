@@ -3,6 +3,8 @@
 import copy
 import json
 import math
+from hashlib import sha256
+from pathlib import Path
 
 import pytest
 
@@ -212,10 +214,9 @@ def test_points_moved_round_a_blunt_section_are_refused(by, message):
 @pytest.mark.parametrize("sections, point, start, message", [
     ((0, 1, 2), 79, 80, "point 80 .nose_index. is not the most forward point: point 79"),
     ((0, 1, 2), 60, 61, "point 60 turns back along the chord"),
-    ((1,), 40, 40, "In section s01, point 40 stands 0.0011 of the chord from its place on s00"),
 ])
 def test_a_point_may_stand_a_thousandth_of_the_chord_out_of_place(sections, point, start, message):
-    # as far as Wing Builder's exporter lets it: ahead of the nose, behind the point before it, or off its place
+    # as far as Wing Builder's exporter lets it: ahead of the nose, or behind the point before it
     def moved(by):
         document_ = document(straight((0.0, 10.0, 20.0), chord=lambda s: 100.0))
         for n in sections:
@@ -226,6 +227,32 @@ def test_a_point_may_stand_a_thousandth_of_the_chord_out_of_place(sections, poin
     assert len(read(moved(0.0009)).points) == 3
     with pytest.raises(outer_file.OuterFileError, match=message):
         read(moved(0.0011))
+
+
+def test_an_airfoil_may_change_along_the_span_but_not_turn_by_a_point(monkeypatch):
+    # S1221 and USA 35B at Wing Builder's 481 places: point for point they stand up to 0.0038 of the chord apart
+    monkeypatch.setitem(globals(), "HALF", 240)
+    with np.load(Path(__file__).with_name("s1221-usa35b-profiles.npz")) as data:
+        root, tip = data["s1221"], data["usa35b"]
+    blend = document([place(100.0 * ((1 - f) * root + f * tip), 300.0 * f * OUTBOARD) for f in np.linspace(0, 1, 7)])
+    outer = read(blend)
+    along = np.array([p.to_2d(loop_)[:, 0] for p, loop_ in zip(outer.planes, outer.points)])
+    along /= 0.5 * (along[:, :1] + along[:, -1:])
+    assert 0.0037 < np.abs(along[-1] - along[0]).max() < 0.0039
+    for n in (1, 6):
+        for by in (1, -1):
+            turned = copy.deepcopy(blend)
+            roll(n, by)(turned)
+            with pytest.raises(outer_file.OuterFileError, match=f"In section s0{n}, point .* from its place on s00"):
+                read(turned)
+
+
+def test_the_example_shared_with_wing_builder_reads():
+    data = Path(__file__).with_name("fixtures").joinpath("wing-outer-sections-example.json").read_bytes()
+    # the same bytes as Wing Builder's tests/fixtures: change both or neither
+    assert sha256(data).hexdigest() == "7493be6b049c9b8ee983f7beea12194e4fcbbb9fedb3a20813f5f3e8b682ac12"
+    outer = outer_file.parse_outer_sections(data)
+    assert set(outer.kinds) == {"wing", "winglet", "cap"} and outer.tip_point is not None
 
 
 def test_sections_whose_planes_meet_outside_them_do_not_cross():
@@ -239,7 +266,6 @@ def test_sections_whose_planes_meet_outside_them_do_not_cross():
 def test_the_distance_finds_the_nearer_of_two_feet_round_a_creased_nose():
     # four sections of Wing B's winglet: round its creased nose at 0.8 mm the cloud's seeds all fell on the upper
     # skin while the foot was ten rows away on the lower one, and the wall read up to 0.0095 mm thick
-    from pathlib import Path
     from types import SimpleNamespace
 
     data = np.load(Path(__file__).with_name("wing-b-winglet-s013-s016.npz"))

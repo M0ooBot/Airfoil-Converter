@@ -18,9 +18,11 @@ FORMAT = "wing-outer-sections"
 VERSION = 1
 KINDS = ("wing", "winglet", "cap")
 PLANAR_MM = 1e-6
-# How far along the chord, as a fraction of it, a point may stand ahead of the nose, behind the one before it or off
-# its place on the first section. Wing Builder's exporter allows as much (its PLACE_FRACTION); 1e-9 is for round-off.
-PLACE_FRACTION = 1e-3 + 1e-9
+# How far along the chord, as a fraction of it, a point may stand ahead of the nose or behind the one before it, and
+# off its place on the first section. The second is wider because an airfoil that changes along the span moves its
+# points (S1221 to USA 35B by 0.0038). Wing Builder's exporter allows as much; 1e-9 is for round-off.
+BACK_FRACTION = 1e-3 + 1e-9
+PLACE_FRACTION = 5e-3 + 1e-9
 
 
 class OuterFileError(ValueError):
@@ -168,7 +170,7 @@ def _plane(name, loop, nose, root_normal):
     plane = Plane(loop[nose], a, np.cross(normal, a))
     outline = plane.to_2d(loop)
     along = outline[:, 0]
-    slack = PLACE_FRACTION * 0.5 * (along[0] + along[-1])
+    slack = BACK_FRACTION * 0.5 * (along[0] + along[-1])
     if along.min() < -slack:
         raise OuterFileError(f"In section {name}, point {nose} (nose_index) is not the most forward point: "
                              f"point {along.argmin()} is")

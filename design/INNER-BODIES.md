@@ -96,9 +96,12 @@ committed in both repos as a test fixture (byte-identical).
 - Full double precision, no rounding. The reader refuses an unknown version, non-finite numbers, crossing or repeated
   sections, and uneven point counts, naming the section. It also refuses, naming the section: a nose_index that is not
   the section's most forward point, points that do not run upper trailing edge, nose, lower trailing edge (each half
-  moving steadily along the chord), points that are not at the same place along the chord as on the first section (each of
-  these three to within 1e-3 of the chord, as the exporter allows), a section that crosses itself, axes that are not right-handed (outboard = up x aft)
-  or whose aft runs forward along the first section, and a tip_point that does not lie beyond the last section.
+  moving steadily along the chord), points that are not at the same place along the chord as on the first section, a section
+  that crosses itself, axes that are not right-handed (outboard = up x aft) or whose aft runs forward along the first
+  section, and a tip_point that does not lie beyond the last section. The first two allow 1e-3 of the chord. The place
+  along the chord allows 0.005, because an airfoil that changes along the span moves its points (S1221 to USA 35B by
+  0.0038). The exporter allows the same. A section turned round by one point shifts 0.0065 on 481 points, more on fewer.
+  With more than about 620 cosine-spaced points, or 800 evenly spaced ones, it shifts under 0.005 and is not caught.
 
 ### Step 1. One skin model for every wing (Converter, `tip/offset.py`)
 
@@ -109,6 +112,14 @@ committed in both repos as a test fixture (byte-identical).
 - A section that has run out ends the body; it is no longer a refusal (`sharp_offset`, `inner_geometry`). `find_tip`'s search along
   the cap span becomes a run-out search along the stations.
 - Add stations where the wall between them leaves 0.005 mm. Do not widen the limit.
+
+Known limits, left as they are:
+
+- The reader accepts a section whose points are slid 2 to 3 places round the nose. The body can then be up to 0.04 mm off
+  with no warning. No known generator writes such a file.
+- At a swept kink along the span the distance search can read up to about 0.06 mm too much wall, because it looks for the
+  second foot on one row only. Wing Builder's bends are smooth, so no current wing has one. The check of the built STEP
+  measures separately and would show it.
 
 ### Step 2. Closing cap, pairs and rounding (Converter)
 
