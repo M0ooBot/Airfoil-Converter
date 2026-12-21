@@ -142,6 +142,7 @@ def is_flat(face):
 
 def closest_on_triangles(p, tri):
     """The nearest point of each triangle tri[i] (N, 3, 3) to p[i], and its barycentric weights (Ericson's regions)."""
+    tri = np.asarray(tri, float)
     a, b, c = tri[:, 0], tri[:, 1], tri[:, 2]
     dot = lambda x, y: (x * y).sum(axis=1)  # noqa: E731
     ab, ac = b - a, c - a
@@ -216,10 +217,10 @@ class Face:
             a, b, c = np.moveaxis(todo[long][np.arange(int(long.sum()))[:, None], turn], 1, 0)
             half = 0.5 * (a + b)
             todo = np.concatenate([np.stack([a, half, c], 1), np.stack([half, b, c], 1)])
-        self.mesh = np.concatenate(done)                                         # (T, 3, xyzuv)
-        centres = self.mesh[:, :, :3].mean(axis=1)
+        self.mesh = np.concatenate(done).astype(np.float32)                    # (T, 3, xyzuv), only to start from
+        centres = self.mesh[:, :, :3].mean(axis=1, dtype=float)
         self.centres = cKDTree(centres)
-        self.reach = float(np.linalg.norm(self.mesh[:, :, :3] - centres[:, None], axis=2).max())
+        self.reach = float(np.linalg.norm(self.mesh[:, :, :3] - centres[:, None], axis=2).max()) + 1e-3
 
     def starts(self, points):
         """Where to start the search for each point's nearest point on the face: the nearest point of each part of the
@@ -245,7 +246,7 @@ class Face:
         np.minimum.at(best, rows, dist)
         keep = dist <= best[rows] + START_MM
         rows, foot = rows[keep], foot[keep]
-        uv = (weights[keep][:, :, None] * self.mesh[parts[keep], :, 3:]).sum(axis=1)
+        uv = (weights[keep][:, :, None] * self.mesh[parts[keep], :, 3:].astype(float)).sum(axis=1)
         first = np.unique(np.column_stack([rows, np.floor(foot / MESH_MM)]), axis=0, return_index=True)[1]
         return best, rows[first], uv[first]
 
@@ -381,16 +382,16 @@ class Body:
         face (None where the normal cannot say), and whether it was cut away from the face."""
         points = np.asarray(points, float)
         out, inside, cut = np.full(len(points), np.inf), np.full(len(points), None, dtype=object), np.zeros(len(points), bool)
-        if not len(points):
-            return out, inside, cut
-        found = [(n, *self.faces[n].starts(points)) for n in faces]
-        mesh = np.min([f[1] for f in found], axis=0)
-        for n, near, rows, uv in found:
-            use = near[rows] <= mesh[rows] + START_MM
-            for i, (u, v) in zip(rows[use].tolist(), uv[use]):
-                dist, side, gone = self.faces[n].foot(points[i], u, v)
-                if dist < out[i]:
-                    out[i], inside[i], cut[i] = dist, side, gone
+        for lo in range(0, len(points), 2000):                                   # a few at a time, for memory
+            here = points[lo:lo + 2000]
+            found = [(n, *self.faces[n].starts(here)) for n in faces]
+            mesh = np.min([f[1] for f in found], axis=0)
+            for n, near, rows, uv in found:
+                use = near[rows] <= mesh[rows] + START_MM
+                for i, (u, v) in zip((rows[use] + lo).tolist(), uv[use]):
+                    dist, side, gone = self.faces[n].foot(points[i], u, v)
+                    if dist < out[i]:
+                        out[i], inside[i], cut[i] = dist, side, gone
         return out, inside, cut
 
     def gap(self, points):
