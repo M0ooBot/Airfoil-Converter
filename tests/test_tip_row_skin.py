@@ -111,7 +111,10 @@ def swap_points(n):
 
 
 def roll(n, by):
-    return lambda document: document["sections"][n].update(points=np.roll(document["sections"][n]["points"], by, axis=0).tolist())
+    def apply(document):
+        section = document["sections"][n]
+        section["points"] = np.roll(section["points"], by, axis=0).tolist()
+    return apply
 
 
 def swap_two(n, i):
@@ -172,9 +175,11 @@ def lean_back(document):
     (swap_points(0), "s00 does not run from its upper trailing edge"),
     (swap_points(1), "s01 repeats s00 or does not stand outboard"),
     (lean_back, "Sections s01 and s02 cross"),
-    (change(["nose_index"], HALF - 10), "In section s00, point 70 \\(nose_index\\) is not the most forward point: point 80"),
+    (change(["nose_index"], HALF - 10), "In section s00, point 70 \\(nose_index\\) is not the most forward point: "
+                                        "point 80"),
     (change(["nose_index"], HALF + 25), "In section s00, point 105 \\(nose_index\\) is not the most forward"),
-    (swap_two(1, 30), "s01 does not run from its upper trailing edge to the nose to the lower one: point 31 turns back"),
+    (swap_two(1, 30), "s01 does not run from its upper trailing edge to the nose to the lower one: point 31 turns "
+                      "back"),
     (figure_eight, "Section s01 crosses itself"),
     (flip_up_and_aft, "The axes do not match the sections: aft points forward along s00"),
     (change(["tip_point"], [-5.0, 0.0, -50.0]), "tip_point does not lie beyond the last section, s02"),
