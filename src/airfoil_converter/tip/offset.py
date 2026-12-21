@@ -117,6 +117,16 @@ class RowSurface:
         value, first, curvature = _cubic(y0, y1, m0, m1, h, f)
         return value, first * h, curvature * h * h
 
+    def points_at(self, sigma):
+        """Every row's point at each sigma: rows_at's first answer alone."""
+        k = np.clip(np.floor(sigma).astype(int), 0, self.K - 2)
+        B = (sigma - k)[:, None]
+        A = 1.0 - B
+        h = (self.knots[:, k + 1] - self.knots[:, k]).T
+        rows = A[..., None] * np.swapaxes(self.rows[:, k], 0, 1) + B[..., None] * np.swapaxes(self.rows[:, k + 1], 0, 1)
+        return rows + ((A**3 - A) * h * h / 6.0)[..., None] * np.swapaxes(self.second[:, k], 0, 1) + (
+            (B**3 - B) * h * h / 6.0)[..., None] * np.swapaxes(self.second[:, k + 1], 0, 1)
+
     def _rows_near(self, sigma, take):
         """rows_at for the rows take[n] of each sigma[n] only: (N, width, 3) each, the same numbers."""
         k = np.clip(np.floor(sigma).astype(int), 0, self.K - 2)
@@ -413,11 +423,12 @@ def _newton_foot(evaluate, p, a, b, bounds, iterations=50):
     (alo, ahi), (blo, bhi) = bounds
     a, b = a.astype(float).copy(), b.astype(float).copy()
     active = np.ones(len(a), bool)
+    held = [np.array(v) for v in evaluate(a, b)]          # the patch at each point's (a, b), kept as they move
     for _ in range(iterations):
         if not active.any():
             break
         idx = np.flatnonzero(active)
-        X, Xa, Xb, Xaa, Xab, Xbb = evaluate(a[idx], b[idx])
+        X, Xa, Xb, Xaa, Xab, Xbb = (v[idx] for v in held)
         r = X - p[idx]
         F = (r * r).sum(1)
         ga, gb = (r * Xa).sum(1), (r * Xb).sum(1)
@@ -443,8 +454,11 @@ def _newton_foot(evaluate, p, a, b, bounds, iterations=50):
             j = np.flatnonzero(pending)
             ta = np.clip(a[idx[j]] + scale[j] * da[j], alo, ahi)
             tb = np.clip(b[idx[j]] + scale[j] * db[j], blo, bhi)
-            Ft = ((evaluate(ta, tb)[0] - p[idx[j]]) ** 2).sum(1)
+            tried = evaluate(ta, tb)
+            Ft = ((tried[0] - p[idx[j]]) ** 2).sum(1)
             ok = Ft <= F[j] * (1 + 1e-15) + 1e-300
+            for v, new in zip(held, tried):
+                v[idx[j[ok]]] = new[ok]
             na[j[ok]], nb[j[ok]] = ta[ok], tb[ok]
             pending[j[ok]] = False
             scale[j[~ok]] *= 0.5
@@ -452,8 +466,7 @@ def _newton_foot(evaluate, p, a, b, bounds, iterations=50):
         a[idx], b[idx] = na, nb
         # done when the point stops moving or no step along the Newton direction lowers the distance
         active[idx[(moved < 1e-13) | pending]] = False
-    X = evaluate(a, b)[0]
-    return a, b, np.linalg.norm(X - p, axis=1), X
+    return a, b, np.linalg.norm(held[0] - p, axis=1), held[0]
 
 
 # A foot whose residual leans more than this (mm) along the surface is not a foot: the search stopped short.
@@ -807,7 +820,8 @@ def inner_section(patch, plane, d, start, skin, samples=None, valid_tolerance=VA
 
     ev = [b.at(q) for b, q in zip(branches, qs)]
     xy, pts3, where = chain(ev)
-    base_clear, _ = clear(pts3)
+    base_clear, base_nearly = clear(pts3)
+    base = {w: k for k, w in enumerate(where)}
     if not base_clear.any():
         return None
     n = len(xy)
@@ -849,15 +863,23 @@ def inner_section(patch, plane, d, start, skin, samples=None, valid_tolerance=VA
     # no crossing found, so a piece mostly clear and nowhere short by more than a hair is kept too.
     cuts = sorted(nodes)
     spans = list(zip(cuts, cuts[1:] + [cuts[0] + n])) if cuts else [(0, n)]
-    probes, owner = [], []
+    bare = [m for m, (lo, hi) in enumerate(spans) if hi - lo < 2]          # with no point inside: measure its middle
+    middles = [0.5 * (pts3[spans[m][0] % n] + pts3[spans[m][1] % n]) for m in bare]
+    known = np.array([base.get(w, -1) for w in where])
+    fresh = np.flatnonzero(known < 0)
+    is_clear, nearly = base_clear[known], base_nearly[known]
+    if len(fresh) + len(bare):
+        fresh_clear, fresh_nearly = clear(np.vstack([pts3[fresh], *middles]))
+        is_clear[fresh], nearly[fresh] = fresh_clear[:len(fresh)], fresh_nearly[:len(fresh)]
+    kept = []
     for m, (lo, hi) in enumerate(spans):
-        inside = np.arange(lo + 1, hi)
-        probes.append(pts3[inside % n] if len(inside) else (0.5 * (pts3[lo % n] + pts3[hi % n]))[None])
-        owner += [m] * len(probes[-1])
-    is_clear, nearly = clear(np.vstack(probes))
-    owner = np.array(owner)
-    kept = [span for m, span in enumerate(spans)
-            if np.all(nearly[owner == m]) and (np.all(is_clear[owner == m]) or np.mean(is_clear[owner == m]) > 0.5)]
+        inside = np.arange(lo + 1, hi) % n
+        ok, close = is_clear[inside], nearly[inside]
+        if m in bare:
+            at = len(fresh) + bare.index(m)
+            ok, close = fresh_clear[at:at + 1], fresh_nearly[at:at + 1]
+        if np.all(close) and (np.all(ok) or np.mean(ok) > 0.5):
+            kept.append((lo, hi))
     if not kept:
         return None
     starts = {lo % n: (lo, hi) for lo, hi in kept}
