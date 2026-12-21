@@ -584,9 +584,11 @@ def _base_samples(patch):
 
 
 # An offset point counts as clear of the rest of the skin down to this much under d, and as nearly clear, within a hair
-# of it, down to NEARLY_CLEAR_MM under.
+# of it, down to NEARLY_CLEAR_MM under. A piece between two different crossings that comes within FOLD_NEAR_MM of d
+# everywhere is sampled more closely before it is dropped.
 VALID_TOLERANCE_MM = 1e-7
 NEARLY_CLEAR_MM = 5e-4
+FOLD_NEAR_MM = 1e-2
 # Samples between two points of an offset where it may fold back unseen (inner_section's refold). 9 were enough for
 # every fold found on real airfoils, 5 were not; a second round was never needed.
 FOLD_SAMPLES = 17
@@ -624,9 +626,9 @@ def inner_section(patch, plane, d, start, skin, samples=None, valid_tolerance=VA
         return xy, pts, where
 
     def clear(points):
-        """Which points are clear of the rest of the skin, and which are within a hair of it."""
+        """Which points are clear of the rest of the skin, which are within a hair of it, and which are near it."""
         wall = skin.distance(points)["distance"]
-        return wall >= d - valid_tolerance, wall >= d - NEARLY_CLEAR_MM
+        return wall >= d - valid_tolerance, wall >= d - NEARLY_CLEAR_MM, wall >= d - FOLD_NEAR_MM
 
     def crossings_of(xy, where):
         closed = np.vstack([xy, xy[:1]])
@@ -651,7 +653,7 @@ def inner_section(patch, plane, d, start, skin, samples=None, valid_tolerance=VA
 
     ev = [b.at(q) for b, q in zip(branches, qs)]
     xy, pts3, where = chain(ev)
-    base_clear, base_nearly = clear(pts3)
+    base_clear, base_nearly, base_near = clear(pts3)
     base = {w: k for k, w in enumerate(where)}
     if not base_clear.any():
         return None
@@ -691,7 +693,10 @@ def inner_section(patch, plane, d, start, skin, samples=None, valid_tolerance=VA
         nodes[ka], nodes[kb] = kb, ka
     # pieces between nodes round the closed polyline; a piece is kept when every point inside it is at least d from
     # the rest of the skin. Where the nose is about as round as d its offset may fold back by less than a sample, with
-    # no crossing found, so a piece mostly clear and nowhere short by more than a hair is kept too.
+    # no crossing found, so a piece mostly clear and nowhere short by more than a hair is kept too. So is a piece
+    # nowhere short by more than a hair that runs between two different crossings (through): where the skin is about
+    # as round as d along a stretch, the offset there lies within rounding of the wall and most of its points may read
+    # short. A loop, whose two ends are one crossing, still needs most of its points clear.
     cuts = sorted(nodes)
     spans = list(zip(cuts, cuts[1:] + [cuts[0] + n])) if cuts else [(0, n)]
     # A piece with no point inside is measured at its middle. It takes two crossings within about 1e-5 mm on one skin,
@@ -701,20 +706,22 @@ def inner_section(patch, plane, d, start, skin, samples=None, valid_tolerance=VA
     middles = [0.5 * (pts3[spans[m][0] % n] + pts3[spans[m][1] % n]) for m in bare]
     known = np.array([base.get(w, -1) for w in where])
     fresh = np.flatnonzero(known < 0)
-    is_clear, nearly = base_clear[known], base_nearly[known]
+    is_clear, nearly, near = base_clear[known], base_nearly[known], base_near[known]
     if len(fresh) + len(bare):
-        fresh_clear, fresh_nearly = clear(np.vstack([pts3[fresh], *middles]))
-        is_clear[fresh], nearly[fresh] = fresh_clear[:len(fresh)], fresh_nearly[:len(fresh)]
+        fresh_clear, fresh_nearly, fresh_near = clear(np.vstack([pts3[fresh], *middles]))
+        is_clear[fresh], nearly[fresh], near[fresh] = (fresh_clear[:len(fresh)], fresh_nearly[:len(fresh)],
+                                                       fresh_near[:len(fresh)])
     kept, folds = [], []
     for m, (lo, hi) in enumerate(spans):
         inside = np.arange(lo + 1, hi) % n
-        ok, close = is_clear[inside], nearly[inside]
+        ok, close, by = is_clear[inside], nearly[inside], near[inside]
         if m in bare:
             at = len(fresh) + bare.index(m)
             ok, close = fresh_clear[at:at + 1], fresh_nearly[at:at + 1]
-        if np.all(close) and (np.all(ok) or np.mean(ok) > 0.5):
+        through = m not in bare and nodes.get(lo % n) != hi % n
+        if np.all(close) and (np.all(ok) or np.mean(ok) > 0.5 or through):
             kept.append((lo, hi))
-        elif np.mean(ok) > 0.5 and m not in bare:
+        elif (np.mean(ok) > 0.5 or (through and np.all(by))) and m not in bare:
             folds.append(inside[~ok])
     if folds and refold:
         # A piece mostly clear but somewhere short: where a skin curves a little tighter than d away from the nose, its

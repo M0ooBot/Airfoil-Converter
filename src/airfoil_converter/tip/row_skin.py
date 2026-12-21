@@ -25,6 +25,8 @@ SKIN_SAMPLES = 240
 # The end of the offset is found to this much of height, the deepest offset to this much of depth.
 END_TOLERANCE_MM = 1e-5
 DEPTH_TOLERANCE_MM = 1e-4
+# Where the centre plane refuses an offset outright, deeper ones are tried this many hundredths of a mm past it.
+WINDOW_STEPS = 10
 # Where the wall is read between two written sections, as fractions of the gap.
 GAP_FRACTIONS = tuple(np.linspace(0.1, 0.9, 9))
 REREAD_GAPS = 3
@@ -101,6 +103,13 @@ class RowSkin(offset.OuterSkin):
         points = self.wing.surface.points
         self.frames = np.array([[p.a, p.b] for p in planes])                                       # (K, 2, 3)
         self.crossed = any(_crossing(plane.to_2d(loop)) for plane, loop in zip(planes, points))
+        # the spanwise cubic can close a blunt edge past zero between two stations, as where it shuts and stays shut
+        between = (np.arange(len(points) - 1)[:, None] + np.array([0.25, 0.5, 0.75])).ravel()
+        k = np.floor(between).astype(int)
+        f = (between - k)[:, None, None]
+        frames = (1 - f) * self.frames[k] + f * self.frames[k + 1]
+        flat = np.einsum("nmj,nij->nmi", self.wing.surface.points_at(between), frames)
+        self.crossed = self.crossed or any(_crossing(loop) for loop in flat)
         # a section's own curve bows this far off the straight lines the check draws through its points
         half = np.arange(self.wing.surface.M - 1) + 0.5
         bow = [np.linalg.norm(self.wing.surface.sample(float(k), half) - 0.5 * (loop[:-1] + loop[1:]), axis=1).max()
@@ -334,12 +343,17 @@ class OuterWing:
             if failed:
                 # a section too thin to trace just before the end is the end; one with more wing past it is not
                 raise offset.OffsetRefusal(f"No inner section at {self.outer.names[failed[0]]} with an offset of "
-                                           f"{d:g} mm: {failed[1]}")
+                                           f"{d:g} mm: {failed[1]}{self._deeper_builds(failed[0], d)}")
             if ended:
                 resumes = self.outer.names[k]
                 break
             sections.append(section)
         if not sections:
+            deeper = self._deeper_builds(0, d) if failed and failed[0] == 0 else ""
+            if deeper:
+                # refused rather than run out, and a deeper offset builds: name that, not a shallower one
+                raise offset.OffsetRefusal(f"An offset of {d:g} mm is refused at {self.outer.names[0]}, in the centre "
+                                           f"plane: {failed[1]}{deeper}")
             raise offset.OffsetRefusal(f"An offset of {d:g} mm leaves no section at {self.outer.names[0]}, in the "
                                        f"centre plane. The deepest offset that works is {self._deepest_body():.2f} mm")
         end, ran_out = self._end(len(sections) - 1, d, limit)
@@ -367,14 +381,23 @@ class OuterWing:
             lo, hi = (mid, hi) if test(mid) else (lo, mid)
         return float(lo)
 
+    def _builds(self, k, steps):
+        """Whether an offset of steps hundredths of a mm has a section at station k."""
+        try:
+            return self.station(k, steps / 100) is not None
+        except offset.OffsetRefusal:
+            return False
+
+    def _deeper_builds(self, k, d):
+        """Where station k refuses depth d but a little deeper builds, a sentence that says so; else nothing. Refusals
+        can come in a window, and halving from the deepest that works would land under it."""
+        first = math.floor(100 * d + 1e-6) + 1
+        deeper = next((s for s in range(first, first + WINDOW_STEPS) if self._builds(k, s)), None)
+        return "" if deeper is None else f". An offset of {deeper / 100:.2f} mm builds there"
+
     def _deepest_body(self):
         """The deepest offset, in hundredths, with a section in the centre plane."""
-        def works(steps):
-            try:
-                return self.station(0, steps / 100) is not None
-            except offset.OffsetRefusal:
-                return False
-
+        works = lambda steps: self._builds(0, steps)  # noqa: E731
         steps = math.floor(100 * min(self.deepest(0), self._short_of_last(0)))
         low, high = 0, steps + 1
         while high - low > 1:                            # the first try is nearly always the answer

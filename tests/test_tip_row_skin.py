@@ -429,6 +429,46 @@ def test_a_point_off_a_sharp_edge_is_outside():
     assert np.abs(wing.skin.wall(around) + 2.0).max() < 0.01
 
 
+def test_an_edge_the_span_takes_past_shut_between_stations_counts_as_crossed():
+    # the edge shuts at the fifth station and stays shut; the spanwise cubic takes it past shut just before
+    gaps = [2.0, 1.5, 1.0, 0.5, 0.0, 0.0, 0.0]
+    wing = wing_of(straight(np.linspace(0.0, 300.0, 7), chord=lambda s: 150.0 - 0.45 * s, sweep=0.2, camber=0.03,
+                            thick=0.5, strip=lambda s: gaps[round(s / 50.0)]))
+    assert not any(outer_file._crossing(plane.to_2d(loop)) for plane, loop in zip(wing.planes, wing.outer.points))
+    assert wing.skin.crossed
+    plane = wing.plane_at(4.4)
+    height = np.ptp(plane.to_2d(wing.skin.wing.surface.points_at(np.array([4.4]))[0])[:, 1])
+    assert wing.deepest(4.4) <= 0.5 * height          # it read 3.91 mm in a section 3.59 mm thick
+
+
+def test_a_section_leaning_past_upright_is_read_in_its_own_frame():
+    # a winglet curling inboard past upright, its skins crossed by a hair at the edge
+    leans = np.radians(np.linspace(0.0, 120.0, 7))
+    wing = wing_of([place(loop(100.0, strip=-0.004), 100.0 * (math.sin(a) * OUTBOARD + (1 - math.cos(a)) * UP), a)
+                    for a in leans])
+    assert wing.skin.crossed
+    rows = wing.skin.wing.surface.points_at(np.linspace(0.25, 5.75, 23))
+    chord = np.arange(5, HALF - 10, 5)
+    middles = 0.5 * (rows[:, chord] + rows[:, 2 * HALF - chord]).reshape(-1, 3)
+    assert wing.skin.wall(middles).min() > 0.1
+
+
+def test_a_point_off_a_twisted_blunt_edge_is_outside():
+    # twisted 60 degrees by the tip: off the corners of its edge, the root's chord is no guide to which side is in
+    def turned(outline, degrees):
+        r = math.radians(degrees)
+        return outline @ np.array([[math.cos(r), -math.sin(r)], [math.sin(r), math.cos(r)]])
+
+    spans = (0.0, 30.0, 70.0, 100.0)
+    wing = wing_of([place(turned(loop(100.0, strip=2.0), 0.6 * s), s * OUTBOARD) for s in spans])
+    away = np.radians(np.linspace(0.0, 90.0, 19))
+    for s in spans:
+        outline, r = turned(loop(100.0, strip=2.0), 0.6 * s), math.radians(0.6 * s)
+        for corner, side in ((outline[0], 1), (outline[-1], -1)):
+            off = corner + 2.0 * turned(np.column_stack([np.cos(away), side * np.sin(away)]), 0.6 * s)
+            assert wing.skin.wall(s * OUTBOARD + off[:, :1] * AFT + off[:, 1:] * UP).max() < -1.3
+
+
 def test_the_deepest_that_works_is_found_by_halving(cone, monkeypatch):
     tried = []
 
@@ -544,6 +584,39 @@ def test_a_failed_section_ends_the_body_only_where_no_wing_follows(cone, monkeyp
     at["k"] = 3                                     # the last station before 2.5 mm runs out, at 232 mm
     body = cone.offset(2.5)
     assert len(body.sections) == 3 and 3 < body.end < 4
+
+
+@pytest.mark.parametrize("stations, message", [
+    ((0,), "No inner section at s00 with an offset of 2.5 mm: does not close. An offset of 2.52 mm builds there"),
+    (range(8), "An offset of 2.5 mm is refused at s00, in the centre plane: does not close. An offset of 2.52 mm "
+               "builds there"),
+])
+def test_a_refusal_under_a_depth_that_builds_says_so(cone, monkeypatch, stations, message):
+    # refusals can come in a window under depths that build; the deepest that works, found by halving, is under it
+    real = row_skin.OuterWing.station
+
+    def station(self, k, d):
+        if k in stations and d < 2.515:
+            raise offset.OffsetRefusal("does not close")
+        return real(self, k, d)
+
+    monkeypatch.setattr(row_skin.OuterWing, "station", station)
+    with pytest.raises(offset.OffsetRefusal) as refusal:
+        cone.offset(2.5)
+    assert str(refusal.value) == message
+
+
+def test_a_piece_between_two_crossings_that_reads_a_hair_short_is_kept(monkeypatch):
+    # USA 35B at 130 mm, 2.98 mm in: just past the nose the offset folds back by about a micrometre, and the piece
+    # left between two crossings reads short by a hair (under 0.5 um) on most of its points; dropping it left the
+    # section open
+    monkeypatch.setitem(globals(), "HALF", 240)
+    with np.load(Path(__file__).with_name("s1221-usa35b-profiles.npz")) as data:
+        profile = data["usa35b"]
+    wing = wing_of([place(c * profile, f * (150.0 * OUTBOARD + 60.0 * AFT))
+                    for c, f in zip((130.0, 120.0, 110.0, 100.0), np.linspace(0.0, 1.0, 4))])
+    section = wing.station(0, 2.9762)
+    assert np.abs(wing.skin.wall(section["points"]) - 2.9762).max() < offset.NEARLY_CLEAR_MM
 
 
 def test_a_section_that_is_lost_is_not_taken_for_the_end(cone, monkeypatch):
