@@ -1,7 +1,6 @@
-"""The inward offset of a round-capped wing: inner sections, the inner tip, the inner bundle."""
+"""The inward offset of a round-capped wing: its outer skin, inner sections, and the inner bundle beside the outer one."""
 
 import json
-import math
 
 import pytest
 
@@ -9,7 +8,7 @@ np = pytest.importorskip("numpy")
 interpolate = pytest.importorskip("scipy.interpolate")
 
 from airfoil_converter import writer
-from airfoil_converter.tip import build, inner, offset
+from airfoil_converter.tip import bodies, build, inner, law_wing, offset, outer_file, row_skin
 
 FRAME = {"from": "fixture XYZ", "to": "translated XYZ", "matrix": np.eye(3).tolist(), "origin_mm": [2.0, 0.0, -3.0]}
 U = np.linspace(0.0, 1.0, 101)
@@ -74,7 +73,7 @@ STRAIGHT = (-60.0, -20.0, -6.0, -2.0, 0.0)
 
 @pytest.fixture(scope="module")
 def straight():
-    stations, source = wing(STRAIGHT)
+    stations, source = wing(STRAIGHT, naca=True)
     outer, files, refusal = build.build_tip_offset("Test tip", stations, source, SETTINGS, 1.0,
                                                    work_dir=None, supported=True)
     assert refusal is None
@@ -100,182 +99,113 @@ def _outline_distance(points2, chord, half=Y):
     return cKDTree(dense).query(points2)[0]
 
 
+@pytest.fixture(scope="module")
+def skin():
+    """The straight wing's outer skin, from its own build."""
+    stations, source = wing(STRAIGHT, naca=True)
+    _, context = build._build_outer("Test tip", stations, source, SETTINGS, work_dir=None, supported=True)
+    return context, *law_wing.outer_wing(context)
+
+
+def test_the_outer_skin_runs_from_the_bundles_sections_into_its_cap_law(skin):
+    context, outer, data = skin
+    law, count = context["law"], len(STRAIGHT)
+    assert outer.kinds == ("wing",) * count + ("cap",) * (len(outer.names) - count) and len(outer.names) > count + 20
+    placed = np.array([section.points for section in context["build"].sections[:count]])
+    assert np.array_equal(outer.points[:count], placed)
+    assert outer.outboard.tolist() == [0, 1, 0] and outer.up.tolist() == [0, 0, 1] and outer.aft.tolist() == [1, 0, 0]
+    assert np.allclose(outer.tip_point, build.guides.to_part(law, law.tip_point))
+    # every row keeps its place on the profile: the rings are the law's own sections at one parameter a row
+    s = outer.points[count + 5, 0, 1]
+    nose = outer.nose_index
+    for skin_, rows in ((law.upper, outer.points[count + 5, nose::-1]), (law.lower, outer.points[count + 5, nose:])):
+        there = build.guides.to_part(law, law.evaluate(skin_, np.linspace(0.0, 1.0, 961), s)["P"])
+        assert np.abs(rows[[0, -1]] - there[[0, -1]]).max() < 1e-9
+        assert _curve_distance(rows, there).max() < 2e-3
+    along = [(plane.to_2d(points)[:, 0] / plane.to_2d(points)[-1, 0]) for plane, points in zip(outer.planes, outer.points)]
+    assert np.abs(np.diff(along[count - 1:-1], axis=0)).max() < 2e-3
+    # its file says the same, and the reader refuses it only because this wing does not start in the centre plane
+    document = json.loads(data)
+    assert np.array_equal([section["points"] for section in document["sections"]], outer.points)
+    assert document["format"] == outer_file.FORMAT and outer.sha256 == writer.sha256_hex(data)
+    with pytest.raises(outer_file.OuterFileError, match="off the centre plane"):
+        outer_file.parse_outer_sections(data)
+
+
+def _curve_distance(points, curve):
+    from scipy.spatial import cKDTree
+
+    return cKDTree(inner._dense(curve, 40)).query(points)[0]
+
+
+def test_the_wing_past_a_winglets_attachment_is_a_winglet_and_reads_back():
+    stations, source = wing(STRAIGHT)
+    stations["attachment_s_mm"] = -6.0
+    for station in stations["stations"]:
+        station["leading_edge"][1] += 60.0
+    source["frame"] = stations["frame"] = {**FRAME, "origin_mm": [2.0, 60.0, -3.0]}
+    _, context = build._build_outer("t", stations, source, SETTINGS, work_dir=None)
+    outer, data = law_wing.outer_wing(context)
+    assert outer.kinds[:6] == ("wing", "wing", "wing", "winglet", "winglet", "cap")
+    again = outer_file.parse_outer_sections(data)
+    assert np.array_equal(again.points, outer.points) and again.kinds == outer.kinds and again.sha256 == outer.sha256
+    assert all(np.allclose([p.a, p.b, p.n], [r.a, r.b, r.n]) for p, r in zip(again.planes, outer.planes))
+
+
+# The curves and plan of outer bundles as c420e9a wrote them, before offsets had closing caps; NumPy 2.4.6, SciPy 1.18.0.
+OUTER_AS_BEFORE = {"sharp": "fac3bfbf938d99c67a8997d924aaaa649c5bc4408935f3cb9631eac16ba53423",
+                   "blunt": "c5532c7868d5a3e2274864d3519793b333061f96bb09ebcb66046303b2ef0a72"}
+
+
+def outer_digest(files):
+    """One hash over a bundle's curves, plan and tip point."""
+    kept = {leaf: writer.sha256_hex(data) for leaf, data in files.items()
+            if leaf.endswith(".sldcrv") or leaf in ("boundary-plan.json", "tip-point.json")}
+    return writer.sha256_hex(json.dumps(kept, sort_keys=True).encode())
+
+
+@pytest.mark.parametrize("edge", OUTER_AS_BEFORE)
+def test_an_outer_bundle_without_offsets_is_what_it_always_was(edge):
+    if inner.environment() != {**inner.environment(), "numpy": "2.4.6", "scipy": "1.18.0"}:
+        pytest.skip("the digests were taken with NumPy 2.4.6 and SciPy 1.18.0")
+    strip = {"sharp": {}, "blunt": {"strip": 1.5, "naca": True}}[edge]
+    files = build.build_tip("Before", *wing(STRAIGHT[-3:], **strip), SETTINGS, work_dir=None)
+    assert outer_digest(files) == OUTER_AS_BEFORE[edge]
+
+
 def test_outer_bundle_is_unchanged_by_the_offset(straight):
     stations, source, outer, _ = straight
     assert outer == build.build_tip("Test tip", stations, source, SETTINGS, work_dir=None, supported=True)
 
 
-def test_straight_wing_inner_root_is_the_plain_2d_offset(straight):
-    *_, outer, files = straight
-    from scipy.spatial import cKDTree
-
-    halves = _plan(files)["joins"][0]["curves"]
-    rows = np.vstack([_curve(files, name) for name in halves])
-    assert np.abs(rows[:, 1] + 60.0).max() < 1e-9                 # the root plane
-    # the outer root section as SolidWorks draws it, and the inner one: a plain 2D offset on a prism
-    root = inner._dense(inner._rows(outer["Test tip_s01.sldcrv"]), 64)
-    dense = np.vstack([inner._dense(_curve(files, name), 8) for name in halves])
-    gap = cKDTree(root[:, [0, 2]]).query(dense[:, [0, 2]])[0]
-    # the model offsets the outer section through every placed point; SolidWorks draws it through the thinned rows
-    agreement = json.loads(files[inner.OFFSET_REPORT])["model"]["agreement_with_written_sections"]
-    assert agreement["passes"]
-    assert np.abs(gap - 1.0).max() < 1e-4 + agreement["max_mm"]
-    assert abs(_outline_distance(np.column_stack((rows[:, 0] - 2.0, rows[:, 2] + 3.0)), 100.0) - 1.0).max() < 1e-3
-
-
-def test_halves_are_cut_at_the_offset_nose_or_where_upper_meets_lower(straight):
-    _, _, outer, files = straight
-    plan = _plan(files)
+def test_the_inner_body_follows_the_offset_and_ends_in_its_own_cap(straight, skin):
+    *_, files = straight
+    wing_ = row_skin.OuterWing(skin[1])
     report = json.loads(files[inner.OFFSET_REPORT])
-    le = _curve(files, "inner_Test tip_le")
-    outer_le = _curve(outer, "Test tip_le")
-    creases = {c["section"]: c for c in report["creases"]}
+    plan, stations = _plan(files), json.loads(files["stations.json"])["stations"]
+    cap = report["cap"]
+    assert [s["region"] for s in stations].count("closing cap") == 1 and stations[-1]["region"] == "closing cap"
+    # its round nose, about 0.6 mm, is read in the cap as the last section has it: taken from the guides alone it was 0.03
+    # mm off and spoilt the wall in the wide gaps below, and the body was refused
+    assert stations[-1]["cut"]["how"] == "offset nose"
+    assert not cap["misses"] and cap["reach_mm"] == pytest.approx(0.35 * cap["chord_mm"])
+    start, tip = np.array(cap["start_mm"])[1], np.array(plan["tip"])
+    assert tip[1] - start == pytest.approx(cap["reach_mm"], abs=1e-6)
+    # below the cap the wall is the depth, in the cap never less
     for n, join in enumerate(plan["joins"]):
-        upper, lower = (_curve(files, name) for name in join["curves"])
-        assert np.array_equal(upper[-1], lower[0]) and np.array_equal(upper[0], lower[-1])
-        assert np.array_equal(le[n], upper[-1])
-        section = report["sections"][n]
-        if section["cut"]["how"] == "crease":
-            # where the trimmed upper and lower offsets meet (listed as a crease from 1 deg)
-            assert any(c["where"] == "nose" and c["side"] == "upper/lower" for c in section["corners"])
-            if n + 1 in creases:
-                assert any(c["is_cut"] and c["side"] == "upper/lower" for c in report["creases"]
-                           if c["section"] == n + 1)
-        else:
-            assert section["cut"]["how"] == "offset nose"
-            if section["kind"] == "wing":           # the outer leading-edge guide, offset by d
-                assert abs(np.linalg.norm(outer_le - le[n], axis=1).min() - 1.0) < 1e-6
-    assert any(s["cut"]["how"] == "crease" for s in report["sections"])     # the closing cap sections crease
-
-
-def test_guide_points_sit_at_their_chord_fraction_on_every_section(straight):
-    *_, files = straight
-    from airfoil_converter.wing import guide_tag
-
-    plan = _plan(files)
-    fractions = json.loads(files["tip-report.json"])["geometry"]["fractions"]
-    le, te = _curve(files, "inner_Test tip_le"), _curve(files, "inner_Test tip_te")
+        wall = wing_.skin.wall(np.vstack([inner._dense(_curve(files, name), 3) for name in join["curves"]])) - 1.0
+        assert wall.min() >= -inner.WALL_LIMIT_MM
+        assert wall.max() <= inner.WALL_LIMIT_MM or n == len(plan["joins"]) - 1
     for guide in plan["ops"][1]["d2"]:
-        name = guide["curve"]
-        if not ("_upper_" in name or "_lower_" in name):
-            continue
-        side = "upper" if "_upper_" in name else "lower"
-        fraction = next(f for f in fractions if name.endswith("_" + guide_tag(side, f)))
-        rows = _curve(files, name)
-        for n, join in enumerate(plan["joins"]):
-            axis = te[n] - le[n]
-            x = (rows[n] - le[n]) @ axis / (axis @ axis)
-            assert abs(x - fraction) < 1e-9
-            half = _curve(files, join["curves"][0 if "_upper_" in name else 1])
-            assert np.min(np.linalg.norm(half - rows[n], axis=1)) == 0.0
-
-
-def test_drawn_curves_hold_the_wall(straight):
-    stations, source, outer, files = straight
-    _, context = build._build_outer("Test tip", stations, source, SETTINGS, work_dir=None, supported=True)
-    *_, skin = offset.outer_model(context["law"], context["build"], context["wing_count"])
-    report = json.loads(files[inner.OFFSET_REPORT])
-    corners = np.array([c["xyz_mm"] for c in report["creases"]] or np.zeros((0, 3)))
-    for join in _plan(files)["joins"]:
-        for name in join["curves"]:
-            dense = inner._dense(_curve(files, name), 3)
-            wall = skin.distance(dense)["distance"]
-            near = (np.linalg.norm(dense[:, None] - corners[None], axis=2).min(1) < inner.TRIM_ZONE_MM
-                    if len(corners) else np.zeros(len(dense), bool))
-            assert np.abs(wall[~near] - 1.0).max() <= inner.WALL_LIMIT_MM
-            assert wall.min() >= 1.0 - inner.WALL_LIMIT_MM
-    for key in ("drawn_sections", "drawn_guides", "between_sections"):
-        assert report["wall"][key]["passes"]
-    assert report["wall"]["from_outer"]["passes"] and not report["wall"]["touches_or_crosses"]
-
-
-def test_the_inner_end_closes_like_the_outer(straight):
-    *_, files = straight
-    report = json.loads(files[inner.OFFSET_REPORT])
-    kinds = [s["kind"] for s in report["sections"]]
-    assert kinds[:len(STRAIGHT)] == ["wing"] * len(STRAIGHT) and "cap" in kinds
-    tip_s = report["tip"]["s_mm"]
-    assert tip_s > max(s["cap_s_mm"] for s in report["sections"] if s["cap_s_mm"] is not None)
-    # the last millimetre before the tip is left to the approach rows
-    assert all(tip_s - s["cap_s_mm"] >= inner.APPROACH_SPAN_MM
-               for s in report["sections"][len(STRAIGHT) + 1:] if s["cap_s_mm"] is not None)
-    planes = report["approach"]["planes"]
-    assert planes and all(b["chord_mm"] < a["chord_mm"] for a, b in zip(planes, planes[1:]))
-    assert abs(report["tip"]["distance_to_outer_mm"] - 1.0) < 1e-5
-    tip = np.array(json.loads(files["tip-point.json"])["xyz_mm"])
-    for guide in _plan(files)["ops"][1]["d2"]:
         rows = _curve(files, guide["curve"])
-        assert np.linalg.norm(rows[-2] - tip) >= inner.LAST_STEP_MM
         assert np.array_equal(rows[-1], tip)
-        # smooth arrival: no turn over the limit within a millimetre of the tip
-        turns = inner._turns(rows)
-        near = np.linalg.norm(rows[1:-1] - tip, axis=1) <= inner.ARRIVAL_ZONE_MM
-        assert turns[near].max(initial=0.0) <= report["guide_arrival"]["limit_deg"] + 1e-9
-        # the rows close on the tip: each nearer than the one before from the last section on
-        gaps = np.linalg.norm(rows[len(report["sections"]) - 1:] - tip, axis=1)
-        assert np.all(np.diff(gaps) < 0)
-    arrival = report["guide_arrival"]
-    assert arrival["max_turn_deg"] <= arrival["limit_deg"]
-    assert arrival["limit_deg"] == max(inner.ARRIVAL_TURN_LIMIT_DEG, arrival["outer_for_comparison"]["max_turn_deg"])
-    for name in ("inner_Test tip_le", "inner_Test tip_te"):
-        last = report["guide_arrival"]["per_guide"][name]
-        assert last["last_off_span_deg"] > 80 and last["last_segment_mm"] < 0.2   # along the closing ridge
-
-
-def test_approach_rows_keep_their_place_relative_to_the_tip(straight):
-    *_, files = straight
-    report = json.loads(files[inner.OFFSET_REPORT])
-    approach = report["approach"]
-    planes, f_tip = approach["planes"], approach["tip_fraction_in_last_section"]
-    geometry = json.loads(files["tip-report.json"])["geometry"]
-    fractions = list(geometry["fractions"]) + list(geometry["tip_fractions"])
-    from airfoil_converter.wing import guide_tag
-
-    checked = 0
-    for name, used in approach["rows_used"].items():
-        side = "upper" if "_upper_" in name else "lower" if "_lower_" in name else None
-        if side is None:
-            continue
-        f = next(x for x in fractions if name.endswith("_" + guide_tag(side, x)))
-        rows = _curve(files, name)
-        first = len(report["sections"])
-        for n, ((plane, used_f), row) in enumerate(zip(used, rows[first:-1])):
-            assert abs(used_f - inner._closing_fraction(f, f_tip, planes[plane]["tip_fraction"])) < 1e-12
-            # in that plane (the span runs along y); a gated guide's last row carries its end correction
-            limit = inner.END_MOVE_MM if n == len(used) - 1 else 1e-9
-            assert abs(row[1] - planes[plane]["cap_s_mm"]) < limit
-            checked += 1
-    assert checked > 50
-
-
-def test_inner_tangent_pairs_come_from_the_inner_guides(straight):
-    *_, files = straight
-    plan = _plan(files)
-    report = json.loads(files[inner.OFFSET_REPORT])
-    pairs = plan["ops"][0]["pairs"]
-    assert [p["gated"] for p in pairs] == [True, True, False]
-    assert pairs[0] == {"first": "inner_Test tip_le", "second": "inner_Test tip_te", "gated": True}
-    readings = report["tangent_pairs"]
-    from airfoil_converter.swcom import GUIDE_TANGENT_LIMIT_DEG
-
-    assert [r["gated"] for r in readings] == [True, True, False]
-    # the second gated pair: an upper and a lower guide reflected through the tip's chord position
-    from airfoil_converter.wing import guide_tag
-
-    f_tip = report["approach"]["tip_fraction_in_last_section"]
-    geometry = json.loads(files["tip-report.json"])["geometry"]
-    fractions = list(geometry["fractions"]) + list(geometry["tip_fractions"])
-    tag = {f"inner_Test tip_{guide_tag(side, f)}": f for side in ("upper", "lower") for f in fractions}
-    assert "_upper_" in pairs[1]["first"] and "_lower_" in pairs[1]["second"]
-    f_u, f_l = tag[pairs[1]["first"]], tag[pairs[1]["second"]]
-    assert (f_u - f_tip) * (f_l - f_tip) < 0 and abs(f_u + f_l - 2 * f_tip) < 0.05
-    for reading in readings[:2]:
-        assert reading["passes"] and reading["off_opposite_deg"] <= GUIDE_TANGENT_LIMIT_DEG
-        assert all(move <= inner.END_MOVE_MM for move in reading["end_moves_mm"].values())
-    # measured on the written guides, as SolidWorks draws them
-    for pair in pairs[:2]:
-        a, b = (inner._arrival(_curve(files, pair[k])) for k in ("first", "second"))
-        assert offset._angle(a, -b) <= GUIDE_TANGENT_LIMIT_DEG
+        assert (wing_.skin.wall(inner._dense(rows, 5)) - 1.0).min() >= -inner.WALL_LIMIT_MM
+    # it closes as sqrt(1 - (h / R)^3) of the section, seen where the wing is still one section all along
+    le, te = (_curve(files, f"inner_Test tip_{end}")[len(stations) - 1:] for end in ("le", "te"))
+    level = np.flatnonzero(le[:, 1] < -1.0)
+    h = (le[level, 1] - start) / cap["reach_mm"]
+    assert len(level) >= 3 and h.max() > 0.25
+    assert np.allclose((te - le)[level, 0] / cap["chord_mm"], np.sqrt(1 - h**3), atol=2e-4)
 
 
 def test_inner_bundle_names_inventory_and_swboundary_load(straight, tmp_path):
@@ -294,7 +224,10 @@ def test_inner_bundle_names_inventory_and_swboundary_load(straight, tmp_path):
     assert tip["name"] == "inner_tip_point" and plan["ops"][1]["name"] == "inner_tip_boundary"
     assert not set(plan["files"]) & set(_plan(outer)["files"])
     assert plan["expected_body"] == {"faces": 3, "edges": 4, "vertices": 3}
-    assert offset_report["written_curves"]["passes"]
+    assert offset_report["feature_prefix"] == "inner_" and offset_report["inward_offset_mm"] == 1.0
+    assert all(name.startswith("inner_Test tip_") for name in [*plan["files"], *(j["name"] for j in plan["joins"])])
+    text = json.dumps([offset_report, report, plan])
+    assert "in100" not in text and report["written_curves"]["passes"]
     for document in (plan, tip, report, offset_report):
         assert document["frame"] == source["frame"]
     for name, bundle in (("outer", outer), ("inner", files)):
@@ -315,8 +248,15 @@ def test_offset_refusals():
     with pytest.raises(ValueError, match="above 0 mm"):
         build.build_tip_offset("t", stations, source, SETTINGS, 0.0, work_dir=None)
     outer, files, refusal = build.build_tip_offset("t", stations, source, SETTINGS, 20.0, work_dir=None)
-    assert files is None and "no inner section" in refusal
+    assert files is None and "leaves no section in the centre plane" in refusal
     assert outer[build.MANIFEST]
+
+
+def test_a_blunt_inner_trailing_edge_is_refused_and_says_why():
+    stations, source = wing(STRAIGHT, strip=1.5, naca=True)
+    _, files, refusal = build.build_tip_offset("Blunt", stations, source, SETTINGS, 0.2, work_dir=None,
+                                               starts={0.2: {"outboard": -30.0}})
+    assert files is None and "stays blunt" in refusal and "a deeper offset closes it" in refusal
 
 
 @pytest.fixture(scope="module")
@@ -328,166 +268,75 @@ def tapered():
         sweep=0.3, taper=-0.3, rise=lambda s: a * (s + 150) ** 2, rise1=lambda s: 2 * a * (s + 150),
         rise2=lambda s: 2 * a)
     _, context = build._build_outer("Tapered", stations, source, SETTINGS, work_dir=None)
-    return context, offset.outer_model(context["law"], context["build"], context["wing_count"])
+    return row_skin.OuterWing(law_wing.outer_wing(context)[0])
 
 
-@pytest.mark.parametrize("station", [0, 3, 7, 9, 12])
+@pytest.mark.parametrize("station", [0, 3, 7, 9, 20])
 def test_tapered_swept_flared_sections_hold_the_3d_wall(tapered, station):
-    context, model = tapered
-    wing_patch, cap, skin = model
-    d = 1.5
-    placed = context["build"].sections[station]
-    plane = offset.Plane(placed.origin, placed.u, placed.v)
-    if station < context["wing_count"]:
-        result = offset.inner_section(wing_patch, plane, d, float(station), skin)
-    else:
-        s = context["schedule"]["cap_s_mm"][station - context["wing_count"]]
-        result = offset.inner_section(cap, plane, d, s, skin)
-    points = result["points"]
-    assert np.abs((points - plane.origin) @ plane.n).max() < 1e-9
-    wall = skin.distance(points)["distance"]
-    # at the seam the wing model, whose guides run on through this coarse cap's first 4.4 mm gap, and the cap
-    # law it hands over to differ by up to 1e-3 mm (2e-5 mm on the flared wing's 1.3 mm gap)
-    assert np.abs(wall - d).max() < (1e-3 if station == context["wing_count"] - 1 else 1e-5)
+    d, plane = 1.5, tapered.planes[station]
+    result = tapered.station(station, d)
+    assert np.abs((result["points"] - plane.origin) @ plane.n).max() < 1e-9
+    assert np.abs(tapered.skin.wall(result["points"]) - d).max() < 1e-5
     from scipy.spatial import cKDTree
 
-    flat = cKDTree(plane.to_2d(np.asarray(placed.points))).query(result["outline"])[0]
+    flat = cKDTree(plane.to_2d(tapered.outer.points[station])).query(result["outline"])[0]
     assert flat.max() - d > 0.01        # a flat offset in the plane would not hold the wall
     assert any(c["where"] == "tail" for c in result["corners"])
-
-
-def test_refinement_adds_a_section_where_the_blend_strays(tapered, monkeypatch):
-    context, model = tapered
-    wing_patch, cap, skin = model
-    d = 1.5
-    sections = []
-    for k in (0, 1, 2):
-        placed = context["build"].sections[k]
-        plane = offset.Plane(placed.origin, placed.u, placed.v)
-        result = offset.inner_section(wing_patch, plane, d, float(k), skin)
-        sections.append({"kind": "wing", "station": k + 1, "cap_s_mm": None, "plane": plane, "start": float(k),
-                         **result})
-    fractions = inner._guide_layout("x", list(build.layout.SURFACE_GUIDES) + [0.475, 0.525], [0.475, 0.525],
-                                    False)[:2]
-    drawn = [inner.draw_section(s, *fractions) for s in sections]
-    monkeypatch.setattr(inner, "WALL_LIMIT_MM", 1e-9)
-    monkeypatch.setattr(inner, "REFINE_PASSES", 1)
-    split = inner._refine({}, sections, drawn, d, model, fractions, lambda m: None)
-    assert split and len(sections) > 3
-    added = [s for s in sections if s.get("refined")]
-    assert added and all(s["kind"] == "wing" for s in added)
-    wall = skin.distance(np.vstack([s["points"] for s in added]))["distance"]
-    assert np.abs(wall - d).max() < 1e-5
 
 
 @pytest.fixture(scope="module")
 def thin_nose():
     stations, source = wing((-30.0, -6.0, -2.0, 0.0), thickness=0.03)
     _, context = build._build_outer("Thin", stations, source, SETTINGS, work_dir=None)
-    return context, offset.outer_model(context["law"], context["build"], context["wing_count"])
+    return row_skin.OuterWing(law_wing.outer_wing(context)[0])
 
 
 def test_a_nose_tighter_than_d_creases_and_records_its_side(thin_nose):
-    context, model = thin_nose
-    wing_patch, cap, skin = model
-    placed = context["build"].sections[0]
-    plane = offset.Plane(placed.origin, placed.u, placed.v)
-    result = offset.inner_section(wing_patch, plane, 0.4, 0.0, skin)    # nose radius about 0.18 mm
-    noses = [c for c in result["corners"] if c["where"] == "nose"]
+    section = thin_nose.station(0, 0.4)                                 # nose radius about 0.18 mm
+    noses = [c for c in section["corners"] if c["where"] == "nose"]
     assert noses and all(c["side"] in ("upper", "lower", "upper/lower") for c in noses)
     assert max(c["turn_deg"] for c in noses) > 20
-    section = {"kind": "wing", "station": 1, "cap_s_mm": None, "plane": plane, "start": 0.0, **result}
-    fractions = inner._guide_layout("x", list(build.layout.SURFACE_GUIDES) + [0.475, 0.525], [0.475, 0.525],
-                                    False)[:2]
-    drawn = inner.draw_section(section, *fractions)
+    drawn = inner.draw_section(section, bodies.FRACTIONS, bodies.FRACTIONS)
     meeting = [c for c in noses if c["side"] == "upper/lower"]
     assert drawn["cut"]["how"] == ("crease" if meeting else "offset nose")
     if meeting:
         assert np.linalg.norm(np.array(meeting[0]["xyz"]) - drawn["nose"]) < 1e-9
     for side in ("upper", "lower"):
         dense = inner._dense(drawn[side], 16)
-        assert np.abs(skin.distance(dense)["distance"] - 0.4).max() <= inner.WALL_LIMIT_MM
+        assert np.abs(thin_nose.skin.wall(dense) - 0.4).max() <= inner.WALL_LIMIT_MM
 
 
 @pytest.fixture(scope="module")
 def blunt_wing():
     stations, source = wing((-20.0, -6.0, -2.0, 0.0), strip=1.5, naca=True)
     _, context = build._build_outer("Blunt", stations, source, SETTINGS, work_dir=None)
-    return stations, source, context
+    return row_skin.OuterWing(law_wing.outer_wing(context)[0])
 
 
 def test_blunt_outer_trailing_edge_gives_a_blunt_inner_strip(blunt_wing):
-    _, _, context = blunt_wing
-    model = offset.outer_model(context["law"], context["build"], context["wing_count"])
-    wing_patch, cap, skin = model
-    placed = context["build"].sections[0]
-    plane = offset.Plane(placed.origin, placed.u, placed.v)
     widths = {}
     for d in (0.05, 0.25, 0.5, 1.0):
-        result = offset.inner_section(wing_patch, plane, d, 0.0, skin)
+        result = blunt_wing.station(0, d)
         widths[d] = result["strip_mm"] if result["blunt"] else 0.0
-        assert offset.te_is_sharp(wing_patch, plane, d, 0.0, skin) == (not result["blunt"])
-        wall = skin.distance(result["points"])["distance"]
-        assert np.abs(wall - d).max() < 1e-6
+        assert np.abs(blunt_wing.skin.wall(result["points"]) - d).max() < 1e-6
         if result["blunt"]:
             assert sum(c["side"] == "strip" for c in result["corners"]) == 2
     assert widths[0.05] > widths[0.25] > 0 and widths[1.0] == 0.0
 
 
-def test_a_narrow_blunt_inner_strip_is_refused_with_the_smallest_sharp_offset():
-    stations, source = wing((-6.0, -2.0, 0.0), strip=0.6, naca=True)
-    outer, files, refusal = build.build_tip_offset("Narrow", stations, source, SETTINGS, 0.1, work_dir=None)
-    assert files is None and "stays blunt" in refusal and "0.6 %" in refusal
-    need = float(refusal.split("closes it to a point is ")[1].split(" mm")[0])
-    _, context = build._build_outer("Narrow", stations, source, SETTINGS, work_dir=None)
-    wing_patch, cap, skin = offset.outer_model(context["law"], context["build"], context["wing_count"])
-    placed = context["build"].sections[0]
-    plane = offset.Plane(placed.origin, placed.u, placed.v)
-    assert offset.te_is_sharp(wing_patch, plane, need + 1e-4, 0.0, skin)
-    assert not offset.te_is_sharp(wing_patch, plane, need - 1e-3, 0.0, skin)
-
-
-@pytest.mark.slow
-def test_a_wide_blunt_inner_strip_is_built(blunt_wing):
-    stations, source, _ = blunt_wing
-    outer, files, refusal = build.build_tip_offset("Blunt", stations, source, SETTINGS, 0.2, work_dir=None)
-    assert refusal is None, refusal
-    plan = _plan(files)
-    report = json.loads(files[inner.OFFSET_REPORT])
-    assert report["trailing_edge"]["kind"] == "blunt" and "blunt_inner_trailing_edge" in report["flags"]
-    assert all(len(join["curves"]) == 3 for join in plan["joins"])
-    assert plan["expected_body"] == {"faces": 4, "edges": 6, "vertices": 4}
-    assert {"inner_Blunt_te_upper", "inner_Blunt_te_lower"} <= set(plan["files"])
-    upper, lower = _curve(files, "inner_Blunt_te_upper"), _curve(files, "inner_Blunt_te_lower")
-    assert np.linalg.norm(upper[:-1] - lower[:-1], axis=1).min() >= inner.GUIDE_SEPARATION_MM
-    assert report["guide_separation"]["min_mm"] >= inner.GUIDE_SEPARATION_MM
-    assert report["written_curves"]["gates"]["trailing_edge_width"]["passes"]
-    seam = [s for s in report["sections"] if s["kind"] == "wing"][-1]
-    assert seam["strip_mm"] >= offset.STRIP_MIN_FRACTION * seam["chord_mm"]
-
-
-def test_a_wide_blunt_inner_section_is_written_with_its_strip(blunt_wing):
-    """The quick counterpart of the slow full build above: one section, its three curves, the plan's body."""
+def test_a_blunt_inner_section_is_drawn_with_its_strip(blunt_wing):
     from airfoil_converter.tip import plan as tip_plan
 
-    _, _, context = blunt_wing
-    wing_patch, cap, skin = offset.outer_model(context["law"], context["build"], context["wing_count"])
-    placed = context["build"].sections[context["wing_count"] - 1]
-    plane = offset.Plane(placed.origin, placed.u, placed.v)
-    result = offset.inner_section(wing_patch, plane, 0.2, float(context["wing_count"] - 1), skin)
-    assert result["blunt"] and result["strip_mm"] > 1.0
-    section = {"kind": "wing", "station": 1, "cap_s_mm": None, "plane": plane, "start": 0.0, **result}
-    fractions = inner._guide_layout("x", list(build.layout.SURFACE_GUIDES) + [0.475, 0.525], [0.475, 0.525],
-                                    True)[:2]
-    drawn = inner.draw_section(section, *fractions)
+    section = blunt_wing.station(3, 0.2)
+    assert section["blunt"] and section["strip_mm"] > 1.0
+    drawn = inner.draw_section(section, bodies.FRACTIONS, bodies.FRACTIONS)
     assert drawn["blunt"] and np.array_equal(drawn["te_line"][0], drawn["lower"][-1])
     assert np.array_equal(drawn["te_line"][1], drawn["upper"][0])
     assert np.array_equal(drawn["guides"]["te_upper"], drawn["upper"][0])
     assert np.array_equal(drawn["guides"]["te_lower"], drawn["lower"][-1])
-    assert math.dist(*drawn["te_line"]) >= offset.STRIP_MIN_FRACTION * drawn["chord_mm"]
     for side in ("upper", "lower"):
         dense = inner._dense(drawn[side], 8)
-        assert np.abs(skin.distance(dense)["distance"] - 0.2).max() <= inner.WALL_LIMIT_MM
+        assert np.abs(blunt_wing.skin.wall(dense) - 0.2).max() <= inner.WALL_LIMIT_MM
     assert tip_plan.expected_body(3) == {"faces": 4, "edges": 6, "vertices": 4}
     assert tip_plan.expected_body(2) == {"faces": 3, "edges": 4, "vertices": 3}
     assert tip_plan.expected_body(0) == {"faces": 2, "edges": 1, "vertices": 1}
@@ -530,23 +379,144 @@ def test_mcp_offset_folders_refusals_and_stale_inner(straight, tmp_path, monkeyp
     assert calls == [1.0, 1.0, 2.0]
 
 
-def test_gate_failures_name_every_failing_gate():
-    passing = {"passes": True, "min_mm": 1.0, "max_mm": 1.0, "min_at": {}}
-    readings = {"touches_or_crosses": False, "least_wall_mm": 1.0, "drawn_sections": dict(passing),
-                "drawn_guides": dict(passing), "between_sections": dict(passing),
-                "from_outer": {"passes": True}}
-    pair = {"gated": True, "passes": True, "first": "a", "second": "b", "off_opposite_deg": 0.0, "limit_deg": 0.1}
-    arrival = {"max_turn_deg": 1.0, "worst_guide": "a"}
-    separation = {"min_mm": 1.0, "guides": ["a", "b"]}
-    checks = {"passes": True, "gates": {}}
-    assert inner.gate_failures(readings, [pair], arrival, 10.0, separation, checks, 1.0) == []
-    readings["between_sections"] = {**passing, "passes": False, "max_mm": 1.01}
-    failing = inner.gate_failures(readings, [{**pair, "passes": False, "off_opposite_deg": 0.5}],
-                                  {"max_turn_deg": 30.0, "worst_guide": "g"}, 10.0,
-                                  {"min_mm": 0.0, "guides": ["te_upper", "te_lower"]}, checks, 1.0)
-    assert len(failing) == 4
-    assert any("between sections" in f for f in failing) and any("tangent pair" in f for f in failing)
-    assert any("turns 30.00 deg" in f for f in failing) and any("share a row" in f for f in failing)
+@pytest.fixture(scope="module")
+def pair_of_depths():
+    """A short wing's outer bundle and a set of its inner bodies at 1.0 and 1.15 mm, a pair, and 9 mm, too deep. The caps
+    are pinned, for time."""
+    stations, source = wing(STRAIGHT, naca=True)
+    outer, files, refusal = build.build_tip_offsets("Test tip", stations, source, SETTINGS, [1.0, 1.15, 9.0],
+                                                    pairs=[(1.0, 1.15)], top_seam={"outboard": -40.0}, work_dir=None,
+                                                    starts={1.0: {"outboard": -16.0}}, reaches={1.0: 33.0, 1.15: 32.5})
+    assert refusal is None
+    return stations, source, outer, files
+
+
+def test_a_list_of_depths_gives_a_set_beside_an_unchanged_outer_bundle(pair_of_depths, straight):
+    _, _, outer, files = pair_of_depths
+    assert outer == straight[2]
+    parent = json.loads(files["inner-bodies.json"])
+    assert [body["folder"] for body in parent["bodies"]] == ["in100", "in115"] and parent["pairs"][0]["passes"]
+    assert parent["refused"][0]["depth_mm"] == 9.0 and 1.15 < parent["refused"][0]["deepest_mm"] < 9.0
+    assert parent["source"]["outer_manifest_sha256"] == writer.sha256_hex(outer[build.MANIFEST])
+    assert parent["frame"] == FRAME and parent["outer"]["sha256"] == writer.sha256_hex(files["outer-sections.json"])
+    # the same body either way, but for its names and its pair's start
+    report = json.loads(files["in100/offset-report.json"])
+    assert report["feature_prefix"] == "in100_" and "outer_manifest_sha256" not in report
+
+
+class Core:
+    """tools_tip's core, answering with what is ready and recording what was asked."""
+
+    def __init__(self, outer, **answers):
+        self.outer, self.answers, self.asked = outer, answers, []
+
+    def _answer(self, kind, inward, options):
+        self.asked.append((kind, inward, options))
+        found = self.answers[kind]
+        return self.outer, *((None, found) if isinstance(found, str) else (found, None))
+
+    def build_tip_offset(self, name, stations, source, settings, inward, *, work_dir, supported, **options):
+        return self._answer("one", inward, options)
+
+    def build_tip_offsets(self, name, stations, source, settings, depths, *, work_dir, supported, **options):
+        return self._answer("several", depths, options)
+
+
+def contents(folder):
+    return {p.relative_to(folder).as_posix(): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+
+
+def test_mcp_publishes_a_set_and_retires_what_it_replaces(pair_of_depths, straight, tmp_path, monkeypatch):
+    pytest.importorskip("mcp")
+    from airfoil_converter import swboundary
+    from airfoil_converter.mcp import tools_tip
+    from airfoil_converter.mcp.server import ServerContext
+
+    *_, outer, files = pair_of_depths
+    core = Core(outer, one=straight[3], several=files)
+    monkeypatch.setattr(tools_tip, "_core", lambda: core)
+    ctx = ServerContext.create(str(tmp_path))
+    make = lambda **offset: tools_tip.build(ctx, "Test tip", {}, {}, {}, folder="tip", offset=offset)["offset"]  # noqa: E731
+    target = tmp_path / "tip-inner"
+    result = make(inward_mm=[1.0, 1.15, 9.0], pairs=[[1.0, 1.15]], top_seam={"outboard": -40.0}, nose_radius=0.2,
+                  starts={"1.0": {"outboard": -20.0}}, reaches={"1.15": 12})
+    assert core.asked[-1] == ("several", [1.0, 1.15, 9.0], {
+        "pairs": [[1.0, 1.15]], "top_seam": {"outboard": -40.0}, "nose_radius": 0.2, "starts": {1.0: {"outboard": -20.0}},
+        "reaches": {1.15: 12}})
+    assert contents(target) == files and result["inner_bodies"] == "tip-inner/inner-bodies.json"
+    assert [body["depth_mm"] for body in result["bodies"]] == [1.0, 1.15]
+    assert result["bodies"][1]["folder"] == "tip-inner/in115" and result["bodies"][1]["curve_count"] > 40
+    assert result["refused_depths"][0]["depth_mm"] == 9.0 and result["pairs"][0]["passes"]
+    assert len(swboundary.load_set(target)) == 2                      # as published it is ready for SolidWorks
+    again = make(inward_mm=[1.0, 1.15, 9.0])
+    assert all(body["changed_files"] == 0 for body in again["bodies"]) and "retired_inner_files" not in again
+    # another set: the body it does not have goes, and a stranger's file stays
+    (target / "in115" / "notes.txt").write_bytes(b"mine")
+    parent = json.loads(files["inner-bodies.json"])
+    fewer = {path: data for path, data in files.items() if not path.startswith("in115/")}
+    fewer["inner-bodies.json"] = json.dumps({**parent, "bodies": parent["bodies"][:1]}).encode()
+    core.answers["several"] = fewer
+    assert set(make(inward_mm=[1.0])["retired_inner_files"]) == {"in115"}
+    assert contents(target) == {**fewer, "in115/notes.txt": b"mine"}
+    (target / "in115" / "notes.txt").unlink()
+    (target / "in115").rmdir()
+    # one old-style depth in the same folder replaces the set, and a set replaces that
+    assert make(inward_mm=1.0)["name"] == "inner_Test tip"
+    assert core.asked[-1] == ("one", 1.0, {})
+    assert contents(target) == straight[3] and [p for p in target.iterdir() if p.is_dir()] == []
+    core.answers["several"] = files
+    assert "inner_Test tip" in make(inward_mm=[1.0, 1.15])["retired_inner_files"]
+    assert contents(target) == files
+    # every depth refused, or none could be made: the old set goes, the outer bundle stays, and the result says why
+    nothing = {"inner-bodies.json": json.dumps({**parent, "bodies": [], "refused": [{"reason": "9 mm: too deep"}]}).encode()}
+    core.answers["several"] = nothing
+    refused = make(inward_mm=[9.0])
+    assert "9 mm: too deep" in refused["refused"] and "outer bundle was published" in refused["refused"]
+    assert not contents(target) and contents(tmp_path / "tip") == outer
+    core.answers["several"] = "could not be built"
+    assert "could not be built" in make(inward_mm=[9.0])["refused"]
+
+
+def test_mcp_a_set_that_cannot_be_published_leaves_no_manifest(pair_of_depths, tmp_path, monkeypatch):
+    pytest.importorskip("mcp")
+    from airfoil_converter.mcp import tools_tip
+    from airfoil_converter.mcp.server import ServerContext
+
+    *_, outer, files = pair_of_depths
+    core = Core(outer, several={**files, "in115/SHA256SUMS.json": b"{}"})
+    monkeypatch.setattr(tools_tip, "_core", lambda: core)
+    ctx = ServerContext.create(str(tmp_path))
+    make = lambda **more: tools_tip.build(ctx, "Test tip", {}, {}, {}, folder="tip", offset={"inward_mm": [1.0, 1.15]}, **more)  # noqa: E731
+    assert "not published" in make()["offset"]["refused"]
+    assert not contents(tmp_path / "tip-inner")                       # the body published before the bad one went too
+    # a stranger's file in the way is only replaced when asked
+    core.answers["several"] = files
+    (tmp_path / "tip-inner" / "inner-bodies.json").write_bytes(b"mine")
+    assert "did not write it" in make()["offset"]["refused"]
+    assert contents(tmp_path / "tip-inner") == {"inner-bodies.json": b"mine"}
+    assert len(make(overwrite=True)["offset"]["bodies"]) == 2
+
+
+@pytest.mark.parametrize("offset, message", [
+    ({"inward_mm": []}, "a list of different ones"), ({"inward_mm": [1.0, 1.0]}, "a list of different ones"),
+    ({"inward_mm": [1.0, "2"]}, "a list of different ones"), ({"inward_mm": [1.0], "pairs": [[1.0, 2.0]]}, "both in inward_mm"),
+    ({"inward_mm": [1.0], "pairs": [[1.0, 1.0]]}, "both in inward_mm"),
+    ({"inward_mm": [1.0, 2.0], "pairs": [1.0, 2.0]}, "both in inward_mm"),
+    ({"inward_mm": [1.0], "starts": {"2.0": "wing_s001"}}, "starts is given for 2.0"),
+    ({"inward_mm": [1.0], "starts": "wing_s001"}, "starts must be an object"),
+    ({"inward_mm": [1.0], "nose_radius": 0}, "nose_radius must be a distance"),
+    ({"inward_mm": [1.0], "seam": 3}, "with any of pairs, top_seam"),
+])
+def test_mcp_offset_requests_that_make_no_sense(tmp_path, offset, message):
+    pytest.importorskip("mcp")
+    from airfoil_converter.export import InputError
+    from airfoil_converter.mcp import tools_tip
+    from airfoil_converter.mcp.server import ServerContext
+
+    ctx = ServerContext.create(str(tmp_path))
+    with pytest.raises(InputError, match=message):
+        tools_tip.build(ctx, "Test tip", {}, {}, {}, folder="tip", offset=offset)
+    assert not any(tmp_path.iterdir())
 
 
 def test_guide_separation_finds_coincident_rows():
@@ -559,16 +529,16 @@ def test_guide_separation_finds_coincident_rows():
 
 
 def test_any_failure_on_the_inner_path_still_returns_the_outer_bundle(monkeypatch):
-    from airfoil_converter.tip import inner as inner_module
-
     def broken(*args, **kwargs):
         raise RuntimeError("boom")
 
-    monkeypatch.setattr(inner_module, "build_inner", broken)
+    monkeypatch.setattr(bodies, "build", broken)
     stations, source = wing(STRAIGHT[-3:])
-    outer, files, refusal = build.build_tip_offset("t", stations, source, SETTINGS, 1.0, work_dir=None)
-    assert files is None and "RuntimeError: boom" in refusal
-    assert outer == build.build_tip("t", stations, source, SETTINGS, work_dir=None)
+    alone = build.build_tip("t", stations, source, SETTINGS, work_dir=None)
+    for make, offsets in ((build.build_tip_offset, 1.0), (build.build_tip_offsets, [1.0, 1.2])):
+        outer, files, refusal = make("t", stations, source, SETTINGS, offsets, work_dir=None)
+        assert files is None and "RuntimeError: boom" in refusal
+        assert outer == alone
 
 
 def test_outer_bundles_still_refuse_an_injected_offset_report(straight, tmp_path):
@@ -639,16 +609,6 @@ def test_mcp_inner_publish_failure_and_project_owned_stale_files(straight, tmp_p
     assert edited in left and owned in left and build.MANIFEST not in left
     assert edited not in refused["offset"]["retired_inner_files"]
     assert (folder / edited).read_bytes() == b"edited by hand"
-
-
-def test_closing_fractions_keep_the_ends_and_the_tip():
-    for f_tip, f_here in ((0.5, 0.5), (0.52, 0.47), (0.3, 0.6)):
-        assert inner._closing_fraction(0.0, f_tip, f_here) == 0.0
-        assert inner._closing_fraction(1.0, f_tip, f_here) == pytest.approx(1.0)
-        assert inner._closing_fraction(f_tip, f_tip, f_here) == pytest.approx(f_here)
-        fs = [inner._closing_fraction(f, f_tip, f_here) for f in np.linspace(0, 1, 21)]
-        assert np.all(np.diff(fs) > 0)
-    assert inner._closing_fraction(0.25, 0.5, 0.5) == 0.25        # the last section itself is unchanged
 
 
 def uneven_rows(spans):

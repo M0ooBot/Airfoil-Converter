@@ -23,7 +23,10 @@ _REPORT = "tip-report.json"
 _TIP = "tip-point.json"
 _STATIONS = "stations.json"
 _JSON_FILES = {_PLAN, _REPORT, _TIP, _STATIONS}
-_OFFSET = "offset-report.json"   # an inner (offset) bundle only
+_OFFSET = "offset-report.json"   # these two in an inner (offset) bundle only
+_OPTIONAL = {_OFFSET, "check-points.json"}
+# The parent manifest of a set of inner bodies, and its copy of the wing's outer sections.
+_SET, _SET_OUTER = "inner-bodies.json", "outer-sections.json"
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _CURVE = re.compile(r'[^<>:"/\\|?*\x00-\x1f\x7f]+\.sldcrv')
 _DEVICES = re.compile(r"(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])", re.IGNORECASE)
@@ -78,7 +81,7 @@ def _digest_map(body: bytes, base: str) -> Dict[str, str]:
     entries = json.loads(body, object_pairs_hook=unique)
     if not isinstance(entries, dict) or not _JSON_FILES <= entries.keys():
         raise ValueError("The tip manifest is missing required files.")
-    curves = entries.keys() - _JSON_FILES - {_OFFSET}
+    curves = entries.keys() - _JSON_FILES - _OPTIONAL
     if not curves or any(
         not _CURVE.fullmatch(leaf) or not leaf.startswith(base + "_")
         or _DEVICES.fullmatch(leaf.split(".", 1)[0].rstrip(" "))
@@ -106,10 +109,11 @@ def _features(base: str, entries: Dict[str, str], report: bytes, plan: bytes) ->
     files, joins = plan_doc.get("files"), plan_doc.get("joins")
     if (not isinstance(files, dict) or not isinstance(joins, list)
             or any(leaf != f"{feature}.sldcrv" for feature, leaf in files.items())
-            or set(files.values()) != entries.keys() - _JSON_FILES - {_OFFSET}):
+            or set(files.values()) != entries.keys() - _JSON_FILES - _OPTIONAL):
         raise ValueError("The Boundary plan and manifest list different curve files.")
-    # An inner bundle names its tip point and Boundary inner_tip_point and inner_tip_boundary.
-    prefix = "inner_" if _OFFSET in entries else ""
+    # An inner bundle beside its outer one names its tip point and Boundary inner_tip_point and inner_tip_boundary, one
+    # of a set by its depth: in150_tip_point.
+    prefix = "" if _OFFSET not in entries else "inner_" if base.startswith("inner_") else base + "_"
     names = list(files) + [prefix + "tip_point", prefix + "tip_boundary"]
     for join in joins:
         if not isinstance(join, dict) or not isinstance(join.get("name"), str):
@@ -322,7 +326,7 @@ def _publish_tip(ctx: ServerContext, name: str, bundle: Dict[str, bytes],
         "tip_report": ctx.show(paths[_REPORT]),
         "tip_point": ctx.show(paths[_TIP]),
         "stations": ctx.show(paths[_STATIONS]),
-        "curve_count": len(entries) - len(_JSON_FILES) - (_OFFSET in entries),
+        "curve_count": len(entries.keys() - _JSON_FILES - _OPTIONAL),
         "changed_files": len(changes),
         "retired_curves": len(retired),
     }
@@ -343,15 +347,56 @@ def plan(ctx: ServerContext, law_source: ObjectArg, settings: ObjectArg) -> Dict
         raise Refused(str(exc)) from None
 
 
+_OFFSET_OPTIONS = ("pairs", "top_seam", "starts", "reaches", "nose_radius")
+
+
+def _distance(value: Any) -> bool:
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and 0 < value < float("inf")
+
+
 def _offset_option(offset: Any) -> Dict[str, Any]:
-    if not isinstance(offset, dict) or not set(offset) <= {"inward_mm", "folder"} or "inward_mm" not in offset:
-        raise InputError('offset must be an object {"inward_mm": d, "folder": optional folder}.')
+    """The offset object checked, as folder, inward_mm (a distance or a list of them) and options for bodies.build."""
+    if (not isinstance(offset, dict) or not set(offset) <= {"inward_mm", "folder", *_OFFSET_OPTIONS}
+            or "inward_mm" not in offset):
+        raise InputError('offset must be an object {"inward_mm": a distance or a list of them, "folder": optional '
+                         'folder} with any of ' + ", ".join(_OFFSET_OPTIONS) + ".")
     inward = offset["inward_mm"]
-    if isinstance(inward, bool) or not isinstance(inward, (int, float)) or not inward > 0 or inward == float("inf"):
-        raise InputError("offset inward_mm must be a distance above 0 mm.")
+    depths = inward if isinstance(inward, list) else [inward]
+    if not depths or not all(map(_distance, depths)) or len(set(depths)) != len(depths):
+        raise InputError("offset inward_mm must be a distance above 0 mm, or a list of different ones.")
     if "folder" in offset and not isinstance(offset["folder"], str):
         raise InputError("offset folder must be a folder path.")
-    return offset
+    options = {key: offset[key] for key in _OFFSET_OPTIONS if offset.get(key) is not None}
+    pairs = options.get("pairs", [])
+    if not isinstance(pairs, list) or not all(
+            isinstance(pair, (list, tuple)) and len(pair) == 2 and set(pair) <= set(depths) and pair[0] != pair[1]
+            for pair in pairs):
+        raise InputError("offset pairs must be a list of [depth, depth], both in inward_mm.")
+
+    def by_depth(key: str, value: Dict[str, Any]) -> Dict[float, Any]:
+        # JSON keys are text: "1.5" is the depth 1.5
+        out = {}
+        for depth, item in value.items():
+            number = next((d for d in depths if str(depth) == str(d) or _same(depth, d)), None)
+            if number is None:
+                raise InputError(f"offset {key} is given for {depth}, which is not in inward_mm.")
+            out[number] = item
+        return out
+
+    for key in ("starts", "reaches", "nose_radius"):
+        if isinstance(options.get(key), dict):
+            options[key] = by_depth(key, options[key])
+        elif key in options and (key != "nose_radius" or not _distance(options[key])):
+            raise InputError("offset nose_radius must be a distance above 0 mm." if key == "nose_radius" else
+                             f"offset {key} must be an object from depth to value.")
+    return {"inward_mm": inward, "folder": offset.get("folder"), "options": options}
+
+
+def _same(text: Any, depth: float) -> bool:
+    try:
+        return float(text) == depth
+    except (TypeError, ValueError):
+        return False
 
 
 def _nested(first: str, second: str) -> bool:
@@ -395,6 +440,76 @@ def _retire_inner(ctx: ServerContext, out: str, base: str, project: Optional[str
     return removed
 
 
+def _retire_set(ctx: ServerContext, out: str, project: Optional[str] = None,
+                keep: Sequence[str] = ()) -> Dict[str, List[str]]:
+    """Remove a set of inner bodies an earlier build published in a folder: its parent manifest and copy of the outer
+    sections, and every bundle not in keep, each as _retire_inner removes one."""
+    parent = Path(out) / _SET
+    ctx.check_targets([str(parent), str(Path(out) / _SET_OUTER)])
+    body = _read_existing(parent)
+    try:
+        manifest = json.loads(body) if body else {}
+        stems = [entry["folder"] for entry in manifest["bodies"]]
+        outer = manifest["outer"]["sha256"]
+    except (ValueError, KeyError, TypeError):
+        return {}
+    retired = {}
+    parent.unlink()
+    copy = Path(out) / _SET_OUTER
+    data = _read_existing(copy)
+    if data is not None and writer.sha256_hex(data) == outer:
+        copy.unlink()
+    for stem in stems:
+        folder = Path(out) / str(stem)
+        if stem in keep or not re.fullmatch(r"in[0-9p]+", str(stem)):
+            continue
+        if removed := _retire_inner(ctx, str(folder), stem, project):
+            retired[stem] = removed
+        if folder.is_dir() and not any(folder.iterdir()):
+            folder.rmdir()
+    return retired
+
+
+def _publish_set(ctx: ServerContext, name: str, depths: List[float], files: Optional[Dict[str, bytes]],
+                 refusal: Optional[str], folder: str, out: str, project: Optional[str], overwrite: bool,
+                 sources: Sequence[str], outer_note: str) -> Dict[str, Any]:
+    """Publish a set of inner bodies: each depth's bundle in its own folder, as a tip bundle is, then the outer
+    sections and, last, the parent manifest. What an earlier build left there for another offset is retired first, and
+    a publication cut short leaves no parent manifest."""
+    result: Dict[str, Any] = {"inward_mm": depths}
+    manifest = json.loads(files[_SET]) if files is not None else {"bodies": [], "refused": [], "pairs": []}
+    stems = [entry["folder"] for entry in manifest["bodies"]]
+    with ctx.lock:
+        retired = _retire_set(ctx, out, project, keep=stems)
+        if left := _retire_inner(ctx, out, name, project):
+            retired[name] = left
+        if retired:
+            result["retired_inner_files"] = retired
+        if not stems:
+            why = refusal or " ".join(entry["reason"] for entry in manifest["refused"])
+            return {**result, "refused": f"{why} {outer_note}"}
+        bodies: List[Dict[str, Any]] = []
+        try:
+            tops = [str(Path(out) / leaf) for leaf in (_SET_OUTER, _SET)]
+            ctx.check_targets(tops, reserved=sources)
+            for path in tops:
+                may_replace(ctx, path, None, overwrite)
+            for entry in manifest["bodies"]:
+                stem = entry["folder"]
+                bundle = {path[len(stem) + 1:]: data for path, data in files.items() if path.startswith(stem + "/")}
+                bodies.append({"depth_mm": entry["depth_mm"], "notes": entry["notes"], "flags": entry["flags"],
+                               **_publish_tip(ctx, stem, bundle, str(Path(folder) / stem), project, overwrite,
+                                              reserved=sources)})
+            for path in tops:
+                ctx.write_file(path, files[Path(path).name])
+        except (Refused, PathError, InputError, OSError) as exc:
+            for stem in stems:
+                _retire_inner(ctx, str(Path(out) / stem), stem, project)
+            return {**result, "refused": f"The inner bodies were not published: {exc} {outer_note}"}
+    return {**result, "folder": ctx.show(out), "inner_bodies": ctx.show(tops[1]), "bodies": bodies,
+            "pairs": manifest["pairs"], "refused_depths": manifest["refused"]}
+
+
 def build(ctx: ServerContext, name: str, wing_stations: ObjectArg, law_source: ObjectArg,
           settings: ObjectArg, folder: Optional[str] = None, project: Optional[str] = None,
           overwrite: bool = False, offset: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -403,7 +518,8 @@ def build(ctx: ServerContext, name: str, wing_stations: ObjectArg, law_source: O
     With offset, also build the inner body offset inward by offset["inward_mm"] and publish it in
     offset["folder"] (default: the outer folder with "-inner" appended). The two folders must be apart, neither
     inside the other. A refused offset publishes only the outer bundle, says why, and retires an inner bundle
-    left in the inner folder by an earlier build.
+    left in the inner folder by an earlier build. With a list of depths the folder gets a set instead: a parent
+    manifest and a bundle per depth in its own folder.
     """
     sources: List[str] = []
     if offset is not None:
@@ -419,7 +535,7 @@ def build(ctx: ServerContext, name: str, wing_stations: ObjectArg, law_source: O
             default = (os.path.dirname(ctx.writable(project, "project")) if project is not None
                        else ctx.workspace)
             outer_out = ctx.output_folder(folder if folder is not None else default, make=False)
-            if "folder" in offset:
+            if offset["folder"] is not None:
                 inner_folder = offset["folder"]
             elif folder is not None and os.path.normpath(folder) not in (os.curdir, os.sep):
                 inner_folder = os.path.normpath(folder) + "-inner"
@@ -433,20 +549,28 @@ def build(ctx: ServerContext, name: str, wing_stations: ObjectArg, law_source: O
                               f"folder {ctx.show(outer_out)}, inside it, or contain it.")
     core = _core()
     inner = refusal = None
+    several = offset is not None and isinstance(offset["inward_mm"], list)
     with tempfile.TemporaryDirectory(prefix=".tip-build-", dir=ctx.workspace) as stage:
         try:
             if offset is None:
                 bundle = core.build_tip(name, stations, source, options, work_dir=stage, supported=True)
             else:
-                bundle, inner, refusal = core.build_tip_offset(
-                    name, stations, source, options, offset["inward_mm"], work_dir=stage, supported=True)
+                make = core.build_tip_offsets if several else core.build_tip_offset
+                bundle, inner, refusal = make(name, stations, source, options, offset["inward_mm"], work_dir=stage,
+                                              supported=True, **offset["options"])
         except ValueError as exc:
             raise Refused(str(exc)) from None
     result = _publish_tip(ctx, name, bundle, folder, project, overwrite, reserved=sources)
     if offset is None:
         return result
-    inner_base = wing_base("inner_" + wing_base(name))
     published_note = f"The outer bundle was published in {result['folder']}."
+    inner_base = wing_base("inner_" + wing_base(name))
+    if several:
+        result["offset"] = _publish_set(ctx, inner_base, offset["inward_mm"], inner, refusal, inner_folder, inner_out,
+                                        project, overwrite, sources, published_note)
+        return result
+    with ctx.lock:
+        _retire_set(ctx, inner_out, project)
     if inner is None:
         retired = _retire_inner(ctx, inner_out, inner_base, project)
         result["offset"] = {"inward_mm": offset["inward_mm"], "refused": f"{refusal} {published_note}",
@@ -486,10 +610,22 @@ def register(server: Any, ctx: ServerContext) -> None:
         overwrite to replace unmanaged or edited files. Requires the tip extra.
 
         Optional offset {"inward_mm": d, "folder": ...} also writes the inner
-        body, every section offset inward by d mm, as a second bundle named
-        inner_<name> with offset-report.json (folder default: the outer folder
-        with -inner appended). A refused offset writes no inner bundle and the
-        result says why.
+        body, the wing offset inward by d mm and ended in its own round cap,
+        as a second bundle named inner_<name> with offset-report.json (folder
+        default: the outer folder with -inner appended). It is built beside
+        the outer body. A refused offset writes no inner bundle and the result
+        says why.
+
+        inward_mm can be a list of depths. Each then gets its own bundle, in a
+        folder named by the depth (in150 for 1.5 mm) and built in its own
+        part, under one inner-bodies.json. A refused depth is listed with the
+        deepest that works, and the others are still written.
+
+        More offset options: pairs [[1.5, 1.65]] for depths that nest, which
+        share a cap start and keep their clearance. top_seam, below which no
+        cap starts, and starts {"1.5": place}, which pin one, take
+        {"up": mm}, {"outboard": mm} or a station name (wing_s004). reaches
+        {"1.5": mm} pins a cap's reach. nose_radius mm rounds the inner noses.
         """
         return build(ctx, name, wing_stations, law_source, settings, folder, project, overwrite, offset)
 
