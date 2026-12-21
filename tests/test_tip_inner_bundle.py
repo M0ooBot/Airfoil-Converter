@@ -184,16 +184,19 @@ def test_the_command_passes_its_options_on_and_exits_with_what_it_got(outer, tmp
     body = {"depth_mm": 1.5, "folder": "in150", "sections": 3, "guides": 36, "flags": ["creased_nose"], "notes": ["Look."]}
     arguments = [str(source), "--depth", "1.5", "1.65", "--pair", "1.5", "1.65", "--top-seam", "s01", "--start", "1.5=up:80",
                  "--reach", "1.5=9.5", "--nose-radius", "0.2", "--out"]
+    split = {"depths_mm": [1.5, 1.65], "split": True, "passes": False, "least_gap_in_caps_mm": None,
+             "why": "no shared start: runs out"}
     for n, (built, refused, passes, code) in enumerate((
-            ([body], [], True, 0), ([body], [{"reason": "too deep"}], True, 3), ([body], [], False, 3), ([], [], True, 1))):
+            ([body], [], True, 0), ([body], [{"reason": "too deep"}], True, 3), ([body], [], False, 3), ([], [], True, 1),
+            ([body], [], None, 3))):
         answer.update(bodies=built, refused=refused, pairs=[
-            {"depths_mm": [1.5, 1.65], "passes": passes, "least_gap_in_caps_mm": 0.15}])
+            {"depths_mm": [1.5, 1.65], "passes": passes, "least_gap_in_caps_mm": 0.15} if passes is not None else split])
         assert inner_bundle.main([*arguments, str(tmp_path / f"out{n}")]) == code
         assert (tmp_path / f"out{n}" / "in150" / "x").read_bytes() == b"x"
     assert asked == {"depths": [1.5, 1.65], "pairs": [[1.5, 1.65]], "top_seam": "s01", "starts": {1.5: {"up": 80.0}},
                      "reaches": {1.5: 9.5}, "nose_radius": 0.2, "data": outer[1]}
     said = capsys.readouterr()
-    assert "note: Look." in said.out and "refused: too deep" in said.err
+    assert "note: Look." in said.out and "refused: too deep" in said.err and "no shared start: runs out" in said.out
     with pytest.raises(SystemExit):                                               # never into a folder that is there
         inner_bundle.main([*arguments, str(tmp_path / "out0")])
     with pytest.raises(ValueError, match="must not exist yet"):

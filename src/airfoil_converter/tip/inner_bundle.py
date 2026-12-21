@@ -290,8 +290,9 @@ def main(argv=None):
         for text in body["notes"]:
             print(f"  note: {text}")
     for pair in manifest["pairs"]:
-        print(f"pair {pair['depths_mm']}: " + (pair.get("reason") or f"least gap in the caps "
-                                               f"{pair['least_gap_in_caps_mm']:.4f} mm"))
+        gap = pair.get("least_gap_in_caps_mm")
+        print(f"pair {pair['depths_mm']}: " + (pair.get("reason") or pair.get("why")
+                                               or f"least gap in the caps {gap:.4f} mm"))
     for entry in manifest["refused"]:
         print(f"refused: {entry['reason']}", file=sys.stderr)
     return 1 if not manifest["bodies"] else 3 if manifest["refused"] or not all(
