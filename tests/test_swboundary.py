@@ -340,6 +340,7 @@ def _inner_bundle(tmp_path, outer_manifest, *, refusals=(), sharp=True, name="in
         "stations.json": _document({**metadata, "format": "airfoil-converter-tip-stations"}),
         "offset-report.json": _document({**metadata, "format": "airfoil-converter-tip-offset-report",
                                          "outer_manifest_sha256": outer_manifest, "inward_offset_mm": 0.8,
+                                         "feature_prefix": "inner_",
                                          "refusals": list(refusals)}),
     })
     bundle = tmp_path / name

@@ -1,7 +1,11 @@
 """Build one native SolidWorks Boundary from an Airfoil Converter tip bundle.
 
 With --inner, an inner (offset) bundle built from that bundle has its Boundary built in the same part after the
-outer one: two solid bodies, no merge, one STEP. An inner bundle is never built on its own.
+outer one: two solid bodies, no merge, one STEP. Such a bundle ("inner_...") is never built on its own.
+
+A bundle of a set of inner bodies ("in150_...", tip.inner_bundle) is built on its own, in a new part. Given the set's
+folder, the one holding inner-bodies.json, every body is built in its own new part and its own folder under --out; one
+that fails does not stop the others. No existing part is opened or changed.
 """
 
 from __future__ import annotations
@@ -9,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import sys
 from functools import partial
 from hashlib import sha256
@@ -32,7 +37,13 @@ SIDECARS = {
 }
 # Written beside the others in an inner (offset) bundle only.
 OFFSET_REPORT = "offset-report.json"
-OPTIONAL_SIDECARS = {OFFSET_REPORT: "airfoil-converter-tip-offset-report"}
+OPTIONAL_SIDECARS = {OFFSET_REPORT: "airfoil-converter-tip-offset-report",
+                     "check-points.json": "airfoil-converter-tip-check-points"}
+# The parent manifest of a set of inner bodies, and what every name in one of its bundles starts with.
+SET = "inner-bodies.json"
+SET_FORMAT = "airfoil-converter-inner-bodies"
+SET_RECEIPT = "inner-bodies-receipt.json"
+OWN_PREFIX = re.compile(r"in\d{3,}(p\d+)?_")
 OUTPUTS = ("boundary.STEP", "boundary.SLDPRT", "boundary-rebuilt.SLDPRT")
 
 
@@ -102,7 +113,7 @@ def _load_bundle(folder: Path, with_documents: bool = False):
         _require(report["passes"] is True and report["outcome"] == "ready",
                  "The tip report does not describe a ready bundle.")
         _validate_recipe(plan, documents["tip-point.json"], contents,
-                         prefix="inner_" if "offset-report.json" in documents else "")
+                         prefix=_feature_prefix(documents.get(OFFSET_REPORT)))
     except (AttributeError, KeyError, TypeError, IndexError) as exc:
         raise ValueError(f"Malformed Boundary bundle: {exc}") from exc
     loaded = plan, sha256(manifest).hexdigest(), {leaf: contents[leaf] for leaf in files.values()}
@@ -112,21 +123,39 @@ def _load_bundle(folder: Path, with_documents: bool = False):
 INNER_PREFIX = "inner_"
 
 
+def _feature_prefix(offset_report: Optional[dict]) -> str:
+    """What a bundle's tip point and Boundary names start with: nothing for an outer bundle, "inner_" for one built
+    beside its outer body, the depth's own ("in150_") for one built in its own part."""
+    if offset_report is None:
+        return ""
+    beside = "outer_manifest_sha256" in offset_report
+    prefix = offset_report.get("feature_prefix", INNER_PREFIX if beside else None)
+    _require(isinstance(prefix, str) and (prefix == INNER_PREFIX if beside else bool(OWN_PREFIX.fullmatch(prefix))),
+             "The offset report's feature prefix is not one of an inner body.")
+    return prefix
+
+
 def load_pair(outer: Path, inner: Optional[Path]):
     """Load the outer bundle and, with inner, the inner (offset) bundle built from it.
 
-    A bundle carrying an offset report is an inner bundle and is built only beside its outer one: the report must
-    name this outer bundle's manifest, be ready and record no refusal, and no feature name may be in both.
+    An inner bundle whose offset report names an outer manifest is built only beside that outer one: the report must
+    name this outer bundle's, be ready and record no refusal, and no feature name may be in both. An inner bundle that
+    names none is built alone.
     """
     plan, digest, curves, documents = _load_bundle(outer, with_documents=True)
-    if OFFSET_REPORT in documents:
+    if "outer_manifest_sha256" in documents.get(OFFSET_REPORT, ()):
         raise ValueError(f"{outer} is an inner (offset) bundle. Build it beside its outer bundle: "
                          "pass the outer bundle and --inner with this one.")
     if inner is None:
+        _require(documents.get(OFFSET_REPORT, {}).get("refusals", []) == [],
+                 "The inner bundle's offset report records a refusal.")
         return (plan, digest, curves), None
+    _require(OFFSET_REPORT not in documents, f"{outer} is an inner body built in its own part: nothing goes beside it.")
     iplan, idigest, icurves, idocs = _load_bundle(inner, with_documents=True)
     report = idocs.get(OFFSET_REPORT)
     _require(report is not None, f"{inner} is not an inner (offset) bundle: it has no {OFFSET_REPORT}.")
+    _require("outer_manifest_sha256" in report, f"{inner} is built in its own part, not beside an outer body: "
+             "give it alone, without --inner.")
     try:
         _require(report["outer_manifest_sha256"] == digest,
                  "The inner bundle was built from another outer bundle (its offset report names outer manifest "
@@ -146,8 +175,8 @@ def load_pair(outer: Path, inner: Optional[Path]):
 
 
 def _validate_recipe(plan: dict, tip: dict, contents: Mapping[str, bytes], prefix: str = "") -> None:
-    """Check the plan is the supported recipe. An inner (offset) bundle prefixes its tip point and Boundary with
-    "inner_" and may join three curves per profile (halves and a blunt trailing-edge line)."""
+    """Check the plan is the supported recipe. An inner (offset) bundle prefixes its tip point and Boundary and joins
+    each profile from its two halves."""
     imports = plan["imports"]
     joins = plan["joins"]
     tangents, boundary, export, save, rebuild = plan["ops"]
@@ -179,7 +208,7 @@ def _validate_recipe(plan: dict, tip: dict, contents: Mapping[str, bytes], prefi
     sections = profiles
     if joins:
         _require(profiles == [join["name"] for join in joins]
-                 and all(len(join["curves"]) == 2 or (prefix and len(join["curves"]) == 3) for join in joins),
+                 and all(len(join["curves"]) == 2 for join in joins),
                  "Invalid Boundary composite joins.")
         sections = [name for join in joins for name in join["curves"]]
     _require(imports == sections + guides and len(set(imports)) == len(imports)
@@ -467,6 +496,8 @@ def _run(attach: Callable[[], SolidWorks], plan: dict, bundle: Path, folder: Pat
             raise swcom.SolidWorksError("The Boundary definition did not match the plan.")
         if not any(as_built[kind] for kind in ("solid", "sheet")):
             raise swcom.SolidWorksError("The Boundary has no body to export.")
+        if OWN_PREFIX.match(name):
+            _require_one_solid(as_built, plan["expected_body"])
         receipt["netblend_features"] = sw.boundary_features()
         checkpoint("read the Boundary feature and its as-built bodies")
 
@@ -557,6 +588,56 @@ def _run(attach: Callable[[], SolidWorks], plan: dict, bundle: Path, folder: Pat
     return receipt
 
 
+def _require_one_solid(census: Mapping[str, Any], expected: Mapping[str, int]) -> None:
+    """An inner body in its own part is one fault-free solid with the planned faces, edges and vertices."""
+    solids, sheets = census.get("solid", []), census.get("sheet", [])
+    if (len(solids) != 1 or sheets or solids[0].get("faults")
+            or any(solids[0].get(key) != count for key, count in expected.items())):
+        raise swcom.SolidWorksError(f"The inner body should be one fault-free solid with {dict(expected)}; the part "
+                                    f"holds solids {solids} and {len(sheets)} sheets.")
+
+
+def load_set(folder: Path) -> list:
+    """The bundles of a set of inner bodies: (folder name, bundle folder, plan, manifest digest, curves) for each."""
+    parent = json.loads(_read_file(folder / SET))
+    try:
+        _require(parent["format"] == SET_FORMAT and type(parent["version"]) is int and parent["version"] == 1
+                 and parent["units"] == "mm", f"Not a version 1 set of inner bodies: {folder / SET}")
+        _require(len(parent["bodies"]) > 0, "The set holds no inner body: every depth was refused.")
+        loaded = []
+        for body in parent["bodies"]:
+            name = body["folder"]
+            _require(isinstance(name, str) and bool(OWN_PREFIX.fullmatch(name + "_")), f"Invalid body folder: {name!r}")
+            (plan, digest, curves), _ = load_pair(folder / name, None)
+            _require(digest == body["manifest_sha256"], f"{name} is not the bundle its set was made with.")
+            loaded.append((name, folder / name, plan, digest, curves))
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise ValueError(f"Malformed set of inner bodies: {exc}") from exc
+    return loaded
+
+
+def build_set(attach: Callable[[], SolidWorks], folder: Path, out: Path, *, requested_pid: Optional[int] = None) -> dict:
+    """Build every body of a set in its own new part, each into its own folder under out. All bundles are checked before
+    the first is built, and a body that fails is recorded and does not stop the rest. Returns the set's receipt."""
+    folder = Path(folder).resolve()
+    loaded = load_set(folder)
+    out = _reserve_output(folder, Path(out))
+    receipt = {"format": "airfoil-converter-inner-bodies-receipt", "version": 1, "set_dir": str(folder),
+               "manifest_sha256": sha256(_read_file(folder / SET)).hexdigest(), "bodies": []}
+    for name, bundle, plan, digest, curves in loaded:
+        target = out / name
+        target.mkdir()
+        entry = {"folder": name, "receipt": f"{name}/{RECEIPT}", "built": False}
+        receipt["bodies"].append(entry)
+        try:
+            _run(attach, plan, bundle, target, digest, curves, requested_pid=requested_pid)
+            entry["built"] = True
+        except Exception as exc:                  # a refusal, a failed check or a raw COM error: this body's alone
+            entry["error"] = f"{type(exc).__name__}: {exc}"
+        (out / SET_RECEIPT).write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    return receipt
+
+
 def build_boundary(sw: SolidWorks, plan: Path, folder: Path, inner: Optional[Path] = None) -> dict:
     """Build from a bundle's boundary-plan.json and write the receipt under folder; with inner (an inner bundle's
     folder), build its Boundary in the same part after the outer one."""
@@ -571,7 +652,8 @@ def build_boundary(sw: SolidWorks, plan: Path, folder: Path, inner: Optional[Pat
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("bundle", type=Path, help="directory containing the verified tip bundle")
+    parser.add_argument("bundle", type=Path, help="directory containing the verified tip bundle, or a set of inner "
+                                                  "bodies")
     parser.add_argument("--out", type=Path, required=True, help="new or empty output directory")
     parser.add_argument("--pid", type=int, help="exact running SolidWorks process ID")
     parser.add_argument("--inner", type=Path,
@@ -579,6 +661,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     if args.pid is not None and args.pid <= 0:
         parser.error("--pid must be a positive process ID")
+    if (args.bundle / SET).is_file():
+        if args.inner is not None:
+            parser.error("--inner takes a single outer bundle, not a set of inner bodies")
+        attach = partial(swcom.connect, pid=args.pid, require_single=True)
+        try:
+            receipt = build_set(attach, args.bundle, args.out, requested_pid=args.pid)
+        except (ValueError, OSError) as exc:
+            print(f"Inner bodies not built: {exc}", file=sys.stderr)
+            return 1
+        failed = [body for body in receipt["bodies"] if not body["built"]]
+        for body in failed:
+            print(f"{body['folder']} was not built: {body['error']}", file=sys.stderr)
+        print(args.out.resolve() / SET_RECEIPT)
+        return 0 if not failed else 3 if len(failed) < len(receipt["bodies"]) else 1
     try:
         bundle = args.bundle.resolve()
         inner_bundle = args.inner.resolve() if args.inner is not None else None
