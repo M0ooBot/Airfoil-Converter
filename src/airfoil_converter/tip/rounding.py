@@ -14,6 +14,10 @@ from scipy.interpolate import CubicSpline
 
 from . import inner, offset
 
+class RoundingRefusal(offset.OffsetRefusal):
+    """The nose radius does not fit: the depth's own reason, never taken for a place with no room."""
+
+
 # The rounding looks at the section this far back from its nose, in points this share of the radius apart, or of the
 # distance from the nose where that is more.
 FORE_CHORD = 0.6
@@ -63,7 +67,7 @@ def round_nose(section, radius):
     order = np.argsort(ahead(lower))
     height = (upper - nose) @ across - np.interp(ahead(upper), ahead(lower)[order], ((lower - nose) @ across)[order])
     if height.max() < 2.05 * radius:
-        raise offset.OffsetRefusal(f"A nose radius of {radius:g} mm does not fit an inner section "
+        raise RoundingRefusal(f"A nose radius of {radius:g} mm does not fit an inner section "
                                    f"{height.max():.2f} mm thick")
     outline = np.vstack([upper[::-1], lower[1:]])
     run = np.vstack([-up_tangent[::-1], low_tangent[1:]])                       # along the outline, upper to lower
@@ -83,7 +87,7 @@ def round_nose(section, radius):
         return section
     for arc in arcs:
         if np.linalg.norm(outline - arc["centre"], axis=1).min() < radius - CLEAR_MM:
-            raise offset.OffsetRefusal(f"A nose radius of {radius:g} mm does not fit the inner nose")
+            raise RoundingRefusal(f"A nose radius of {radius:g} mm does not fit the inner nose")
     return _with_arcs(section, frame, P2, outline, arcs, radius, len(upper))
 
 
@@ -127,7 +131,7 @@ def _with_arcs(section, frame, P2, outline, arcs, radius, seam):
         if len(spot):
             corners.append({**c, "at": int(spot[0])})
     if new_cut is None and frame["how"] == "crease":
-        raise offset.OffsetRefusal(f"A nose radius of {radius:g} mm misses the crease")
+        raise RoundingRefusal(f"A nose radius of {radius:g} mm misses the crease")
     rings = np.vstack([arc["ring"] for arc in arcs])
     foremost = float(((plane.to_2d(frame["foremost"][None])[0] - nose) @ axis))
     return {**section, "points": plane.to_3d(loop), "outline": loop,

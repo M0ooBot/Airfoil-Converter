@@ -145,14 +145,29 @@ How the rules were read where they left room:
   measured. The limit is 26.11 deg, what S3F's outer guides turn, which SolidWorks builds. The caller can give another.
 - **Row ratio.** 0.60, then 0.65. Where both turn a guide past the limit, 0.70 is tried, which SolidWorks has not built
   (`guide_row_ratio_built_before` is false). Where that fails too, the guide's last rows are dropped, as the spike does.
+  By rule 3 a default start only comes to this when no start allows 0.60 or 0.65 without dropped rows.
+- **Guides drawn as built (rule 3's fifth condition).** From the furthest start that meets the first four, the start is
+  moved inboard 0.25 mm at a time, 16 times, then twice as far each time down to the seam or the root, until the guides of
+  every cap in it can be drawn at 0.60 or 0.65 with none dropped; then narrowed to 0.01 mm. If none can, the first start
+  stays and `cap.guides_as_built` is false.
 - **Pairs.** The clearance is the difference of the depths. The shared start is the furthest that works with the deeper
   cap already shortened. The plan uses half of the 0.001 mm; if the drawn caps still lose it, the reach is cut by 1 % and
-  the body made again. Depths joined by several pairs all share one start.
+  the body made again. Depths joined by several pairs all share one start. When they cannot share one (a pinned start or
+  reach that does not fit, a deeper body that runs out, caps that cannot keep the clearance), each body is made on its own
+  as if asked for alone, the pair is listed as split, and each body carries a note saying so.
 - **Pins.** A pinned start or reach is taken as long as there are offset sections up to the cap's end. Whatever else it
   misses is listed in the body's `cap.misses`.
-- **A blunt inner trailing edge** is refused: the cap recipe is proven for a sharp one only.
+- **A blunt inner trailing edge** is refused: the cap recipe is proven for a sharp one only. The refusal names the depth
+  from which the edge is sharp. An offset closes a blunt edge only at a depth of about 0.57 times the edge's thickness on
+  NACA 0012 (more where the skins meet it at a wider angle), so a 1.5 mm edge refuses 0.8 mm, and the FW locked-nose wing,
+  whose fin_s025 to fin_s028 stay blunt, refuses offsets up to 0.4 mm.
 - **No top seam given** means the cap may start anywhere on the wing.
-- **The deepest offset that works** is looked for at the lowest place a cap may start, since a wing thins toward its tip.
+- **The deepest offset that works** is looked for at the lowest place a cap may start (at the pinned start, if any) where the
+  wing's stations get no thicker and no longer from there to the tip. Elsewhere, a wing thickest mid-span say, the whole
+  search for a start is made at each depth tried. A nose radius that does not fit is the reason given, not a lack of room.
+- **A cap that bends the wall below it.** The stations below the cap are chosen before the cap exists; where adding its
+  section moves the wall of a gap below past 0.005 mm, a station is added in that gap and the body measured again, twice
+  at most.
 - **Nose rounding** of 0.2 mm on S3F 1.50 / 1.65 adds at most 0.03 mm of wall on the wing, 0.17 on the winglet and 0.19 in
   the cap; the nose moves aft up to 0.04, 0.97 and 2.16 mm. The shared start moves down to 78.64.
 

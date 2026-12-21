@@ -142,6 +142,9 @@ class Depth:
                 rows = self._sample(position)
                 self._z.append(z)
                 self._rows.append(rows)
+            except rounding.RoundingRefusal as error:
+                # too thin near the end to round: the end of what can be used, unless nothing at all can be
+                self._z, self._rows, self._rounding = [], [], error
             except (offset.OffsetRefusal, ValueError):
                 self._z, self._rows = [], []
             self._spline = None
@@ -170,6 +173,8 @@ class Depth:
     def highest(self):
         """The length along the wing of the highest section sampled."""
         self._sample_down_to(self.top)
+        if not self._z and getattr(self, "_rounding", None):
+            raise self._rounding                         # no section anywhere takes the nose radius
         return self._z[0] if self._z else 0.0
 
     def rows(self, base, heights):
@@ -178,7 +183,8 @@ class Depth:
         start = self.length(self.wing.position_of(base))
         self._sample_down_to(start + min(0.0, heights.min()) - LAST_GAP_MM)
         if len(self._z) < 4:
-            raise offset.OffsetRefusal("Too little of the offset is left to end in a cap")
+            raise getattr(self, "_rounding", None) or offset.OffsetRefusal(
+                "Too little of the offset is left to end in a cap")
         if self._spline is None:
             self._spline = CubicSpline(np.array(self._z[::-1]), np.array(self._rows[::-1]))
         c, knots = self._spline.c, self._spline.x
@@ -410,6 +416,8 @@ def _furthest(depths, partners, seam, reaches):
     def good(z, nested=partners):
         try:
             found = _reaches(depths, nested, lead.wing.plane_at(lead.position(z)), reaches, True)
+        except rounding.RoundingRefusal:
+            raise
         except offset.OffsetRefusal:                    # no cap of the pair's clearance fits here
             return False
         return not any(f["misses"] for f in found.values())
@@ -480,6 +488,8 @@ def fits_at(wing, d, start, *, radius=None, reach=None, pinned=False, outline=Tr
         top = along.length(above.plane(reach)[1])
         along._sample_only(np.linspace(low, top, QUICK_SECTIONS))
         return along.outline_radius(base, reach) >= MIN_RADIUS_MM
+    except rounding.RoundingRefusal:
+        raise
     except offset.OffsetRefusal:
         return False
 
