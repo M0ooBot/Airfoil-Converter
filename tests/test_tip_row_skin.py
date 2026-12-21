@@ -251,6 +251,31 @@ def test_an_airfoil_may_change_along_the_span_but_not_turn_by_a_point(monkeypatc
                 read(turned)
 
 
+@pytest.mark.parametrize("strip", [0.0, 0.004])
+def test_the_skins_may_overlap_by_a_hair(strip):
+    # as resampling a sharp trailing edge can leave them; Wing Builder's exporter allows the same 0.005 mm
+    def overlapped(depth):
+        document_ = document(straight((0.0, 10.0, 20.0), strip=strip))
+        points = document_["sections"][1]["points"]
+        for k in range(1, 6):
+            points[k][1] = points[2 * HALF - k][1] - depth                     # the upper skin, just under the lower
+        return document_
+
+    assert len(read(overlapped(0.0045)).points) == 3
+    with pytest.raises(outer_file.OuterFileError, match="s01 crosses itself .* by more than 0.005 mm"):
+        read(overlapped(0.0055))
+
+
+def test_a_skin_that_loops_over_itself_is_refused_at_any_size(monkeypatch):
+    monkeypatch.setitem(globals(), "HALF", 240)
+    with np.load(Path(__file__).with_name("s1221-usa35b-profiles.npz")) as data:
+        sections = [place(150.0 * data["usa35b"], s * OUTBOARD) for s in (0.0, 10.0)]
+    assert len(read(document(sections)).points) == 2
+    sections[1][479] += 0.0009 * (0.5 * (sections[1][0] + sections[1][-1]) - sections[1][240])
+    with pytest.raises(outer_file.OuterFileError, match="s01 crosses itself .between points 478 and 480"):
+        read(document(sections))
+
+
 def test_the_example_shared_with_wing_builder_reads():
     data = Path(__file__).with_name("fixtures").joinpath("wing-outer-sections-example.json").read_bytes()
     # the same bytes as Wing Builder's tests/fixtures: change both or neither

@@ -22,6 +22,10 @@ PLANAR_MM = 1e-6
 # off its place on the first section. The second is wider because an airfoil that changes along the span moves its
 # points (S1221 to USA 35B by 0.0038). Wing Builder's exporter allows as much; 1e-9 is for round-off.
 BACK_FRACTION = 1e-3 + 1e-9
+# The upper and lower skins may overlap by this much: a section that crosses itself is read if it no longer does with
+# every point before the nose moved this far to the upper side, square to the line from the nose to the middle of the
+# trailing edge. Resampling a sharp trailing edge can cross the skins by a hair. The exporter's rule is the same.
+OVERLAP_MM = 5e-3
 PLACE_FRACTION = 5e-3 + 1e-9
 
 
@@ -179,14 +183,22 @@ def _plane(name, loop, nose, root_normal):
         if len(back):
             raise OuterFileError(f"Section {name} does not run from its upper trailing edge to the nose to the lower "
                                  f"one: point {nose + step * back[0]} turns back along the chord")
-    closed = np.vstack([outline, outline[:1]])
-    crossings = [(i, j) for i, j, _, _ in _segment_crossings(closed, closed, same=True)
-                 if (i, j) != (0, len(loop) - 1) and not (np.array_equal(loop[0], loop[-1]) and j >= len(loop) - 2
-                                                          and i == 0)]
-    if crossings:
-        raise OuterFileError(f"Section {name} crosses itself (between points {crossings[0][0]} and "
-                             f"{crossings[0][1]})")
+    if _crossing(outline):
+        outline[:nose, 1] += OVERLAP_MM
+        if at := _crossing(outline):
+            raise OuterFileError(f"Section {name} crosses itself (between points {at[0]} and {at[1]}) by more than "
+                                 f"{OVERLAP_MM:g} mm")
     return plane
+
+
+def _crossing(outline):
+    """The first two segments of a flat section, the trailing edge from its last point to its first among them, that
+    touch without being neighbours, or None."""
+    closed = np.vstack([outline, outline[:1]])
+    last = len(outline) - 1
+    sharp = np.array_equal(outline[0], outline[-1])          # then segments 0 and last - 1 are the neighbours
+    return next(((i, j) for i, j, _, _ in _segment_crossings(closed, closed, same=True)
+                 if not (i == 0 and j >= last - sharp)), None)
 
 
 def _in_place(names, points, planes):

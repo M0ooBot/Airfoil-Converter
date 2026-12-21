@@ -102,6 +102,10 @@ committed in both repos as a test fixture (byte-identical).
   along the chord allows 0.005, because an airfoil that changes along the span moves its points (S1221 to USA 35B by
   0.0038). The exporter allows the same. A section turned round by one point shifts 0.0065 on 481 points, more on fewer.
   With more than about 620 cosine-spaced points, or 800 evenly spaced ones, it shifts under 0.005 and is not caught.
+  The upper and lower skins may overlap by up to 0.005 mm, as resampling a sharp trailing edge can leave them. A section
+  that crosses itself, its trailing-edge segment included, is laid flat and every point before the nose is moved 0.005 mm
+  to the upper side, square to the line from the nose to the middle of the trailing edge. It is refused if it still
+  crosses, so a skin that loops over itself is refused at any size. The exporter does the same.
 
 ### Step 1. One skin model for every wing (Converter, `tip/offset.py`)
 
