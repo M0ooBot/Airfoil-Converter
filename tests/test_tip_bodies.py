@@ -1,5 +1,6 @@
 """The closing caps of inner bodies: where they start, how they shrink, nest and round, and what gets written."""
 
+import dataclasses
 import math
 from types import SimpleNamespace
 
@@ -483,7 +484,14 @@ def test_a_refused_depth_names_the_deepest_that_works_and_costs_no_other(made):
     deepest = float(text.split("works is ")[1].split(" mm")[0])
     assert 0.95 < deepest < 2.9
     seam = closing.locate(wing, {"outboard": 30.0})
-    assert bodies.has_room(wing, deepest, seam) and not bodies.has_room(wing, deepest + 0.01, seam)
+
+    def placed(d):                                   # the whole search for a start, not the quick answer
+        body = wing.offset(d)
+        return closing.place([closing.Depth(wing, d, body.end)], seam=seam)
+
+    assert placed(deepest)[0] >= seam
+    with pytest.raises(offset.OffsetRefusal, match="above the top print seam"):
+        placed(deepest + 0.01)
 
 
 def test_a_refusal_inside_a_group_of_pairs_costs_only_itself(monkeypatch):
@@ -516,6 +524,31 @@ def test_a_refusal_inside_a_group_of_pairs_costs_only_itself(monkeypatch):
     result = build()
     assert list(result.bodies) == [1.65] and sorted(result.refused) == [1.5, 2.65] and not result.pairs
     assert "Depth is not the cause" in result.refused[1.5]
+
+
+def test_a_depth_far_too_deep_is_refused_quickly(monkeypatch):
+    wing, sections = tapered(), []
+    real = offset.inner_section
+    monkeypatch.setattr(offset, "inner_section", lambda *args, **more: sections.append(1) or real(*args, **more))
+    text = bodies.build(wing, [6.0]).refused[6.0]
+    assert "leaves no section in the centre plane. The deepest offset that works is" in text
+    assert len(sections) < 40
+
+
+def test_a_short_chord_is_held_to_the_outline_radius_too():
+    # 22 mm of chord, thick enough for any of these depths: only the cap's outline is too tight
+    wing = wing_of(straight((0.0, 30.0, 60.0), chord=lambda s: 22.0, thick=2.0))
+    assert closing.fits_at(wing, 0.5, 0.0, outline=False) and not closing.fits_at(wing, 0.5, 0.0)
+    assert closing.fits_at(wing, 0.5, 0.0, pinned=True)
+
+
+def test_what_the_offset_has_to_say_is_passed_on(made, monkeypatch):
+    wing, result = made
+    assert all(body.notes == () for body in result.bodies.values())
+    real = wing.offset
+    monkeypatch.setattr(wing, "offset", lambda d: dataclasses.replace(real(d), notes=("At s01 a part is left out.",)))
+    body = bodies.build(wing, [0.95], starts={0.95: {"outboard": 60.0}}).bodies[0.95]
+    assert body.notes == ("At s01 a part is left out.",)
 
 
 def test_a_pair_shares_its_start_and_keeps_its_gap(made):

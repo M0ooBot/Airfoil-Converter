@@ -139,15 +139,9 @@ class Depth:
             z = self._next
             position = self.position(z)
             try:
-                section = self.section(self.wing.plane_at(position), position)
-                if section is None:
-                    raise offset.OffsetRefusal("no section")
-                keys = {(side, f): (side, f) for side in ("upper", "lower") for f in FRACTIONS[1:-1]}
-                points, frame = inner._lens_points(section, keys)
-                rows = [[frame["nose"], *(points[side, f] for f in FRACTIONS[1:-1]), end]
-                        for side, end in (("upper", frame["P"][0]), ("lower", frame["P"][-1]))]
+                rows = self._sample(position)
                 self._z.append(z)
-                self._rows.append(np.array(rows))
+                self._rows.append(rows)
             except (offset.OffsetRefusal, ValueError):
                 self._z, self._rows = [], []
             self._spline = None
@@ -155,6 +149,22 @@ class Depth:
             self._next = z - self._gap if z - self._gap > 0 or z == 0 else 0.0
             if z == 0:
                 break
+
+    def _sample(self, position):
+        """The section at a position, as its points at FRACTIONS along each skin (2, 61, 3)."""
+        section = self.section(self.wing.plane_at(position), position)
+        if section is None:
+            raise offset.OffsetRefusal("There is no inner section here")
+        keys = {(side, f): (side, f) for side in ("upper", "lower") for f in FRACTIONS[1:-1]}
+        points, frame = inner._lens_points(section, keys)
+        return np.array([[frame["nose"], *(points[side, f] for f in FRACTIONS[1:-1]), end]
+                         for side, end in (("upper", frame["P"][0]), ("lower", frame["P"][-1]))])
+
+    def _sample_only(self, lengths):
+        """Take these sections, up the wing, instead of sampling down from the end."""
+        self._z = [float(z) for z in lengths[::-1]]
+        self._rows = [self._sample(self.position(z)) for z in self._z]
+        self._next, self._spline = 0.0, None
 
     @property
     def highest(self):
@@ -439,6 +449,39 @@ def _narrow(good, z, above):
         middle = 0.5 * (z + above)
         z, above = (middle, above) if good(middle) else (z, middle)
     return z
+
+
+QUICK_SECTIONS = 9
+
+
+def fits_at(wing, d, start, *, radius=None, reach=None, pinned=False, outline=True):
+    """Whether a cap started at one position leaves room for itself and, unless the start is pinned, meets the conditions
+    on thickness, end and (with outline) outline radius: judge()'s answer from a few sections near the start, without
+    looking for the offset's end."""
+    along = Depth(wing, d, wing.last, radius)
+    base, low = wing.plane_at(start), along.length(start)
+    try:
+        if not wing.holds(base, d, start):
+            return False
+        _, _, _, chord, y = _frame2(along._sample(start))
+        if not pinned and (y[0] - y[1]).max() < MIN_THICK_MM:
+            return False
+        reach = REACH_CHORDS * chord if reach is None else reach
+        # the furthest position the offset must still hold, square to the start plane
+        above = Cap(along, start, reach, False)
+        need = reach + (0.0 if pinned else END_BELOW_MM)
+        if need >= above._heights[-1]:
+            return False
+        plane, position = above.plane(need)
+        if position > wing._limit(d) or not wing.holds(plane, d, position):
+            return False
+        if pinned or not outline:
+            return True
+        top = along.length(above.plane(reach)[1])
+        along._sample_only(np.linspace(low, top, QUICK_SECTIONS))
+        return along.outline_radius(base, reach) >= MIN_RADIUS_MM
+    except offset.OffsetRefusal:
+        return False
 
 
 # ---------------------------------------------------------------- the cap itself

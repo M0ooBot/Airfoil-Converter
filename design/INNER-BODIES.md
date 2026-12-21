@@ -149,6 +149,9 @@ How the rules were read where they left room:
   misses is listed in the body's `cap.misses`.
 - **A blunt inner trailing edge** is refused: the cap recipe is proven for a sharp one only.
 - **No top seam given** means the cap may start anywhere on the wing.
+- **The deepest offset that works** is looked for at the lowest place a cap may start, since a wing thins toward its tip.
+- **Nose rounding** of 0.2 mm on S3F 1.50 / 1.65 adds at most 0.03 mm of wall on the wing, 0.17 on the winglet and 0.19 in
+  the cap; the nose moves aft up to 0.04, 0.97 and 2.16 mm. The shared start moves down to 78.64.
 
 What the defaults choose (2026-12-21; S3F with its top seam at fin_s036, the other two with none), in mm. Start is the
 height of the leading edge there, for the flared wing the distance outboard. With the spike's pinned starts and reaches the

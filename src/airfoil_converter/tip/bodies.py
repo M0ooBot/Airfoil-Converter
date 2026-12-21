@@ -56,6 +56,7 @@ class ClosedBody:
     pairs: list                    # the guides to hold in line at the tip, as plan.boundary_plan takes them
     cap: dict
     report: dict = field(repr=False)
+    notes: tuple = ()              # what a person should know about the body (row_skin.InnerBody.notes)
     model: object = field(repr=False, default=None)     # inner.InnerModel of the last sections and the cap, as drawn
     cap_points: object = field(repr=False, default=None)
 
@@ -214,29 +215,30 @@ def _groups(depths, partners):
 
 
 # ---------------------------------------------------------------- the deepest offset that works
-def has_room(wing, d, seam=None, start=None, reach=None, radius=None):
-    """Whether an offset leaves a body with room for its closing cap."""
+def has_room(wing, d, seam=None, start=None, reach=None, radius=None, outline=True):
+    """Whether an offset leaves room for a closing cap: at its pinned start, or at the lowest place it may start. The
+    wing thins toward the tip, so an offset with no room there has none further out."""
     floor = start if start is not None else seam or 0.0
-    k = int(floor)
-    try:
-        limit = wing._limit(d)
-        if k > limit or not wing.holds(wing.planes[0], d, 0.0) or not wing.holds(wing.planes[k], d, float(k)):
-            return False
-        depth = closing.Depth(wing, d, wing._end(k, d, limit)[0], radius)
-        closing.place([depth], seam=seam, start=start, reaches={} if reach is None else {depth.d: reach})
-    except offset.OffsetRefusal:
-        return False
-    return True
+    return wing.holds(wing.planes[0], d, 0.0) and closing.fits_at(
+        wing, d, floor, radius=radius, reach=reach, pinned=start is not None, outline=outline)
 
 
 def deepest_offset(wing, seam=None, start=None, reach=None, radius=None, below=math.inf):
-    """The deepest offset under a depth, in hundredths of a mm, with room for its cap, or None."""
-    floor = start if start is not None else seam or 0.0
-    low, high = 0, min(math.floor(100 * min(wing.deepest(floor), wing.deepest(0.0))) + 1, math.ceil(100 * below - 1e-6))
-    while high - low > 1:
-        middle = (low + high) // 2
-        low, high = (middle, high) if has_room(wing, middle / 100, seam, start, reach, radius) else (low, middle)
-    return low / 100 if low else None
+    """The deepest offset under a depth, in hundredths of a mm, with room for its cap, or None.
+
+    Found on the conditions that take a section or two to check, and only then on the outline."""
+    if not math.isfinite(below):
+        below = wing.deepest(0.0) + 0.01
+    high = math.ceil(100 * below - 1e-6)
+    for outline in (False, True):
+        works = lambda steps: has_room(wing, steps / 100, seam, start, reach, radius, outline)  # noqa: E731, B023
+        if outline and (high == 1 or works(high - 1)):
+            break
+        low = 0
+        while high - low > 1:
+            middle = (low + high) // 2
+            low, high = (middle, high) if works(middle) else (low, middle)
+    return (high - 1) / 100 if high > 1 else None
 
 
 # ---------------------------------------------------------------- one closed body
@@ -313,7 +315,7 @@ def _close(wing, body, depth, placed, fractions, turn_limit, note):
         raise offset.OffsetRefusal("The body fails its checks: " + "; ".join(failures))
     first = max(0, below - 3)
     return ClosedBody(d, stem, sections, drawn, named, dict(names.values()), tip, tip_row, pairs, report["cap"], report,
-                      inner.InnerModel(model_sections[first:]), below - first)
+                      body.notes, inner.InnerModel(model_sections[first:]), below - first)
 
 
 def _row_ratio(turn_at, turn_cut, limit):
