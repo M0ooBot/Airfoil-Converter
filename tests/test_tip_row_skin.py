@@ -60,6 +60,10 @@ def wing_of(sections, kinds=None):
     return row_skin.OuterWing(read(document(sections, kinds)))
 
 
+def wing_of_document(document):
+    return row_skin.OuterWing(read(document))
+
+
 def straight(spans, chord=lambda s: 100.0, sweep=0.0, **shape):
     """Sections square to the span at each of spans; every shape value may be a function of the span."""
     at = lambda value, s: value(s) if callable(value) else value  # noqa: E731
@@ -124,13 +128,13 @@ def swap_two(n, i):
     return apply
 
 
-def figure_eight(document):
-    """Upper and lower change places over the aft 25 points of s01."""
-    points = np.array(document["sections"][1]["points"])
+def figure_eight(document, n=1):
+    """Upper and lower change places over the aft 25 points of a section."""
+    points = np.array(document["sections"][n]["points"])
     upper, lower = np.arange(25), len(points) - 1 - np.arange(25)
     up = points[:, 1].copy()
     points[upper, 1], points[lower, 1] = up[lower], up[upper]
-    document["sections"][1]["points"] = points.tolist()
+    document["sections"][n]["points"] = points.tolist()
 
 
 def flip_up_and_aft(document):
@@ -364,6 +368,22 @@ def test_a_search_the_secant_loses_is_bracketed():
     at, miss = offset._bracketed(g, lost, np.ones(2), 2.0, -0.5, 10.0)
     assert np.abs(at - [2.3, 1.1]).max() < 1e-12 and miss.max() < 1e-11
     assert offset._bracketed(lambda s: 1 + 0 * s, lost, np.ones(2), 2.0, -0.5, 10.0)[0].tolist() == lost.tolist()
+
+
+def test_a_piece_short_of_the_depth_anywhere_is_not_kept(monkeypatch):
+    # a section crossing itself (the reader refuses it, so it is let through here) leaves an offset piece that is
+    # clear at most points but 6e-3 mm short between them
+    bad = document(straight((0.0, 30.0, 70.0, 100.0), camber=0.03))
+    figure_eight(bad, 2)
+    monkeypatch.setattr(outer_file, "_segment_crossings", lambda *args, **kwargs: [])
+    wing = wing_of_document(bad)
+    try:
+        section = wing.section(wing.plane_at(1.5), 1.0)
+    except offset.OffsetRefusal:
+        return
+    points = section["points"]
+    dense = np.vstack([points, 0.5 * (points[1:] + points[:-1])])
+    assert wing.skin.wall(dense).min() >= 1.0 - 5e-4
 
 
 def test_a_body_stops_at_a_waist_and_says_so():

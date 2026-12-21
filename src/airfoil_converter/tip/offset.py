@@ -742,8 +742,6 @@ def _base_samples(patch):
 # by a few 1e-4 mm round the seam), down to CROSS_MODEL_TOLERANCE_MM under.
 VALID_TOLERANCE_MM = 1e-7
 CROSS_MODEL_TOLERANCE_MM = 5e-4
-# Points measured in each piece of the offset polyline to decide whether it is kept.
-PIECE_PROBES = 9
 # Samples along a blunt outer trailing edge's strip.
 STRIP_SAMPLES = 41
 
@@ -846,17 +844,14 @@ def inner_section(patch, plane, d, start, skin, samples=None, valid_tolerance=VA
     for (sa, qa), (sb, qb), _ in found_crossings:
         ka, kb = position[(sa, qa)], position[(sb, qb)]
         nodes[ka], nodes[kb] = kb, ka
-    # pieces between nodes round the closed polyline; a piece is kept when its points are at least d from the rest
-    # of the skin (a piece changes over only at a crossing, so a few points inside it stand for it; where the nose is
-    # about as round as d its offset may fold back by less than a sample, with no crossing found, so a piece mostly
-    # clear and nowhere short by more than a hair is kept too)
+    # pieces between nodes round the closed polyline; a piece is kept when every point inside it is at least d from
+    # the rest of the skin. Where the nose is about as round as d its offset may fold back by less than a sample, with
+    # no crossing found, so a piece mostly clear and nowhere short by more than a hair is kept too.
     cuts = sorted(nodes)
     spans = list(zip(cuts, cuts[1:] + [cuts[0] + n])) if cuts else [(0, n)]
     probes, owner = [], []
     for m, (lo, hi) in enumerate(spans):
         inside = np.arange(lo + 1, hi)
-        if len(inside) > PIECE_PROBES:
-            inside = inside[np.linspace(0, len(inside) - 1, PIECE_PROBES).round().astype(int)]
         probes.append(pts3[inside % n] if len(inside) else (0.5 * (pts3[lo % n] + pts3[hi % n]))[None])
         owner += [m] * len(probes[-1])
     is_clear, nearly = clear(np.vstack(probes))
