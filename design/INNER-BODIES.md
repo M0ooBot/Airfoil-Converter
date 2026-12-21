@@ -23,7 +23,9 @@ clearance each).
 
 ## Rules
 
-1. **Wall.** Below the cap the distance to the outer skin is d within 0.005 mm. In the cap it is at least d - 0.005 mm.
+1. **Wall.** Below the cap the distance to the outer skin is d within 0.005 mm as planned and 0.006 mm as built, read from
+   the STEP. In the cap it is at least d less the same limit. Designer, 2026-12-20: errors under 0.01 mm do not matter,
+   because the printer cannot print them. Never rebuild a part for one.
 2. **Closing cap.** At each plane above the start plane, take the true offset section there and shrink it inside itself
    by k = sqrt(1 - (h / R)^3), h the height above the start along the winglet, R the reach. It starts with zero slope and
    curvature change and ends round. It closes at 50 % chord. Symmetric sections scale about that point. Cambered ones
