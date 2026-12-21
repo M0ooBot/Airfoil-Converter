@@ -401,20 +401,21 @@ def test_a_gap_too_small_never_reads_as_allowed(occ, in_the_caps):
     assert [failure for failure in pair["failures"] if failure.startswith(text)], pair["failures"]
 
 
-@pytest.mark.parametrize("where", ["lowest", "highest", "random"])
-def test_a_search_off_opencascade_fails_the_pair_wherever_it_is_read(occ, monkeypatch, where):
-    # one point read 0.0101 mm off (as the old search did on the 1.40 / 1.50 pair): among the lowest readings, the
-    # highest, or the 300 at random
-    shallow, deep = check(capsule(8.5), 1.5), check(capsule(8.35), 1.65)
-    checked = set(np.random.default_rng(0).choice(len(deep.points), min(300, len(deep.points)), replace=False).tolist())
-    i = next(iter(checked)) if where == "random" else \
-        next(i for i in range(len(deep.points)) if i not in checked and deep.points[i, 0] > -10)
-    wrong = deep.points[i]
-    by = -0.0101 if where == "lowest" else 0.0101
-    true = check_step.Body.gap
+@pytest.mark.parametrize("where, by", [("lowest", -0.0101), ("highest", 0.0101), ("random", 0.002)])
+def test_a_search_off_opencascade_fails_the_pair_wherever_it_is_read(occ, monkeypatch, where, by):
+    # one point read wrongly, so that it is among the lowest readings, the highest, or in the middle and one of the 300
+    # at random; the deeper body stands 0.005 mm off centre, so that the gaps differ
+    shallow, deep = check(capsule(8.5), 1.5), check(moved(capsule(8.35), 0, 0, 0.005), 1.65)
+    checked = np.random.default_rng(0).choice(len(deep.points), min(300, len(deep.points)), replace=False)
+    order = np.argsort(shallow.gap(deep.points))
+    middle = order[len(order) // 3:len(order) // 2]
+    i = next(i for i in middle if (i in checked) == (where == "random"))
+    true, wrong = check_step.Body.gap, deep.points[i]
     monkeypatch.setattr(check_step.Body, "gap", lambda self, points: true(self, points) + by * (points == wrong).all(axis=1))
-    pair = check_step.check_pair(shallow, deep, Capsule())
-    assert any("the gap search and OpenCascade differ by 0.0101 mm" in text for text in pair["failures"]), pair["failures"]
+    rank = np.flatnonzero(np.argsort(shallow.gap(deep.points)) == i)[0]
+    assert {"lowest": rank < 100, "highest": rank >= len(order) - 100, "random": 100 <= rank < len(order) - 100}[where]
+    failures = check_step.check_pair(shallow, deep, Capsule())["failures"]
+    assert any(f"the gap search and OpenCascade differ by {abs(by):.4f} mm" in text for text in failures), failures
 
 
 def test_a_touching_pair_fails(occ):
