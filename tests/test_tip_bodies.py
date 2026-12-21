@@ -32,8 +32,8 @@ class Stub(closing.Depth):
         for h in np.atleast_1d(heights):
             z = base.origin @ OUTBOARD + h
             middle = self.camber * 4 * x * (1 - x) * self.chord(z)
-            out.append([z * OUTBOARD + np.outer(self.chord(z) * x, AFT) + np.outer(middle + sign * self.thick(z) * shape, UP)
-                        for sign in (1, -1)])
+            along = z * OUTBOARD + np.outer(self.chord(z) * x, AFT)
+            out.append([along + np.outer(middle + sign * self.thick(z) * shape, UP) for sign in (1, -1)])
         return np.array(out)
 
 
@@ -143,6 +143,31 @@ def nested():
     return [closing.Depth(wing, d, wing.offset(d).end) for d in (1.0, 1.15)]
 
 
+def test_a_pair_starts_as_far_out_as_its_shortened_caps_allow(monkeypatch):
+    partners = frozenset([frozenset((1.0, 1.2))])
+    monkeypatch.setattr(closing, "nested_reach", lambda shallower, deep, base, reach, camber: min(reach, 18.9))
+    # the deeper body's end binds: its cap, a tenth shorter for nesting, may start that much further out
+    pair = [Stub(lambda z: 60.0, lambda z: 5.0, 130.0, 1.0), Stub(lambda z: 60.0, lambda z: 5.0, 100.0, 1.2)]
+    assert closing.place(pair)[0] == pytest.approx(100.0 - 0.3 - 21.0, abs=0.011)
+    start, _, found, _ = closing.place(pair, partners)
+    assert start == pytest.approx(100.0 - 0.3 - 18.9, abs=0.011) and not found[1.2]["misses"]
+    monkeypatch.setattr(closing, "nested_reach", lambda shallower, deep, base, reach, camber: 0.9 * reach)
+    # its outline binds, and a shorter cap on this taper has a tighter one: it must start further in
+    pair = [Stub(lambda z: 70.0 - 0.4 * z, lambda z: 5.0, 130.0, 1.0),
+            Stub(lambda z: 60.0 - 0.4 * z, lambda z: 5.0, 130.0, 1.2)]
+    alone = closing.place(pair)[0]
+    start, _, found, _ = closing.place(pair, partners)
+    assert start < alone - 1.0 and found[1.2]["outline_radius_mm"] == pytest.approx(5.0, abs=0.01)
+    assert not found[1.0]["misses"] and not found[1.2]["misses"]
+
+    def never(*args):
+        raise offset.OffsetRefusal("no cap keeps the clearance")
+
+    monkeypatch.setattr(closing, "nested_reach", never)
+    with pytest.raises(offset.OffsetRefusal, match="keeps the clearance"):
+        closing.place(pair, partners, seam=80.0)
+
+
 def tangent_gap(body, base, reach, camber):
     """A reading of the gap to a cap that shares nothing with closing.signed_gap: from the tangent plane at the nearest
     of its samples, away from its nose and tail."""
@@ -171,7 +196,8 @@ def test_the_deeper_cap_of_a_pair_is_shortened_until_it_clears(nested):
     gap = lambda reach: least(pair[1].cap_rows(base, reach, levels, camber)[:, :, 5:-5].reshape(-1, 3))  # noqa: E731
     assert gap(deep) >= 0.149 - 2e-4 and gap(1.01 * deep) < 0.1488
     # apart, the deeper one keeps its full reach
-    assert closing.place(pair, start=start, reaches=reaches)[2][1.15]["reach_mm"] == pytest.approx(0.35 * found[1.15]["chord_mm"])
+    alone = closing.place(pair, start=start, reaches=reaches)[2][1.15]
+    assert alone["reach_mm"] == pytest.approx(0.35 * alone["chord_mm"])
 
 
 def test_a_point_outside_the_shallower_cap_reads_a_negative_gap():
@@ -192,6 +218,36 @@ def test_the_least_gap_is_the_least_of_every_point(nested):
         every = closing.signed_gap(model, points).min()
         assert least == pytest.approx(every, abs=1e-7) if every > 0 else least < 0
         assert (points == at).all(axis=1).any()
+
+
+def test_a_drawn_gap_has_an_allowance_of_a_micrometre(monkeypatch):
+    surface = SimpleNamespace(M=3, K=3, sample=lambda s, rows: np.zeros((len(rows), 3)))
+    shallow, deep = (SimpleNamespace(d=d, model=SimpleNamespace(halves=[surface]), cap_points=1, tip=np.zeros(3))
+                     for d in (1.5, 1.65))
+    for gap, passes in ((0.1492, True), (0.1488, False)):
+        monkeypatch.setattr(closing, "least_gap", lambda model, points, gap=gap: (gap, points[0]))
+        assert bodies._pair(shallow, deep)["passes"] is passes
+
+
+def test_a_drawn_cap_that_loses_the_clearance_is_shortened_again(monkeypatch):
+    depth = Stub(lambda z: 60.0, lambda z: 5.0, 130.0, 1.15)
+    base = depth.wing.plane_at(50.0)
+    # the drawn gap is short while the reach is over 20 mm
+    monkeypatch.setattr(bodies, "_pair", lambda other, body: {
+        "passes": body <= 20.0, "least_gap_in_caps_mm": 0.149 - 0.01 * (body - 20.0)})
+
+    def made(pinned=False, reach=20.3):
+        measures = {1.15: depth.judge(base, reach)}
+        close = lambda: measures[1.15]["reach_mm"]  # noqa: E731
+        return bodies._nested(close, ["shallower"], depth, (50.0, base, measures, False), pinned, lambda text: None), measures
+
+    (body, gaps), measures = made()
+    assert body == pytest.approx(0.99**2 * 20.3) and gaps[0]["passes"]
+    assert measures[1.15]["shortened_from_mm"] == 20.3 and measures[1.15]["reach_mm"] == body
+    (body, gaps), _ = made(pinned=True)
+    assert body == 20.3 and not gaps[0]["passes"]
+    with pytest.raises(offset.OffsetRefusal, match="does not keep the pair's clearance"):
+        made(reach=25.0)
 
 
 # ---------------------------------------------------------------- camber
@@ -313,7 +369,7 @@ def test_every_written_section_is_rounded_added_ones_too(rounded_bend):
     assert not any(c["where"] == "nose" for s in sections for c in s["corners"])
     starts = [s["start"] for s in sections]
     assert starts == sorted(starts) and sections[-1]["plane"] is stop
-    assert not any("rounded" in s for s in body.sections)                      # the body's own sections stay as they were
+    assert not any("rounded" in s for s in body.sections)                    # the body's own stay as they were
 
 
 def test_the_rounded_wall_is_thick_at_the_nose_and_nowhere_else(rounded_bend):
@@ -453,7 +509,7 @@ def test_what_is_written_follows_the_proven_recipe(made):
         for name, rows in body.guides.items():
             assert np.array_equal(rows[-1], body.tip)
             assert np.linalg.norm(np.diff(rows, axis=0), axis=1).min() >= 0.011
-            for n, item in enumerate(body.drawn):                                # through a written point of each section
+            for n, item in enumerate(body.drawn):                             # through a written point of each section
                 both = np.vstack([item["upper"], item["lower"]])
                 assert (both == rows[n]).all(axis=1).any(), (name, n)
         gated = [p for p in body.pairs if p["gated"]]
@@ -482,8 +538,8 @@ def measured(wing, body, wall=lambda points: 0.0, turn_limit=26.11, guides=None)
     """The failures bodies._measure finds in a made body, with wall(points) mm added to what the skin measures."""
     names = inner._guide_layout(body.stem, bodies.FRACTIONS, (None, None), False)[2]
     guides = guides or body.guides
-    model = bodies._as_drawn(body.drawn, {key: guides[name] for key, (name, _) in names.items()}, names, bodies.FRACTIONS,
-                             OUTBOARD)
+    keyed = {key: guides[name] for key, (name, _) in names.items()}
+    model = bodies._as_drawn(body.drawn, keyed, names, bodies.FRACTIONS, OUTBOARD)
     real = wing.skin.wall
     wing.skin.wall = lambda points: real(points) + wall(points)
     try:
@@ -514,9 +570,8 @@ def test_a_body_off_its_limits_is_named(made):
         turn = body.report["guide_turn_near_tip"]["max_turn_deg"]
         assert any("deg near the tip" in text for text in measured(wing, body, turn_limit=turn - 0.01))
         name = f"{body.stem}_le"
-        close = np.insert(body.guides[name], -3, body.guides[name][-4] + 0.4 * (body.guides[name][-3] - body.guides[name][-4]),
-                          axis=0)
-        close[-4] = close[-5] + 0.009 * offset._unit(close[-4] - close[-5])
+        rows = body.guides[name]
+        close = np.insert(rows, -3, rows[-4] + 0.009 * offset._unit(rows[-3] - rows[-4]), axis=0)
         assert any("rows 0.00900 mm apart" in text for text in measured(wing, body, guides={**body.guides, name: close}))
         shared = {**body.guides, name: np.vstack([body.guides[name][:-2], body.guides[f"{body.stem}_te"][-2:]])}
         assert any("share a row" in text for text in measured(wing, body, guides=shared))
@@ -531,7 +586,8 @@ def test_a_cap_out_of_the_true_section_is_refused(monkeypatch):
 
 def test_the_row_ratio_is_chosen_by_the_measured_turn(made):
     wing, _ = made
-    build = lambda limit: bodies.build(wing, [0.95], starts={0.95: {"outboard": 60.0}}, turn_limit_deg=limit)  # noqa: E731
+    pin = {0.95: {"outboard": 60.0}}
+    build = lambda limit: bodies.build(wing, [0.95], starts=pin, turn_limit_deg=limit)  # noqa: E731
     report = build(90.0).bodies[0.95].report
     assert report["guide_row_ratio"] == 0.60 and list(report["guide_turn_by_ratio_deg"]) == ["0.6"]
     first = report["guide_turn_by_ratio_deg"]["0.6"]

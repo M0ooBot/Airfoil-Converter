@@ -22,6 +22,7 @@ MIN_THICK_MM = 1.0
 END_BELOW_MM = 0.3
 MIN_RADIUS_MM = 5.0
 PAIR_GAP_MM = 0.001
+PLANNED_GAP_MM = 0.0005           # what the plan may use of it: the drawn curves need the rest
 # A shrunk section that stands out of the true one by less than this has not left it.
 CONTAIN_MM = 0.001
 # The start is searched for in steps of this, or of this share of the way to the end where that is more, then narrowed.
@@ -314,10 +315,10 @@ def cap_gap(shallow_model, deep, base, reach, camber):
 
 
 def nested_reach(shallower, deep, base, reach, camber):
-    """The longest reach, no more than the one given, that keeps the deeper cap the pair's clearance less PAIR_GAP_MM
-    from every shallower one: shallower lists (Depth, reach)."""
+    """The longest reach, no more than the one given, that keeps the deeper cap the pair's clearance less
+    PLANNED_GAP_MM from every shallower one: shallower lists (Depth, reach)."""
     models = [(model(other.cap_rows(base, r, MODEL_LEVELS, camber)), deep.d - other.d) for other, r in shallower]
-    holds = lambda r: all(cap_gap(m, deep, base, r, camber) >= gap - PAIR_GAP_MM for m, gap in models)  # noqa: E731
+    holds = lambda r: all(cap_gap(m, deep, base, r, camber) >= gap - PLANNED_GAP_MM for m, gap in models)  # noqa: E731
     high = min([reach, *(r - (deep.d - other.d) for other, r in shallower)])      # tip to tip, straight up
     if high > 0 and holds(high):
         return high
@@ -352,9 +353,11 @@ def _reaches(depths, partners, base, pinned, first=False):
         found = depth.judge(base, pinned.get(depth.d), first)
         with_ = [(other, out[other.d]["reach_mm"]) for other in depths
                  if other.d < depth.d and frozenset((other.d, depth.d)) in partners]
-        if with_ and depth.d not in pinned and found["fits"] and not (first and found["misses"]):
+        # shortened, a cap has a rounder outline and more room above it, so what it misses is judged again
+        if with_ and depth.d not in pinned and "thick_mm" in found and not (first and found["thick_mm"] < MIN_THICK_MM):
             camber = needs_camber(depths, base) if camber is None else camber
-            reach = nested_reach(with_, depth, base, found["reach_mm"], camber)
+            room = 0.999 * min(depth.room(base), depth.sampled(base))
+            reach = nested_reach(with_, depth, base, min(found["reach_mm"], room), camber)
             if reach < found["reach_mm"]:
                 found = {**depth.judge(base, reach, first), "shortened_from_mm": found["reach_mm"]}
         out[depth.d] = found
@@ -395,13 +398,23 @@ def _furthest(depths, partners, seam, reaches):
         raise offset.OffsetRefusal(f"The {least.d:g} mm offset runs out below the top print seam")
 
     def good(z, nested=partners):
-        found = _reaches(depths, nested, lead.wing.plane_at(lead.position(z)), reaches, True)
+        try:
+            found = _reaches(depths, nested, lead.wing.plane_at(lead.position(z)), reaches, True)
+        except offset.OffsetRefusal:                    # no cap of the pair's clearance fits here
+            return False
         return not any(f["misses"] for f in found.values())
 
-    # nesting the caps is slow to work out, so first without it, then on inboard if the shortened caps miss something
-    z = _scan(lambda z: good(z, frozenset()), top, top - END_BELOW_MM, floor)
-    if z is not None and partners and not good(z):
-        z = _scan(good, z, z - SEARCH_STEP_MM, floor)
+    # Nesting the caps is slow to work out, so first without it. Shortened caps can start a little further out than that,
+    # so with it from there outboard while it is good, or inboard if it is not.
+    highest = top - END_BELOW_MM
+    z = _scan(lambda z: good(z, frozenset()), top, highest, floor)
+    if partners and (z is None or not good(z)):
+        z = _scan(good, top if z is None else z, highest if z is None else z - SEARCH_STEP_MM, floor)
+    elif partners:
+        beyond = z + SEARCH_STEP_MM
+        while beyond < highest and good(beyond):
+            z, beyond = beyond, beyond + SEARCH_STEP_MM
+        z = _narrow(good, z, beyond)
     if z is None:
         found = _reaches(depths, partners, lead.wing.plane_at(lead.position(floor)), reaches)
         why = "; ".join(f"at {d:g} mm, {m}" for d, f in found.items() for m in f["misses"])
@@ -411,12 +424,17 @@ def _furthest(depths, partners, seam, reaches):
 
 
 def _scan(good, above, z, floor):
-    """The furthest length along the wing that is good, from z inboard to the floor, or None. above is known not to be."""
+    """The furthest good length along the wing, from z inboard to the floor, or None; above is known to be bad."""
     top = above
     while not good(z := max(z, floor)):
         if z == floor:
             return None
         above, z = z, z - max(SEARCH_STEP_MM, SEARCH_STEP_SHARE * (top - z))
+    return _narrow(good, z, above)
+
+
+def _narrow(good, z, above):
+    """The furthest good length between z, which is good, and above, which is not, to START_TOLERANCE_MM."""
     while above - z > START_TOLERANCE_MM:
         middle = 0.5 * (z + above)
         z, above = (middle, above) if good(middle) else (z, middle)

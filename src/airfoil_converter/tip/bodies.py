@@ -36,6 +36,7 @@ TURN_LIMIT_DEG = 26.11
 # times as long needs 0.001, still far under the 0.01 mm the printer can show.
 END_MOVE_MM = 0.002
 GAP_FRACTIONS = (0.25, 0.5, 0.75)
+SHORTEN_BY, SHORTEN_TRIES = 0.99, 4
 
 
 @dataclass
@@ -97,7 +98,7 @@ def build(wing, depths, *, pairs=(), top_seam=None, starts=None, reaches=None, n
           turn_limit_deg=TURN_LIMIT_DEG, progress=None):
     """The inner bodies of a row_skin.OuterWing at depths (mm).
 
-    pairs: two depths each; a pair shares its cap's start plane, and the deeper cap is shortened to keep their clearance.
+    pairs: two depths each; a pair shares its cap's start plane, and the deeper cap is shortened to keep the clearance.
     top_seam: the place (closing.locate) no cap may start below. starts: depth to a pinned place for its cap's start.
     reaches: depth to a pinned reach (mm). nose_radius: one radius (mm) for every depth, or depth to radius.
     Raises ValueError for a request that makes no sense; a depth that cannot be made is in the result's refused."""
@@ -139,17 +140,36 @@ def build(wing, depths, *, pairs=(), top_seam=None, starts=None, reaches=None, n
                     refuse(members.pop(), error)
             for d in members:
                 try:
-                    result.bodies[d] = _close(wing, *made[d], placed, fractions, turn_limit_deg, note)
+                    shallower = [result.bodies[e] for e in members if e < d and e in result.bodies
+                                 and frozenset((d, e)) in partners]
+                    close = lambda: _close(wing, *made[d], placed, fractions, turn_limit_deg, note)  # noqa: E731
+                    result.bodies[d], gaps = _nested(close, shallower, made[d][1], placed, d in reaches, note)
+                    result.pairs += gaps
                 except offset.OffsetRefusal as error:
                     refuse(d, error, placed=True)
-        for pair in sorted(sorted(p) for p in partners):
-            if all(d in result.bodies for d in pair):
-                result.pairs.append(_pair(*(result.bodies[d] for d in pair)))
+    result.pairs.sort(key=lambda pair: pair["depths_mm"])
     return result
 
 
+def _nested(close, shallower, depth, placed, pinned, note):
+    """A closed body and its gap to each shallower body of a pair. Where the drawn curves lose the clearance the plan
+    kept, the cap is shortened a little more, unless its reach is pinned: then the pair is only marked as failing."""
+    _, base, measures, _ = placed
+    for _ in range(SHORTEN_TRIES):
+        body = close()
+        gaps = [_pair(other, body) for other in shallower]
+        if pinned or all(gap["passes"] for gap in gaps):
+            return body, gaps
+        before = measures[depth.d]
+        reach = SHORTEN_BY * before["reach_mm"]
+        note(f"{depth.d:g} mm: gap {min(gap['least_gap_in_caps_mm'] for gap in gaps):.4f} mm, reach cut to {reach:.2f}")
+        measures[depth.d] = {**depth.judge(base, reach),
+                             "shortened_from_mm": before.get("shortened_from_mm", before["reach_mm"])}
+    raise offset.OffsetRefusal("The drawn cap does not keep the pair's clearance")
+
+
 def _request(wing, depths, pairs, starts, reaches, nose_radius, fractions):
-    number = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0  # noqa: E731
+    number = lambda v: isinstance(v, (int, float)) and v is not True and math.isfinite(v) and v > 0  # noqa: E731
     depths = list(depths)
     if not depths or not all(map(number, depths)) or len(set(depths)) != len(depths):
         raise ValueError("Give one or more different depths, each a number of mm above 0")
@@ -322,9 +342,8 @@ def _as_drawn(drawn, guides, names, fractions, up, rounded=False):
 def _carry_nose(item, anchors, last):
     """Put the last section's nose between the leading edge and the first guides of a section made of guide rows."""
     first = {"upper": last["anchors"]["upper"][-2], "lower": last["anchors"]["lower"][1]}
-    corner = lambda half: np.array([half["upper"][0], half["lower"][0], half["upper"][1]])  # noqa: E731
-    ends = corner({"upper": [last["upper"][-1], last["upper"][first["upper"]]], "lower": [last["lower"][first["lower"]]]})
-    to = corner({"upper": [item["upper"][-1], item["upper"][-2]], "lower": [item["lower"][1]]})
+    ends = np.array([last["upper"][-1], last["lower"][first["lower"]], last["upper"][first["upper"]]])
+    to = np.array([item["upper"][-1], item["lower"][1], item["upper"][-2]])
     nose = {"upper": last["upper"][first["upper"] + 1:-1], "lower": last["lower"][1:first["lower"]]}
     basis = np.linalg.pinv((ends[1:] - ends[0]).T)
     for side, points in nose.items():
@@ -418,7 +437,8 @@ def _measure(wing, d, sections, drawn, guides, model_sections, tip, below, turn_
         "wall_error_between_sections": _spread(between, labels[gap]),
         "wall_error_on_guides": _spread(on_guides, part), "tip_wall_error_mm": tip_wall,
         "wall_error_in_cap": {"min_mm": float(in_cap.min()), "max_mm": float(in_cap.max())},
-        "guide_turn_near_tip": {k: arrival[k] for k in ("worst_guide", "max_turn_deg")}, "guide_turn_limit_deg": turn_limit,
+        "guide_turn_near_tip": {k: arrival[k] for k in ("worst_guide", "max_turn_deg")},
+        "guide_turn_limit_deg": turn_limit,
         "guide_separation": separation, "least_step": {"curve": least_step, "mm": steps[least_step]},
         "tangent_pairs": pairs,
     }
