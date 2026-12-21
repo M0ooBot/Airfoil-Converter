@@ -327,28 +327,64 @@ def build_tip(name, wing_stations, law_source, settings, *, work_dir, supported=
     return _build_outer(name, wing_stations, law_source, settings, work_dir=work_dir, supported=supported)[0]
 
 
-def build_tip_offset(name, wing_stations, law_source, settings, inward_offset_mm, *, work_dir, supported=False,
-                     progress=None):
-    """The outer bundle exactly as build_tip writes it, and the bundle of its inner body offset inward by
-    inward_offset_mm (every curve and feature named "inner_...", plus offset-report.json).
-
-    Returns (outer files, inner files, refusal). A refused offset gives inner files None and the reason; the
-    outer bundle is unaffected. An outer bundle that cannot be built raises as build_tip does.
-    """
-    from .inner import build_inner
-    from .offset import OffsetRefusal
-
-    if (isinstance(inward_offset_mm, bool) or not isinstance(inward_offset_mm, (int, float))
-            or not isfinite(inward_offset_mm) or inward_offset_mm <= 0):
+def _depths_above_0(depths):
+    if not depths or any(isinstance(d, bool) or not isinstance(d, (int, float)) or not isfinite(d) or d <= 0
+                         for d in depths):
         raise ValueError("inward_offset_mm must be a finite distance above 0 mm")
+
+
+def build_tip_offset(name, wing_stations, law_source, settings, inward_offset_mm, *, work_dir, supported=False,
+                     progress=None, **options):
+    """The outer bundle exactly as build_tip writes it, and the bundle of its inner body offset inward by
+    inward_offset_mm and ended in its own round closing cap (every curve and feature named "inner_...", plus
+    offset-report.json). It is built beside the outer body, in the same part.
+
+    options are bodies.build's: top_seam, starts and reaches (by depth) and nose_radius. Returns (outer files, inner
+    files, refusal). A refused offset gives inner files None and the reason; the outer bundle is unaffected. An outer
+    bundle that cannot be built raises as build_tip does.
+    """
+    _depths_above_0([inward_offset_mm])
     files, context = _build_outer(name, wing_stations, law_source, settings, work_dir=work_dir, supported=supported)
     try:
-        inner = build_inner(context, files, inward_offset_mm, progress=progress)
-    except OffsetRefusal as refusal:
-        return files, None, str(refusal)
-    except Exception as error:   # anything else on the inner path leaves the outer bundle standing
+        inner, refusal = _inner_beside(context, files, float(inward_offset_mm), options, progress)
+    except Exception as error:   # whatever goes wrong on the inner path leaves the outer bundle standing
         return files, None, f"The inner bundle could not be built: {type(error).__name__}: {error}"
-    return files, inner, None
+    return files, inner, refusal
+
+
+def _inner_beside(context, outer_files, d, options, progress):
+    from . import bodies, inner_bundle, law_wing, row_skin
+
+    outer, _ = law_wing.outer_wing(context)
+    wing = row_skin.OuterWing(outer)
+    result = bodies.build(wing, [d], progress=progress, **options)
+    if d in result.refused:
+        return None, result.refused[d]
+    return inner_bundle.body_files(
+        wing, result.bodies[d], frame=context["frame"], source=context["provenance"],
+        stem=export.wing_base("inner_" + context["name"]), prefix="inner_",
+        outer={"outer_manifest_sha256": writer.sha256_hex(outer_files[MANIFEST]), "outer_name": context["name"]}), None
+
+
+def build_tip_offsets(name, wing_stations, law_source, settings, depths, *, work_dir, supported=False, progress=None,
+                      **options):
+    """The outer bundle exactly as build_tip writes it, and the set of its inner bodies at depths: a parent manifest and
+    a bundle per depth, each built alone in its own part (inner_bundle).
+
+    options are bodies.build's: pairs, top_seam, starts, reaches and nose_radius. Returns (outer files, set files,
+    refusal); a refused depth is in the set's manifest, and refusal is why there is no set at all."""
+    depths = list(depths)
+    _depths_above_0(depths)
+    files, context = _build_outer(name, wing_stations, law_source, settings, work_dir=work_dir, supported=supported)
+    from . import inner_bundle, law_wing, row_skin
+
+    try:
+        outer, data = law_wing.outer_wing(context)
+        source = {**context["provenance"], "outer_manifest_sha256": writer.sha256_hex(files[MANIFEST])}
+        return files, inner_bundle.build_set(row_skin.OuterWing(outer), data, depths, frame=context["frame"],
+                                             source=source, progress=progress, **options), None
+    except Exception as error:
+        return files, None, f"The inner bodies could not be built: {type(error).__name__}: {error}"
 
 
 def _build_outer(name, wing_stations, law_source, settings, *, work_dir, supported=False):
@@ -423,6 +459,6 @@ def _build_outer(name, wing_stations, law_source, settings, *, work_dir, support
     context = {
         "name": stem, "law": law, "settings": settings, "schedule": schedule, "build": build,
         "wing_count": len(wing_records), "wing_s": wing_s, "frame": frame, "provenance": provenance,
-        "input_sha256": report["input_sha256"], "specs": specs, "pairs": pairs,
+        "input_sha256": report["input_sha256"], "attachment_s_mm": wing_stations.get("attachment_s_mm"),
     }
     return files, context

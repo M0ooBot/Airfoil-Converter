@@ -66,6 +66,7 @@ class Result:
     bodies: dict                   # depth to ClosedBody
     refused: dict                  # depth to why there is none
     pairs: list                    # what was measured between the two bodies of each pair
+    deepest: dict = field(default_factory=dict)     # refused depth to the deepest that works, or None
 
 
 @contextlib.contextmanager
@@ -116,7 +117,7 @@ def build(wing, depths, *, pairs=(), top_seam=None, starts=None, reaches=None, n
         if placed:
             also = "Depth is not the cause: at this depth there is room for a closing cap"
         else:
-            deepest = deepest_offset(wing, seam, pins.get(d), reaches.get(d), radii[d], below=d)
+            deepest = result.deepest[d] = deepest_offset(wing, seam, pins.get(d), reaches.get(d), radii[d], below=d)
             also = f"The deepest offset that works is {deepest:.2f} mm" if deepest else \
                 "No shallower offset leaves room for a closing cap there either"
         result.refused[d] = f"{d:g} mm: {why}. {also}"
@@ -293,7 +294,8 @@ def _close(wing, body, depth, placed, fractions, turn_limit, note):
     levels = [level, *reached]
     leaves = max(cap.leaves(s) for s in levels if s > 1e-3)
     named = {names[key][0]: value for key, value in guides.items()}
-    model_sections = _as_drawn(drawn, guides, names, fractions, cap.up, any("rounded" in s for s in sections))
+    round_nose = any("rounded" in s for s in sections) or drawn[-1]["cut"]["how"] == "offset nose"
+    model_sections = _as_drawn(drawn, guides, names, fractions, cap.up, round_nose)
     report, failures = _measure(wing, d, sections, drawn, named, model_sections, tip, below, turn_limit, readings, cap)
     if leaves > closing.CONTAIN_MM:
         failures.append(f"the cap stands {leaves:.4f} mm out of the true section")
@@ -353,12 +355,12 @@ def _guide_rows(cap, drawn, names, ratio, tip):
     return rows, reached
 
 
-def _as_drawn(drawn, guides, names, fractions, up, rounded=False):
+def _as_drawn(drawn, guides, names, fractions, up, round_nose=False):
     """The body as its curves give it, for inner.InnerModel: every section, then on toward the tip the guides' rows at
     each height, taken as a section. It ends where the first guide runs out of rows, just below the tip.
 
-    A rounded nose lies between the leading-edge guide and the first on each skin, where no row shows it: there the last
-    section's own nose is carried on, stretched to those three guides."""
+    A round nose, the airfoil's own or a rounded one, lies between the leading-edge guide and the first on each skin, where
+    no row shows it: there the last section's own nose is carried on, stretched to those three guides."""
     sides = {"upper": ["te", *(("upper", f) for f in sorted(fractions, reverse=True)), "le"],
              "lower": ["le", *(("lower", f) for f in sorted(fractions)), "te"]}
     out = list(drawn)
@@ -367,7 +369,7 @@ def _as_drawn(drawn, guides, names, fractions, up, rounded=False):
         if np.ptp(np.vstack([item["upper"], item["lower"]]) @ up) > 1e-3:
             break                                  # a guide skipped a row: past here the rows are not one height
         anchors = {side: list(range(len(keys))) for side, keys in sides.items()}
-        if rounded:
+        if round_nose:
             _carry_nose(item, anchors, drawn[-1])
         out.append({**item, "anchors": anchors})
     return out

@@ -1,25 +1,16 @@
-"""Inward offset of a round-capped wing: the inner body's sections, tip point and wall readings.
+"""The true inward offset of a wing's outer skin in one plane, and the distance from any point to that skin.
 
-Every cross-section of the outer tip bundle, wing and cap alike, is treated as a rib and offset by the true 3D
-distance d to the outer skin, as the Wing tab offsets a wing (designer, 2026-12-07). Nothing here touches SolidWorks.
+The skin (WingPatch, on a RowSurface) is a surface through every point of the wing's sections. Every point index of the
+sections is joined along the span by a natural cubic spline through that index's points, parametrised by chord length:
+at a guide fraction this is the guide curve SolidWorks draws. Between sections the skin at a common spanwise parameter
+sigma (station number, each row's chord length mapped linearly within a station gap) is the natural cubic through the
+rows' points there, by chord length: at a station it is the section curve SolidWorks draws through its rows. A blunt
+trailing-edge strip is the straight line between the two corners, along the span.
 
-The outer skin model
---------------------
-- **Wing** (the bundle's wing stations): the surface SolidWorks draws through sections and guides, taken as
-  *dense guides*. Every point index of the written sections (build_law places every section on the same chord
-  stations, so index i is the same chord station on every section) is joined along the span by a natural cubic
-  spline through that index's points on every section, wing and cap, parametrised by chord length: at a guide
-  fraction this is the guide curve SolidWorks draws. Between sections the skin at a common spanwise parameter
-  sigma (station number, each row's chord length mapped linearly within a station gap) is the natural cubic through
-  the rows' points there, by chord length: at a station it is the section curve SolidWorks draws through its rows.
-- **Cap** (the bundle's cap stations): the outer cap law itself (MorphLaw.evaluate, analytic), as the spec asks.
-- **Blunt trailing-edge strip**: the straight line between the two corners, along the span.
-
-The inner section in a station plane is the set of points in that plane at distance d from the skin: every skin
-point is moved d along its inward normal, the spanwise position of its foot is solved so the moved point lies in the
-plane, and the upper and lower offset curves are trimmed where they cross (a sharp inner trailing edge, a creased
-nose). The inner tip point is the outermost point of the inner body along the cap span: the plane in which the upper
-and lower offsets of the cap last meet.
+The inner section in a plane is the set of points in that plane at distance d from the skin: every skin point is moved d
+along its inward normal, the spanwise position of its foot is solved so the moved point lies in the plane, and the upper
+and lower offset curves are trimmed where they cross (a sharp inner trailing edge, a creased nose). row_skin puts these
+sections together into a body and closing ends it in a cap. Nothing here touches SolidWorks.
 """
 
 from __future__ import annotations
@@ -28,11 +19,6 @@ import math
 
 import numpy as np
 
-from .guides import to_direction, to_part
-
-# SolidWorks built a blunt cap only with a strip of at least this fraction of the attachment chord (Wing Builder
-# flared wing, "Why 0.6 mm"): a blunt inner body whose strip at the cap attachment is narrower is refused.
-STRIP_MIN_FRACTION = 0.006
 # An offset point is used only if, moved d along the normal of its foot, it lands within this of its plane (the
 # foot's spanwise solve converged, not stopped at the end of the skin).
 PLANE_MISS_LIMIT_MM = 1e-6
@@ -192,7 +178,7 @@ class OffsetRefusal(ValueError):
     """The inner body cannot be made as asked; the message says why."""
 
 
-# ---------------------------------------------------------------- the outer skin's two patches
+# ---------------------------------------------------------------- the outer skin
 class WingPatch:
     """The outer wing's dense-guide model with its inward normal."""
 
@@ -234,81 +220,6 @@ class WingPatch:
         n = _unit(n)
         inward = np.sign(((P[:, 2] - X) * n).sum(1))[:, None]
         return {"X": X, "N": inward * n}
-
-
-class CapPatch:
-    """The outer cap law in part coordinates with its inward normal, one sign per skin."""
-
-    def __init__(self, law):
-        self.law = _quick(law)
-        law = self.law
-        self.matrix = np.asarray(law.source.frame["matrix"], float)
-        self.span = to_direction(law, law.span)
-        self.chord = to_direction(law, law.chord)
-        self.up = to_direction(law, law.up)
-        self.nose = to_part(law, law.nose)
-        self.reach = float(law.reach)
-        self.skins = (law.upper, law.lower)
-        self.sign = {}
-        for side, skin in enumerate(self.skins):
-            e = self.evaluate(side, [0.5], [0.0])
-            other = self.evaluate(1 - side, [0.5], [0.0])["X"]
-            n = np.cross(e["Xu"], e["Xs"])
-            self.sign[side] = 1.0 if float(((other - e["X"]) * n).sum()) > 0 else -1.0
-
-    def evaluate(self, side, u, s):
-        u, s = np.broadcast_arrays(np.atleast_1d(np.asarray(u, float)), np.atleast_1d(np.asarray(s, float)))
-        e = self.law.evaluate(self.skins[side], np.clip(u, 0.0, 1.0), np.clip(s, 0.0, self.reach))
-        rot = self.matrix.T
-        return {"X": to_part(self.law, e["P"]), "Xu": e["Pu"] @ rot, "Xs": e["Ps"] @ rot,
-                "Xuu": e["Puu"] @ rot, "Xus": e["Pus"] @ rot, "Xss": e["Pss"] @ rot}
-
-    def frame(self, side, u, s):
-        e = self.evaluate(side, u, s)
-        n = np.cross(e["Xu"], e["Xs"])
-        e["N"] = self.sign[side] * _unit(n)
-        return e
-
-    def strip_frame(self, lam, s):
-        """The blunt strip between the two skins' trailing-edge corners (u = 1), upper (lam 0) to lower (lam 1)."""
-        lam = np.atleast_1d(np.asarray(lam, float))
-        a = self.evaluate(0, np.ones_like(lam), s)
-        b = self.evaluate(1, np.ones_like(lam), s)
-        l = lam[:, None]
-        X = (1 - l) * a["X"] + l * b["X"]
-        n = _unit(np.cross(b["X"] - a["X"], (1 - l) * a["Xs"] + l * b["Xs"]))
-        inward = -np.sign(n @ self.chord)[:, None]          # the strip faces aft; inside is forward of it
-        return {"X": X, "N": inward * n}
-
-
-def _quick(law):
-    """A copy of the law whose span-to-parameter inversion reuses its sliced grids.
-
-    MorphLaw._side_parameter slices its 400001-point inversion grid on every call; the copy runs the same
-    arithmetic on slices made once, so it returns the same numbers, several times faster per call.
-    """
-    import copy
-
-    quick = copy.copy(law)
-    le_s, le_u = law._spu[law._le_side], law._uu[law._le_side]
-    te_s, te_u = law._spu[law._te_side][::-1], law._uu[law._te_side][::-1]
-
-    def side_parameter(s, side):
-        if side == 0:
-            u = np.interp(s, le_s, le_u)
-            lo, hi = 0.0, quick.tip_parameter
-        else:
-            u = np.interp(s, te_s, te_u)
-            lo, hi = quick.tip_parameter, 1.0
-        for _ in range(4):
-            d = np.polyval(quick._dsp, u)
-            ok = np.abs(d) > 1e-9
-            u = np.where(ok, u - (np.polyval(quick._span_poly, u) - s) / np.where(ok, d, 1), u)
-            u = np.clip(u, lo, hi)
-        return u
-
-    quick._side_parameter = side_parameter
-    return quick
 
 
 # ---------------------------------------------------------------- one plane's inner offset
@@ -377,25 +288,17 @@ class Branch:
     def at(self, q):
         q = np.atleast_1d(np.asarray(q, float))
         plane, d, patch, side = self.plane, self.d, self.patch, self.side
+        lo, hi = -0.5, patch.surface.K - 1.0 - 1e-9
         if side == 2:
             t = q
-            wing = isinstance(patch, WingPatch)
-            lo, hi = (-0.5, patch.surface.K - 1.0 - 1e-9) if wing else (0.0, patch.reach * (1 - 1e-9))
 
             def frame(s, pick=slice(None)):
                 return patch.strip_frame(q[pick], s)
-        elif isinstance(patch, WingPatch):
+        else:
             t = patch.branch_t(side, q)
-            lo, hi = -0.5, patch.surface.K - 1.0 - 1e-9
 
             def frame(s, pick=slice(None)):
                 return patch.frame(t[pick], s)
-        else:
-            t = q
-            lo, hi = 0.0, patch.reach * (1 - 1e-9)
-
-            def frame(s, pick=slice(None)):
-                return patch.frame(side, q[pick], s)
 
         def g(s, pick=slice(None)):
             e = frame(s, pick)
@@ -404,7 +307,7 @@ class Branch:
         s0 = np.full(len(q), self.start)
         s, miss = _secant(g, s0, s0 + (1e-3 if self.start < hi - 1e-3 else -1e-3), lo, hi)
         lost = np.flatnonzero(miss > PLANE_MISS_LIMIT_MM)
-        if len(lost) and isinstance(patch, WingPatch):
+        if len(lost):
             s[lost], miss[lost] = _bracketed(lambda x: g(x, lost), s[lost], miss[lost], self.start, lo, hi)
         e = frame(s)
         point = e["X"] + d * e["N"]
@@ -514,63 +417,17 @@ def _station_foot(evaluate, p, a, b, bounds):
 
 
 class OuterSkin:
-    """The whole outer skin: the wing model up to the seam, the cap law past it, and any blunt strip."""
+    """The distance to a wing's whole outer skin, blunt strip included. row_skin.RowSkin makes one: wing (a WingPatch),
+    the cloud of samples that seeds the searches with its labels (patch, row, sigma) and tree, the ends of the span
+    (root_sigma, seam_sigma), and cap.chord, which way is aft."""
 
-    WING_UPPER, CAP_UPPER, CAP_LOWER, WING_STRIP, CAP_STRIP, WING_LOWER = range(6)
+    WING_UPPER, WING_STRIP, WING_LOWER = 0, 3, 5
     ROW_SPACING = 2.0           # rows between two samples that each seed a search (distance)
-
-    def __init__(self, wing, seam_sigma, cap, blunt, root_sigma=-0.5):
-        self.wing, self.cap, self.blunt = wing, cap, bool(blunt)
-        self.seam_sigma, self.root_sigma = float(seam_sigma), float(root_sigma)
-        surface = wing.surface
-        M = surface.M
-        clouds, labels = [], []
-        # wing: sigma about every 0.5 mm of span, every row
-        sigmas = []
-        for k in range(int(round(self.seam_sigma))):
-            gap = float(np.linalg.norm(surface.points[k + 1, wing.nose_at] - surface.points[k, wing.nose_at]))
-            n = max(2, int(math.ceil(gap / 0.5)))
-            sigmas.append(k + np.arange(n) / n)
-        sigmas = np.r_[np.concatenate(sigmas), self.seam_sigma]
-        rows = np.arange(M, dtype=float)
-        for s in sigmas:
-            clouds.append(surface.sample(s, rows))
-            labels.append(np.column_stack([np.where(rows <= wing.nose_at, self.WING_UPPER, self.WING_LOWER),
-                                           rows, np.full(M, s)]))
-        # cap: both skins, u by 1 / 600, s by about 0.05 mm
-        u = np.linspace(0.0, 1.0, 601)
-        ss = np.linspace(0.0, cap.reach * (1 - 1e-6), max(50, int(math.ceil(cap.reach / 0.05))))
-        U, S = np.meshgrid(u, ss)
-        for side in (0, 1):
-            clouds.append(cap.evaluate(side, U.ravel(), S.ravel())["X"])
-            labels.append(np.column_stack([np.full(U.size, self.CAP_UPPER + side), U.ravel(), S.ravel()]))
-        if self.blunt:
-            lam = np.linspace(0.0, 1.0, 9)
-            corners = surface.rows_at(sigmas, which=[0, M - 1])[0]
-            cu = cap.evaluate(0, np.ones_like(ss), ss)["X"]
-            cl = cap.evaluate(1, np.ones_like(ss), ss)["X"]
-            for l in lam:
-                clouds.append((1 - l) * corners[:, 0] + l * corners[:, 1])
-                labels.append(np.column_stack([np.full(len(sigmas), self.WING_STRIP), np.full(len(sigmas), l),
-                                               sigmas]))
-                clouds.append((1 - l) * cu + l * cl)
-                labels.append(np.column_stack([np.full(len(ss), self.CAP_STRIP), np.full(len(ss), l), ss]))
-        from scipy.spatial import cKDTree
-
-        self.cloud = np.vstack(clouds)
-        self.labels = np.vstack(labels)
-        self.tree = cKDTree(self.cloud)
 
     # each patch as (a, b) -> X, Xa, Xb, Xaa, Xab, Xbb
     def _wing_eval(self, t, sigma):
         e = self.wing.surface.evaluate(t, sigma)
         return e["X"], e["Xt"], e["Xs"], e["Xtt"], e["Xts"], e["Xss"]
-
-    def _cap_eval(self, side):
-        def evaluate(u, s):
-            e = self.cap.evaluate(side, u, s)
-            return e["X"], e["Xu"], e["Xs"], e["Xuu"], e["Xus"], e["Xss"]
-        return evaluate
 
     def _wing_strip(self, lam, sigma):
         surface = self.wing.surface
@@ -579,14 +436,6 @@ class OuterSkin:
         X = (1 - l) * P[:, 0] + l * P[:, 1]
         return (X, P[:, 1] - P[:, 0], (1 - l) * Ps[:, 0] + l * Ps[:, 1], np.zeros_like(X), Ps[:, 1] - Ps[:, 0],
                 (1 - l) * Pss[:, 0] + l * Pss[:, 1])
-
-    def _cap_strip(self, lam, s):
-        a = self.cap.evaluate(0, np.ones_like(s), s)
-        b = self.cap.evaluate(1, np.ones_like(s), s)
-        l = lam[:, None]
-        X = (1 - l) * a["X"] + l * b["X"]
-        return (X, b["X"] - a["X"], (1 - l) * a["Xs"] + l * b["Xs"], np.zeros_like(X), b["Xs"] - a["Xs"],
-                (1 - l) * a["Xss"] + l * b["Xss"])
 
     def distance(self, points, chunk=8192, neighbours=24, seeds=4):
         """Each point's distance to the skin, signed positive inside, with the patch and foot of the nearest.
@@ -600,22 +449,16 @@ class OuterSkin:
         patch = np.full(len(points), -1)
         foot = np.zeros_like(points)
         params = np.zeros((len(points), 2))
-        reach = self.cap.reach * (1 - 1e-9)
         wing_bounds = ((0.0, M - 1.0), (self.root_sigma, self.seam_sigma))
         specs = {
             self.WING_UPPER: (self._wing_eval, wing_bounds),
             self.WING_LOWER: (self._wing_eval, wing_bounds),
-            self.CAP_UPPER: (self._cap_eval(0), ((0.0, 1.0), (0.0, reach))),
-            self.CAP_LOWER: (self._cap_eval(1), ((0.0, 1.0), (0.0, reach))),
             self.WING_STRIP: (self._wing_strip, ((0.0, 1.0), (self.root_sigma, self.seam_sigma))),
-            self.CAP_STRIP: (self._cap_strip, ((0.0, 1.0), (0.0, reach))),
         }
         labels = self.labels[near]                               # (N, k, 3)
-        # Seeds: the nearest sample, then each nearer sample of another patch or more than two rows (or 1 / 200
-        # of u) from every seed taken; the distance can have more than one local minimum round a nose whose
-        # radius is about d.
-        spacing = np.where(np.isin(labels[..., 0], (self.WING_UPPER, self.WING_LOWER)), self.ROW_SPACING,
-                           np.where(np.isin(labels[..., 0], (self.CAP_UPPER, self.CAP_LOWER)), 0.005, 0.25))
+        # Seeds: the nearest sample, then each nearer sample of another patch or more than two rows from every seed
+        # taken; the distance can have more than one local minimum round a nose whose radius is about d.
+        spacing = np.where(np.isin(labels[..., 0], (self.WING_UPPER, self.WING_LOWER)), self.ROW_SPACING, 0.25)
         chosen = np.zeros(labels.shape[:2], bool)
         chosen[:, 0] = True
         for rank in range(1, labels.shape[1]):
@@ -627,30 +470,23 @@ class OuterSkin:
             # a seed much further than the nearest sample cannot hold the nearest point
             chosen[:, rank] = far & (chosen[:, :rank].sum(1) < seeds) & (gaps[:, rank] <= gaps[:, 0] + 0.05)
         for kind, (evaluate, bounds) in specs.items():
-            foot_of = _station_foot if kind in (self.WING_UPPER, self.WING_LOWER, self.WING_STRIP) else _newton_foot
             rows, ranks = np.nonzero(chosen & (labels[..., 0] == kind))
             for lo in range(0, len(rows), chunk):
                 r, k = rows[lo:lo + chunk], ranks[lo:lo + chunk]
-                a, b, dist, X = foot_of(evaluate, points[r], labels[r, k, 1], labels[r, k, 2], bounds)
+                a, b, dist, X = _station_foot(evaluate, points[r], labels[r, k, 1], labels[r, k, 2], bounds)
                 for n in range(len(r)):   # a point may have several seeds in one batch
                     if dist[n] < best[r[n]]:
                         best[r[n]], patch[r[n]], foot[r[n]] = dist[n], kind, X[n]
                         params[r[n]] = a[n], b[n]
         sign = np.ones(len(points))
-        for kind in (self.WING_UPPER, self.WING_LOWER, self.CAP_UPPER, self.CAP_LOWER):
-            sel = patch == kind
-            if not sel.any():
-                continue
-            if kind in (self.WING_UPPER, self.WING_LOWER):
-                e = self.wing.frame(params[sel, 0], params[sel, 1])
-            else:
-                e = self.cap.frame(kind - self.CAP_UPPER, params[sel, 0], params[sel, 1])
-            sign[sel] = np.where(((points[sel] - foot[sel]) * e["N"]).sum(1) >= 0, 1.0, -1.0)
-        for kind in (self.WING_STRIP, self.CAP_STRIP):
-            sel = patch == kind
-            if sel.any():
-                # inside a strip means forward of it
-                sign[sel] = np.where(((points[sel] - foot[sel]) @ self.cap.chord) <= 0, 1.0, -1.0)
+        sel = (patch == self.WING_UPPER) | (patch == self.WING_LOWER)
+        if sel.any():
+            normal = self.wing.frame(params[sel, 0], params[sel, 1])["N"]
+            sign[sel] = np.where(((points[sel] - foot[sel]) * normal).sum(1) >= 0, 1.0, -1.0)
+        sel = patch == self.WING_STRIP
+        if sel.any():
+            # inside a strip means forward of it
+            sign[sel] = np.where(((points[sel] - foot[sel]) @ self.cap.chord) <= 0, 1.0, -1.0)
         return {"distance": sign * best, "patch": patch, "params": params, "foot": foot}
 
 
@@ -742,19 +578,15 @@ def _corner(loop, k, reach=0.02):
 
 
 def _base_samples(patch):
-    """Every outer row (wing) or 481 profile parameters (cap)."""
-    if isinstance(patch, WingPatch):
-        q = np.arange(patch.nose_at + 1) / patch.nose_at
-    else:
-        q = np.linspace(0.0, 1.0, 481)
+    """Every outer row."""
+    q = np.arange(patch.nose_at + 1) / patch.nose_at
     return q, q
 
 
-# An offset point counts as clear of the rest of the skin down to this much under d, measured on the model it was
-# offset from; measured across the seam on the other model (the wing model and the cap law it hands over to differ
-# by a few 1e-4 mm round the seam), down to CROSS_MODEL_TOLERANCE_MM under.
+# An offset point counts as clear of the rest of the skin down to this much under d, and as nearly clear, within a hair
+# of it, down to NEARLY_CLEAR_MM under.
 VALID_TOLERANCE_MM = 1e-7
-CROSS_MODEL_TOLERANCE_MM = 5e-4
+NEARLY_CLEAR_MM = 5e-4
 # Samples between two points of an offset where it may fold back unseen (inner_section's refold). 9 were enough for
 # every fold found on real airfoils, 5 were not; a second round was never needed.
 FOLD_SAMPLES = 17
@@ -791,14 +623,10 @@ def inner_section(patch, plane, d, start, skin, samples=None, valid_tolerance=VA
         chain.miss = np.concatenate([e["miss"][::-1] if r else e["miss"] for _, e, r in parts])
         return xy, pts, where
 
-    own = (OuterSkin.WING_UPPER, OuterSkin.WING_LOWER, OuterSkin.WING_STRIP) if isinstance(patch, WingPatch) \
-        else (OuterSkin.CAP_UPPER, OuterSkin.CAP_LOWER, OuterSkin.CAP_STRIP)
-
     def clear(points):
         """Which points are clear of the rest of the skin, and which are within a hair of it."""
-        measured = skin.distance(points)
-        tolerance = np.where(np.isin(measured["patch"], own), valid_tolerance, CROSS_MODEL_TOLERANCE_MM)
-        return measured["distance"] >= d - tolerance, measured["distance"] >= d - CROSS_MODEL_TOLERANCE_MM
+        wall = skin.distance(points)["distance"]
+        return wall >= d - valid_tolerance, wall >= d - NEARLY_CLEAR_MM
 
     def crossings_of(xy, where):
         closed = np.vstack([xy, xy[:1]])
@@ -981,230 +809,3 @@ def inner_section(patch, plane, d, start, skin, samples=None, valid_tolerance=VA
         "plane_miss_mm": misses,
         "foot_span": (float(min(e["s"].min() for e in ev)), float(max(e["s"].max() for e in ev))),
     }
-
-
-# ---------------------------------------------------------------- the whole inner body
-# The tip plane is found to this span tolerance.
-TIP_TOLERANCE_MM = 1e-7
-
-
-def section_chord(outline):
-    loop = np.asarray(outline, float)
-    tail = loop[0]
-    return float(np.linalg.norm(loop - tail, axis=1).max())
-
-
-def cap_plane(cap, s):
-    return Plane(cap.nose + s * cap.span, cap.chord, cap.up)
-
-
-def _lens(cap, skin, d, s, window, samples=201):
-    """Where the upper offset rises above the lower one in the cap plane at s, inside the q window, and clear of
-    the rest of the skin: those offset points (3D) and the q range they span, or None."""
-    plane = cap_plane(cap, s)
-    q = np.linspace(window[0], window[1], samples)
-    upper, lower = (Branch(cap, side, plane, d, s).at(q) for side in (0, 1))
-    found = []
-    for mine, other in ((upper, lower), (lower, upper)):
-        order = np.argsort(other["xy"][:, 0])
-        ox, oy = other["xy"][order, 0], other["xy"][order, 1]
-        x, y = mine["xy"][:, 0], mine["xy"][:, 1]
-        inside = (x >= ox[0]) & (x <= ox[-1])
-        level = np.interp(x, ox, oy)
-        above = inside & ((y > level) if mine is upper else (y < level)) & (mine["miss"] <= PLANE_MISS_LIMIT_MM)
-        found.append(np.flatnonzero(above))
-    picks = np.unique(np.concatenate(found))
-    if not len(picks):
-        return None
-    points = np.vstack([upper["point"][found[0]], lower["point"][found[1]]])
-    qs = np.r_[q[found[0]], q[found[1]]]
-    measured = skin.distance(points)["distance"]
-    clear = measured >= d - VALID_TOLERANCE_MM
-    if not clear.any():
-        return None
-    return {"points": points[clear], "q": (float(qs[clear].min()), float(qs[clear].max())),
-            "spacing": float(q[1] - q[0])}
-
-
-def find_tip(cap, skin, d, s_in, s_out, tolerance=TIP_TOLERANCE_MM):
-    """The outermost plane (along the cap span) that still holds an inner section, and the point it closes on.
-
-    s_in holds a section and s_out none. Bisection between, on where the upper offset rises above the lower one
-    clear of the rest of the skin, sampled ever more finely round the shrinking section; the tip point is the
-    middle of what is left of it at the tolerance, and its distance to the skin is measured.
-    """
-    window = (0.0, 1.0)
-    last = _lens(cap, skin, d, s_in, window, samples=961)
-    if last is None:
-        raise OffsetRefusal(f"No inner section at s = {s_in:.6g} mm to start the tip search from")
-    lo, hi = s_in, s_out
-    while hi - lo > tolerance:
-        mid = 0.5 * (lo + hi)
-        pad = 4 * last["spacing"]
-        window = (max(last["q"][0] - pad, 0.0), min(last["q"][1] + pad, 1.0))
-        found = _lens(cap, skin, d, mid, window)
-        if found is None:
-            hi = mid
-        else:
-            lo, last = mid, found
-    points = last["points"]
-    tip = 0.5 * (points.min(axis=0) + points.max(axis=0))
-    plane = cap_plane(cap, lo)
-    tip = plane.to_3d(plane.to_2d(tip))
-    measured = skin.distance(tip[None])
-    return {
-        "s_mm": lo,
-        "bracket_mm": [lo, hi],
-        "xyz_mm": tip,
-        "last_section_extent_mm": float(np.linalg.norm(points.max(axis=0) - points.min(axis=0))),
-        "distance_to_outer_mm": float(measured["distance"][0]),
-        "nearest_outer_patch": int(measured["patch"][0]),
-    }
-
-
-def te_sharp_offset(outline_2d, strip):
-    """An in-plane estimate of the smallest offset that closes a blunt trailing edge of thickness strip.
-
-    With the skins leaving the two corners at angles a and b off the chord, their offset lines meet each other on
-    the strip's offset line when d (sec a - tan a + sec b - tan b) = strip. Used only to pick the sections that
-    sharp_offset then solves in 3D.
-    """
-    loop = np.asarray(outline_2d, float)
-    up = loop[1] - loop[0]
-    low = loop[-2] - loop[-1]
-    a = abs(math.atan2(up[1], -up[0]))
-    b = abs(math.atan2(low[1], -low[0]))
-    denom = (1 / math.cos(a) - math.tan(a)) + (1 / math.cos(b) - math.tan(b))
-    return strip / denom
-
-
-def te_is_sharp(patch, plane, d, start, skin):
-    """Whether the inner trailing edge in this plane comes to a point at offset d: the upper and lower offsets
-    cross aft of mid chord at a point no part of the skin, the strip included, comes nearer than d to."""
-    q = np.linspace(0.5, 1.0, 101)
-    upper, lower = Branch(patch, 0, plane, d, start), Branch(patch, 1, plane, d, start)
-    eu, el = upper.at(q), lower.at(q)
-    hits = _segment_crossings(eu["xy"], el["xy"])
-    if not hits:
-        return False
-    i, j, a, b = max(hits, key=lambda h: h[0] + h[2])
-    found, _, _ = _refine_crossing(upper, lower, (q[max(i - 1, 0)], q[min(i + 2, 100)]),
-                                   (q[max(j - 1, 0)], q[min(j + 2, 100)]))
-    qa = found[0] if found else q[i] + a * (q[i + 1] - q[i])
-    point = upper.at([qa])["point"]
-    return bool(skin.distance(point)["distance"][0] >= d - CROSS_MODEL_TOLERANCE_MM)
-
-
-def sharp_offset(patch, plane, start, skin, d_blunt, tolerance=1e-5):
-    """The smallest offset that gives a sharp inner trailing edge in this plane, by bisection on the 3D offset."""
-    lo, hi = d_blunt, max(2 * d_blunt, 0.05)
-    while not te_is_sharp(patch, plane, hi, start, skin):
-        lo, hi = hi, 2 * hi
-        if hi > 50:
-            raise OffsetRefusal("No offset closes the inner trailing edge to a point")
-    while hi - lo > tolerance:
-        mid = 0.5 * (lo + hi)
-        if te_is_sharp(patch, plane, mid, start, skin):
-            hi = mid
-        else:
-            lo = mid
-    return hi
-
-
-# The outer cap stops its sections where its blunt strip narrows to this (layout.cap_profile_s); a blunt inner
-# body stops its sections there too.
-STRIP_END_MM = 0.011
-
-
-def outer_model(law, outer_build, wing_count):
-    placed = outer_build.sections
-    points = np.array([section.points for section in placed])
-    wing = WingPatch(points, (points.shape[1] - 1) // 2)
-    cap = CapPatch(law)
-    skin = OuterSkin(wing, wing_count - 1, cap, not law.sharp_trailing_edge)
-    return wing, cap, skin
-
-
-def section_in(plane, kind, start, d, model):
-    wing, cap, skin = model
-    return inner_section(wing if kind == "wing" else cap, plane, d, start, skin)
-
-
-def inner_geometry(law, schedule, outer_build, wing_count, d, progress=None, model=None):
-    """Every section of the outer bundle offset inward by d, and the inner tip point.
-
-    Returns sections (each with its kind, outer station number, plane, outline, corners and strip), dropped
-    (outer stations with no inner section, or a strip too narrow to write), the tip and the skin model. Raises
-    OffsetRefusal when the wing has no inner section somewhere, or when the inner trailing edge stays blunt with
-    a strip under STRIP_MIN_FRACTION of the inner attachment chord (naming the smallest offset, solved in 3D,
-    that closes it), or when sharp and blunt inner trailing edges mix.
-    """
-    if not (isinstance(d, (int, float)) and math.isfinite(d) and d > 0):
-        raise OffsetRefusal("The inward offset must be a finite distance above 0 mm")
-    placed = outer_build.sections
-    wing, cap, skin = model = model or outer_model(law, outer_build, wing_count)
-    cap_s = list(schedule["cap_s_mm"])
-    sections, dropped = [], []
-    note = progress or (lambda message: None)
-    for k, outer in enumerate(placed):
-        plane = Plane(outer.origin, outer.u, outer.v)
-        kind = "wing" if k < wing_count else "cap"
-        s = None if kind == "wing" else float(cap_s[k - wing_count])
-        result = section_in(plane, kind, float(k) if kind == "wing" else s, d, model)
-        note(f"section {k + 1}/{len(placed)}")
-        if result is None:
-            if kind == "wing":
-                raise OffsetRefusal(f"The wing has no inner section at station {k + 1} with an offset of {d:g} mm")
-            dropped.append({"station": k + 1, "kind": kind, "cap_s_mm": s, "reason": "thinner than 2 d"})
-            continue
-        sections.append({"kind": kind, "station": k + 1, "cap_s_mm": s, "plane": plane,
-                         "start": float(k) if kind == "wing" else s, **result})
-    blunt = [section["blunt"] for section in sections]
-    if any(blunt):
-        seam = [section for section in sections if section["kind"] == "wing"][-1]
-        chord = float(np.linalg.norm(seam["points"][0] - seam["points"][np.argmin(seam["outline"][:, 0])]))
-        if not seam["blunt"] or seam["strip_mm"] < STRIP_MIN_FRACTION * chord:
-            # solve the 3D offset that closes the trailing edge on the sections that look hardest to close
-            estimates = []
-            for section in sections:
-                if section["blunt"]:
-                    outline = section["plane"].to_2d(np.asarray(placed[section["station"] - 1].points))
-                    estimates.append((te_sharp_offset(outline, float(np.linalg.norm(outline[0] - outline[-1]))),
-                                      section))
-            estimates.sort(key=lambda e: -e[0])
-            solved = [(sharp_offset(wing if s["kind"] == "wing" else cap, s["plane"], s["start"], skin, d), s)
-                      for _, s in estimates[:3]]
-            need, worst = max(solved, key=lambda x: x[0])
-            strip = seam["strip_mm"] if seam["blunt"] else 0.0
-            raise OffsetRefusal(
-                f"The inner trailing edge stays blunt with an offset of {d:g} mm: at the cap attachment its strip "
-                f"is {strip:.4f} mm, {100 * strip / chord:.3f} % of the inner attachment chord {chord:.2f} mm "
-                f"(SolidWorks has built a blunt cap only from {100 * STRIP_MIN_FRACTION:g} %). The smallest "
-                f"offset that closes it to a point is {need:.4f} mm (solved in 3D at outer station "
-                f"{worst['station']}).")
-        # a blunt inner body: wing and cap sections blunt until the strip narrows to STRIP_END_MM, as the outer
-        keep = []
-        for section in sections:
-            narrow = not section["blunt"] or section["strip_mm"] < STRIP_END_MM
-            if narrow and section["kind"] == "wing":
-                raise OffsetRefusal(f"The inner trailing edge closes at wing station {section['station']} but "
-                                    "stays blunt elsewhere; sharp and blunt inner sections cannot be lofted together")
-            if narrow or (keep and keep[-1] is None):
-                dropped.append({"station": section["station"], "kind": section["kind"],
-                                "cap_s_mm": section["cap_s_mm"],
-                                "reason": f"inner strip under {STRIP_END_MM} mm, as the outer cap stops its sections"})
-                keep.append(None)
-            else:
-                keep.append(section)
-        sections = [section for section in keep if section is not None]
-    if not any(section["kind"] == "cap" for section in sections):
-        raise OffsetRefusal("No cap section keeps an inner section; the inner body would end at the seam")
-    last = sections[-1]
-    s_in = last["cap_s_mm"]
-    beyond = [entry["cap_s_mm"] for entry in dropped
-              if entry["reason"] == "thinner than 2 d" and entry["cap_s_mm"] > s_in]
-    s_out = min(beyond) if beyond else cap.reach * (1 - 1e-9)
-    tip = find_tip(cap, skin, d, s_in, s_out)
-    note("tip found")
-    return {"sections": sections, "dropped": dropped, "tip": tip, "skin": skin, "wing": wing, "cap": cap,
-            "blunt": bool(sections[0]["blunt"])}
