@@ -755,11 +755,13 @@ def _base_samples(patch):
 # by a few 1e-4 mm round the seam), down to CROSS_MODEL_TOLERANCE_MM under.
 VALID_TOLERANCE_MM = 1e-7
 CROSS_MODEL_TOLERANCE_MM = 5e-4
+# Samples between two points of an offset where it may fold back unseen (inner_section's refold).
+FOLD_SAMPLES = 17
 # Samples along a blunt outer trailing edge's strip.
 STRIP_SAMPLES = 41
 
 
-def inner_section(patch, plane, d, start, skin, samples=None, valid_tolerance=VALID_TOLERANCE_MM):
+def inner_section(patch, plane, d, start, skin, samples=None, valid_tolerance=VALID_TOLERANCE_MM, refold=2):
     """The inner section in one plane, or None when the plane holds none.
 
     The skins' offset curves are joined into one closed polyline (upper from its trailing edge to the nose, lower
@@ -874,7 +876,7 @@ def inner_section(patch, plane, d, start, skin, samples=None, valid_tolerance=VA
     if len(fresh) + len(bare):
         fresh_clear, fresh_nearly = clear(np.vstack([pts3[fresh], *middles]))
         is_clear[fresh], nearly[fresh] = fresh_clear[:len(fresh)], fresh_nearly[:len(fresh)]
-    kept = []
+    kept, folds = [], []
     for m, (lo, hi) in enumerate(spans):
         inside = np.arange(lo + 1, hi) % n
         ok, close = is_clear[inside], nearly[inside]
@@ -883,6 +885,18 @@ def inner_section(patch, plane, d, start, skin, samples=None, valid_tolerance=VA
             ok, close = fresh_clear[at:at + 1], fresh_nearly[at:at + 1]
         if np.all(close) and (np.all(ok) or np.mean(ok) > 0.5):
             kept.append((lo, hi))
+        elif np.mean(ok) > 0.5 and m not in bare:
+            folds.append(inside[~ok])
+    if folds and refold:
+        # A piece mostly clear but somewhere short: where a skin curves a little tighter than d away from the nose, its
+        # own offset folds back between two samples and no crossing was seen there. Sample those places closely.
+        closer = [qs[0], qs[1]]
+        for k in np.concatenate(folds):
+            side, _ = where[k]
+            if side < 2:
+                near = [where[(k + step) % n][1] for step in (-1, 0, 1) if where[(k + step) % n][0] == side]
+                closer[side] = np.union1d(closer[side], np.linspace(min(near), max(near), FOLD_SAMPLES))
+        return inner_section(patch, plane, d, start, skin, closer, valid_tolerance, refold - 1)
     if not kept:
         return None
     starts = {lo % n: (lo, hi) for lo, hi in kept}

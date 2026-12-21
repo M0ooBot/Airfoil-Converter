@@ -375,6 +375,19 @@ def test_a_nose_about_as_round_as_the_offset_is_still_traced():
         assert np.abs(wing.skin.wall(section["points"]) - d).max() < 1e-4
 
 
+def test_an_offset_that_folds_back_between_two_samples_is_still_trimmed(monkeypatch):
+    # NACA 63-210 at 120 mm chord: a little aft of the nose the lower skin curves just tighter than 1.5 mm, and its
+    # offset folds back 0.001 mm deep between two samples, away from where the skins' offsets meet
+    monkeypatch.setitem(globals(), "HALF", 240)
+    with np.load(Path(__file__).with_name("n63210-profile.npz")) as data:
+        profile = data["n63210"]
+    wing = wing_of([place((150.0 - 60.0 * f) * profile, 300.0 * f * OUTBOARD + 60.0 * f * AFT)
+                    for f in np.linspace(0, 1, 7)])
+    section = wing.station(3, 1.5)
+    assert [(c["where"], c["side"]) for c in section["corners"] if c["side"] == "lower"] == [("nose", "lower")]
+    assert np.abs(wing.skin.wall(section["points"]) - 1.5).max() < 1e-5
+
+
 def test_two_sections_are_wing_enough():
     wing = wing_of(straight((0.0, 100.0)))
     body = wing.offset(1.5)
