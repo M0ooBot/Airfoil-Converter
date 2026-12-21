@@ -593,6 +593,24 @@ def test_stations_are_added_until_the_wall_between_them_holds():
     assert np.abs(wing.skin.wall(points) - 1.5).max() < 1.05 * inner.WALL_LIMIT_MM
 
 
+def test_every_gap_is_read_again_once_the_added_stations_hold(monkeypatch):
+    # the wall strays in one gap on the first reading, and in another far from it on the third, the next full one
+    wing = wing_of(straight(np.arange(0.0, 361.0, 40.0)))
+    body = wing.offset(1.5)
+    real, read_ = wing.skin.wall, []
+
+    def wall(points):
+        read_.append(len(points))
+        span = {1: 60.0, 3: 260.0}.get(len(read_), -1.0)
+        return real(points) + 0.006 * (np.abs(points @ OUTBOARD - span) < 1.0)
+
+    monkeypatch.setattr(wing.skin, "wall", wall)
+    sections, _, _ = wing.written(body, wing.plane_at(7.5), FRACTIONS)
+    assert [s["start"] for s in sections if s.get("refined")] == [1.5, 6.5]
+    first, near, second, near_too, last, _ = read_
+    assert near < first < second < last and near_too < second
+
+
 def test_the_wall_is_read_away_from_the_middle_of_a_gap(monkeypatch):
     # a wall 0.006 mm thick from a fifth to three tenths of the way between two sections, where no midpoint falls
     wing = wing_of(straight((0.0, 40.0, 80.0, 120.0)))

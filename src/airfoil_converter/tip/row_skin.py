@@ -26,6 +26,7 @@ END_TOLERANCE_MM = 1e-5
 DEPTH_TOLERANCE_MM = 1e-4
 # Where the wall is read between two written sections, as fractions of the gap.
 GAP_FRACTIONS = tuple(np.linspace(0.1, 0.9, 9))
+REREAD_GAPS = 3
 DISTANCE_CHUNK = 20000
 # A drawn point this little behind a rounded nose's arc still counts as on it.
 ROUNDED_MARGIN_MM = 0.05
@@ -355,7 +356,8 @@ class OuterWing:
         the wall may be thicker by that much; only what is beyond it counts as error.
 
         A section is added halfway between two wherever the wall drawn between them is more than
-        inner.WALL_LIMIT_MM off the depth. A section whose own drawn curve is that far off is refused."""
+        inner.WALL_LIMIT_MM off the depth, and every gap is read once more when no more are needed.
+        A section whose own drawn curve is that far off is refused."""
         d = body.d
         position = self.position_of(stop)
         if position >= body.end:
@@ -372,10 +374,14 @@ class OuterWing:
         shape = shape or (lambda section: section)
         sections = [shape(s) for s in sections]
         drawn = [inner.draw_section(s, fractions, fractions) for s in sections]
+        gaps = None                                      # all of them
         while True:
-            error, gap, points = self._between(drawn, d)
+            error, gap, points = self._between(drawn, d, gaps)
             error = self._beyond_rounding(error, points, gap, sections)
             bad = np.unique(gap[np.abs(error) > inner.WALL_LIMIT_MM])
+            if not len(bad) and gaps is not None:
+                gaps = None                              # the gaps near the added stations hold: read them all again
+                continue
             if not len(bad):
                 own = self._on_sections(drawn, d, sections)
                 for k, values in enumerate(own):
@@ -386,6 +392,9 @@ class OuterWing:
                 own = np.concatenate(own)
                 return sections, drawn, {"min_mm": float(min(error.min(), own.min())),
                                          "max_mm": float(max(error.max(), own.max()))}
+            # a new station moves the splines through its neighbours; the change dies away within REREAD_GAPS
+            gaps = sorted({n for j, k in enumerate(bad) for n in range(k + j + 1 - REREAD_GAPS, k + j + 1 + REREAD_GAPS)
+                           if 0 <= n < len(sections) + len(bad) - 1})
             for k in bad[::-1]:
                 first, second = sections[k], sections[k + 1]
                 if np.linalg.norm(first["plane"].origin - second["plane"].origin) < 2 * inner.REFINE_MIN_GAP_MM:
@@ -425,19 +434,19 @@ class OuterWing:
         error = self._beyond_rounding(self.skin.wall(points) - d, points, owner, sections)
         return np.split(error, np.cumsum([len(p) for p in dense])[:-1])
 
-    def _between(self, drawn, d):
-        """The drawn body's wall error between its sections, a blunt edge's strip included, the gap each reading is in
-        and where it was taken."""
+    def _between(self, drawn, d, gaps=None):
+        """The drawn body's wall error in these gaps between its sections (all of them if None), a blunt edge's strip
+        included, the gap each reading is in and where it was taken."""
         upper, lower = (offset.RowSurface(np.array([inner._model_rows(item, side) for item in drawn]))
                         for side in ("upper", "lower"))
-        points, gaps = [], []
-        for k in range(len(drawn) - 1):
+        points, owner = [], []
+        for k in range(len(drawn) - 1) if gaps is None else gaps:
             blunt = drawn[k]["blunt"] or drawn[k + 1]["blunt"]
             for f in GAP_FRACTIONS:
                 halves = [surface.sample(k + f, np.arange(surface.M, dtype=float)) for surface in (upper, lower)]
                 if blunt:
                     halves.append(np.linspace(halves[0][0], halves[1][-1], 5)[1:-1])
                 points += halves
-                gaps += [k] * sum(map(len, halves))
+                owner += [k] * sum(map(len, halves))
         points = np.vstack(points)
-        return self.skin.wall(points) - d, np.array(gaps), points
+        return self.skin.wall(points) - d, np.array(owner), points
