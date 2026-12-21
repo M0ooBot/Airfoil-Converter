@@ -124,6 +124,8 @@ Known limits, left as they are:
 - At a swept kink along the span the distance search can read up to about 0.06 mm too much wall, because it looks for the
   second foot on one row only. Wing Builder's bends are smooth, so no current wing has one. The check of the built STEP
   measures separately and would show it.
+- Where a section has a waist too thin for the offset, only the main part of the offset is built. The body carries a note
+  naming the section and the depth (`InnerBody.notes`), for step 3 to show.
 
 ### Step 2. Closing cap, pairs and rounding (Converter)
 

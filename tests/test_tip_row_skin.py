@@ -375,17 +375,81 @@ def test_a_nose_about_as_round_as_the_offset_is_still_traced():
         assert np.abs(wing.skin.wall(section["points"]) - d).max() < 1e-4
 
 
+def profiled(name, chords, span=300.0, opened=0.0):
+    """A wing of one of the airfoils in odd-profiles.npz, sampled as Wing Builder does, its chord even from root to tip;
+    opened lifts the upper skin off the lower at the trailing edge by that fraction of the chord. Needs HALF 240."""
+    with np.load(Path(__file__).with_name("odd-profiles.npz")) as data:
+        profile = data[name].copy()
+    lift = np.where(np.arange(len(profile)) <= HALF, 0.5, -0.5) * opened
+    profile[:, 1] += lift * np.clip(profile[:, 0] / profile[0, 0], 0.0, 1.0)
+    where = np.linspace(0.0, 1.0, len(chords))
+    return wing_of([place(c * profile, span * f * OUTBOARD + 0.2 * span * f * AFT) for c, f in zip(chords, where)])
+
+
 def test_an_offset_that_folds_back_between_two_samples_is_still_trimmed(monkeypatch):
     # NACA 63-210 at 120 mm chord: a little aft of the nose the lower skin curves just tighter than 1.5 mm, and its
     # offset folds back 0.001 mm deep between two samples, away from where the skins' offsets meet
     monkeypatch.setitem(globals(), "HALF", 240)
-    with np.load(Path(__file__).with_name("n63210-profile.npz")) as data:
-        profile = data["n63210"]
-    wing = wing_of([place((150.0 - 60.0 * f) * profile, 300.0 * f * OUTBOARD + 60.0 * f * AFT)
-                    for f in np.linspace(0, 1, 7)])
+    wing = profiled("n63210", np.linspace(150.0, 90.0, 7))
     section = wing.station(3, 1.5)
     assert [(c["where"], c["side"]) for c in section["corners"] if c["side"] == "lower"] == [("nose", "lower")]
     assert np.abs(wing.skin.wall(section["points"]) - 1.5).max() < 1e-5
+    # left folded it is not passed as sound
+    with pytest.raises(offset.OffsetRefusal, match="does not close"):
+        offset.inner_section(wing.patch, wing.planes[3], 1.5, 3.0, wing.skin, samples=wing.samples, refold=0)
+
+
+def test_a_fold_is_sampled_closely_enough(monkeypatch):
+    # this fold needs more than five samples between two points of the offset
+    monkeypatch.setitem(globals(), "HALF", 240)
+    wing = profiled("n63215b", np.linspace(150.0, 90.0, 7))
+    assert np.abs(wing.skin.wall(wing.station(0, 0.995)["points"]) - 0.995).max() < 1e-5
+    monkeypatch.setattr(offset, "FOLD_SAMPLES", 5)
+    with pytest.raises(offset.OffsetRefusal, match="could not be trimmed"):
+        wing.station(0, 0.995)
+
+
+def test_nothing_outside_crossed_skins_counts_as_inside(monkeypatch):
+    # NACA 63-210's skins cross by a hair near the sharp trailing edge: under it the nearest skin is the upper one
+    monkeypatch.setitem(globals(), "HALF", 240)
+    crossed, opened = (profiled("n63210", (75.0, 60.0, 45.0, 30.0, 15.0), 150.0, gap) for gap in (0.0, 4e-4))
+    assert crossed.skin.crossed and not opened.skin.crossed
+    edge = crossed.outer.points[1][0]
+    around = edge + 3.0 * np.array([math.cos(a) * AFT + math.sin(a) * UP for a in np.linspace(-1.6, 1.6, 15)])
+    assert crossed.skin.wall(around).max() < -2.9
+    assert abs(crossed.deepest(3) - opened.deepest(3)) < 0.01
+    bodies = [wing.offset(1.5) for wing in (crossed, opened)]
+    assert all(body.ran_out for body in bodies) and abs(bodies[0].end - bodies[1].end) < 0.01
+
+
+def test_a_point_off_a_sharp_edge_is_outside():
+    wing = wing_of(straight((0.0, 30.0, 70.0, 100.0)))
+    around = np.array([30.0 * OUTBOARD + (100.0 + 2.0 * math.cos(a)) * AFT + 2.0 * math.sin(a) * UP
+                       for a in np.linspace(-1.5, 1.5, 31)])
+    assert np.abs(wing.skin.wall(around) + 2.0).max() < 0.01
+
+
+def test_the_deepest_that_works_is_found_by_halving(cone, monkeypatch):
+    tried = []
+
+    def station(self, k, d):
+        tried.append(d)
+        if d > 3.215:
+            raise offset.OffsetRefusal("does not close")
+        return {"lumps": 0}
+
+    monkeypatch.setattr(row_skin.OuterWing, "station", station)
+    assert cone._deepest_body() == 3.21 and len(tried) <= 11
+
+
+def test_a_part_left_out_behind_a_waist_is_noted(monkeypatch):
+    # S9104 with a thick trailing edge: 0.33 mm thin ahead of an edge 4 mm thick, which holds a lump of its own
+    monkeypatch.setitem(globals(), "HALF", 240)
+    wing = profiled("s9104BTE", (133.0, 130.0, 127.0), 40.0)
+    body = wing.offset(0.8)
+    assert len(body.notes) == len(body.sections) == 2
+    assert body.notes[1].startswith("At s01 an offset of 0.8 mm falls into separate parts")
+    assert wing.offset(1.5).notes == ()
 
 
 def test_two_sections_are_wing_enough():

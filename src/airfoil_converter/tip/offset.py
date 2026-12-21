@@ -755,13 +755,14 @@ def _base_samples(patch):
 # by a few 1e-4 mm round the seam), down to CROSS_MODEL_TOLERANCE_MM under.
 VALID_TOLERANCE_MM = 1e-7
 CROSS_MODEL_TOLERANCE_MM = 5e-4
-# Samples between two points of an offset where it may fold back unseen (inner_section's refold).
+# Samples between two points of an offset where it may fold back unseen (inner_section's refold). 9 were enough for
+# every fold found on real airfoils, 5 were not; a second round was never needed.
 FOLD_SAMPLES = 17
 # Samples along a blunt outer trailing edge's strip.
 STRIP_SAMPLES = 41
 
 
-def inner_section(patch, plane, d, start, skin, samples=None, valid_tolerance=VALID_TOLERANCE_MM, refold=2):
+def inner_section(patch, plane, d, start, skin, samples=None, valid_tolerance=VALID_TOLERANCE_MM, refold=1):
     """The inner section in one plane, or None when the plane holds none.
 
     The skins' offset curves are joined into one closed polyline (upper from its trailing edge to the nose, lower
@@ -974,6 +975,7 @@ def inner_section(patch, plane, d, start, skin, samples=None, valid_tolerance=VA
         "points": outline3,
         "skins": skins,
         "strip_mm": float(np.linalg.norm(outline3[0] - outline3[-1])) if blunt else 0.0,
+        "lumps": len(kept) - len(order),        # separate pieces of the offset, past a waist, that are left out
         "corners": corners,
         "q_range": [(float(e["q"].min()), float(e["q"].max())) for e in ev[:2]],
         "plane_miss_mm": misses,

@@ -18,6 +18,7 @@ from types import SimpleNamespace
 import numpy as np
 
 from . import inner, offset
+from .outer_file import _crossing
 
 # Samples along each skin of a section before its offset is trimmed: at least this many, every row among them.
 SKIN_SAMPLES = 240
@@ -89,6 +90,36 @@ class RowSkin(offset.OuterSkin):
             self._rescan(points[lo:lo + self.RESCAN_CHUNK], {k: v[lo:lo + self.RESCAN_CHUNK] for k, v in out.items()})
         return out
 
+    # distance() takes a point as inside by which way its nearest skin faces. That fails at a sharp edge, and where the
+    # skins overlap by a hair (the reader allows outer_file.OVERLAP_MM): under a crossed trailing edge the nearest skin
+    # is the upper one, and a point outside the wing reads as inside it. So a point whose foot is on an edge, or any
+    # point if a section crosses itself, is inside only if it is inside the section through its foot.
+    frames = None
+
+    def watch_inside(self, planes):
+        """Give the skin its sections' planes, for the check above."""
+        points = self.wing.surface.points
+        self.frames = np.array([[p.a, p.b] for p in planes])                                       # (K, 2, 3)
+        self.crossed = any(_crossing(plane.to_2d(loop)) for plane, loop in zip(planes, points))
+        # a section's own curve bows this far off the straight lines the check draws through its points
+        half = np.arange(self.wing.surface.M - 1) + 0.5
+        bow = [np.linalg.norm(self.wing.surface.sample(float(k), half) - 0.5 * (loop[:-1] + loop[1:]), axis=1).max()
+               for k, loop in enumerate(points)]
+        self.near_mm = 2.0 * max(bow)
+
+    def _outside(self, points, sigma, rows):
+        """Which points are outside the sections at sigma, whose rows are given: seen along the section's normal, the
+        section must wind once round them, upper trailing edge to nose to lower. A loop the overlap leaves winds the
+        other way."""
+        k = np.clip(np.floor(sigma).astype(int), 0, len(self.frames) - 2)
+        f = np.clip(sigma - k, 0.0, 1.0)[:, None, None]
+        frame = (1 - f) * self.frames[k] + f * self.frames[k + 1]
+        x, y = np.einsum("nmj,nij->inm", rows - points[:, None], frame)
+        x2, y2 = np.roll(x, -1, axis=1), np.roll(y, -1, axis=1)
+        side = x * y2 - x2 * y
+        turns = ((y <= 0) & (y2 > 0) & (side > 0)).sum(1).astype(int) - ((y > 0) & (y2 <= 0) & (side < 0)).sum(1)
+        return turns < 1
+
     def _rescan(self, points, out):
         surface = self.wing.surface
         M = surface.M
@@ -133,6 +164,14 @@ class RowSkin(offset.OuterSkin):
                 a, b, dist, foot = offset._station_foot(self._wing_strip, points[n], lam[n], s1[n],
                                                         ((0.0, 1.0), bounds[1]))
                 self._keep(points, out, best, n, dist, foot, a, b, self.WING_STRIP)
+        if self.frames is not None:
+            t, on_strip = out["params"][:, 0], out["patch"] == self.WING_STRIP
+            edge = np.where(on_strip, (t <= 0.0) | (t >= 1.0), (t <= 0.0) | (t >= M - 1.0))
+            n = np.flatnonzero((out["distance"] > self.near_mm) & (self.crossed | edge))
+            if len(n):
+                sigma = out["params"][n, 1]
+                n = n[self._outside(points[n], sigma, surface.points_at(sigma))]
+                out["distance"][n] *= -1.0
 
     @staticmethod
     def _lowest(gap):
@@ -189,6 +228,7 @@ class InnerBody:
     end_plane: offset.Plane
     ran_out: bool
     resumes_at: str | None      # an outer station past the end that would hold a section again
+    notes: tuple = ()           # what a person should know about the body, in plain words
 
 
 class OuterWing:
@@ -204,6 +244,7 @@ class OuterWing:
             n = rows * math.ceil(SKIN_SAMPLES / rows)
             self.samples.append(np.arange(n + 1) / n)
         self.skin = RowSkin(self.patch, outer.aft, self.samples)
+        self.skin.watch_inside(outer.planes)
 
     # ---------------------------------------------------------------- planes
     def plane_at(self, position):
@@ -302,7 +343,9 @@ class OuterWing:
             raise offset.OffsetRefusal(f"An offset of {d:g} mm leaves no section at {self.outer.names[0]}, in the "
                                        f"centre plane. The deepest offset that works is {self._deepest_body():.2f} mm")
         end, ran_out = self._end(len(sections) - 1, d, limit)
-        return InnerBody(float(d), sections, end, self.plane_at(end), ran_out, resumes)
+        notes = tuple(f"At {s['name']} an offset of {d:g} mm falls into separate parts, with a waist between them too "
+                      "thin for it. Only the main part is built." for s in sections if s["lumps"])
+        return InnerBody(float(d), sections, end, self.plane_at(end), ran_out, resumes, notes)
 
     def _short_of_last(self, position):
         """How far the whole last outer section stands past the plane at a position."""
@@ -326,15 +369,18 @@ class OuterWing:
 
     def _deepest_body(self):
         """The deepest offset, in hundredths, with a section in the centre plane."""
-        steps = math.floor(100 * min(self.deepest(0), self._short_of_last(0)))
-        while steps > 0:
+        def works(steps):
             try:
-                if self.station(0, steps / 100):
-                    break
+                return self.station(0, steps / 100) is not None
             except offset.OffsetRefusal:
-                pass
-            steps -= 1
-        return steps / 100
+                return False
+
+        steps = math.floor(100 * min(self.deepest(0), self._short_of_last(0)))
+        low, high = 0, steps + 1
+        while high - low > 1:                            # the first try is nearly always the answer
+            low, high = (steps, high) if works(steps) else (low, steps)
+            steps = (low + high) // 2
+        return low / 100
 
     def _end(self, k, d, limit):
         """Where the offset runs out past station k, the last with a section, and whether it does before the limit."""
