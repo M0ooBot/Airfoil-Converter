@@ -263,6 +263,14 @@ def test_a_set_is_checked_whole_before_solidworks(files, tmp_path):
     assert not (tmp_path / "a").exists() and not (tmp_path / "b").exists()
 
 
+@pytest.mark.parametrize("prefix", ["inner_", "in095_tip_", "x_"])
+def test_a_body_of_a_set_is_named_by_its_depth_or_refused(files, tmp_path, prefix):
+    folder = write(tmp_path / "set", rewritten(files, "in095", lambda report: report.update(feature_prefix=prefix)))
+    with pytest.raises(ValueError, match="feature prefix"):
+        swboundary.load_pair(folder / "in095", None)
+    assert swboundary.load_pair(write(tmp_path / "sound", files) / "in095", None)[1] is None
+
+
 def test_a_body_of_a_set_never_goes_beside_an_outer_one(files, tmp_path):
     from test_swboundary import _bundle, _inner_bundle
 
