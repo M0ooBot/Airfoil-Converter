@@ -27,6 +27,8 @@ DEPTH_TOLERANCE_MM = 1e-4
 # Where the wall is read between two written sections, as fractions of the gap.
 GAP_FRACTIONS = tuple(np.linspace(0.1, 0.9, 9))
 DISTANCE_CHUNK = 20000
+# A drawn point this little behind a rounded nose's arc still counts as on it.
+ROUNDED_MARGIN_MM = 0.05
 # A trailing edge narrower than this is a sharp one: it gets no strip samples.
 STRIP_OPEN_MM = 1e-9
 
@@ -353,10 +355,13 @@ class OuterWing:
         return limit, False
 
     # ---------------------------------------------------------------- the sections to write
-    def written(self, body, stop, fractions):
+    def written(self, body, stop, fractions, shape=None):
         """The sections to write from the root up to and on the plane stop, where the closing cap takes over, with
         guides at the chord fractions. Returns (sections, drawn, wall): drawn as inner.draw_section gives them, wall
         the least and greatest error of the drawn wall, on the sections' own curves and between them.
+
+        shape, if given, is applied to every section (the nose rounding). Where it took material off, section["rounded"],
+        the wall may be thicker by that much; only what is beyond it counts as error.
 
         A section is added halfway between two wherever the wall drawn between them is more than
         inner.WALL_LIMIT_MM off the depth. A section whose own drawn curve is that far off is refused."""
@@ -373,12 +378,15 @@ class OuterWing:
         sections.append(last)
         if len(sections) < 2:
             raise offset.OffsetRefusal("The last plane is too close to the centre plane")
+        shape = shape or (lambda section: section)
+        sections = [shape(s) for s in sections]
         drawn = [inner.draw_section(s, fractions, fractions) for s in sections]
         while True:
-            error, gap = self._between(drawn, d)
+            error, gap, points = self._between(drawn, d)
+            error = self._beyond_rounding(error, points, gap, sections)
             bad = np.unique(gap[np.abs(error) > inner.WALL_LIMIT_MM])
             if not len(bad):
-                own = self._on_sections(drawn, d)
+                own = self._on_sections(drawn, d, sections)
                 for k, values in enumerate(own):
                     if np.abs(values).max() > inner.WALL_LIMIT_MM:
                         worst = values[np.abs(values).argmax()]
@@ -398,21 +406,37 @@ class OuterWing:
                 extra = self.section(plane, d, start, refined=True)
                 if extra is None:
                     raise offset.OffsetRefusal(f"No inner section past {self._near(first)} with an offset of {d:g} mm")
+                extra = shape(extra)
                 sections.insert(k + 1, extra)
                 drawn.insert(k + 1, inner.draw_section(extra, fractions, fractions))
 
     def _near(self, section):
         return self.outer.names[int(round(section["start"]))]
 
-    def _on_sections(self, drawn, d):
+    @staticmethod
+    def _beyond_rounding(error, points, gap, sections):
+        """The wall error less what rounding the noses of the sections at either end of each point's gap took off."""
+        allowed = np.zeros(len(points))
+        for k in np.unique(gap):
+            mine = np.flatnonzero(gap == k)
+            for section in sections[k:k + 2]:
+                if rounded := section.get("rounded"):
+                    ahead = (points[mine] - rounded["nose"]) @ rounded["axis"]
+                    near = mine[ahead <= rounded["back_mm"] + ROUNDED_MARGIN_MM]
+                    allowed[near] = np.maximum(allowed[near], rounded["extra_mm"])
+        return np.where(error > 0, np.maximum(error - allowed, 0.0), error)
+
+    def _on_sections(self, drawn, d, sections):
         """The wall error along each drawn section's own curves, as SolidWorks draws them."""
         dense = [np.vstack([inner._dense(item[side], inner.DRAWN_SAMPLES) for side in ("upper", "lower")])
                  for item in drawn]
-        error = self.skin.wall(np.vstack(dense)) - d
+        points, owner = np.vstack(dense), np.repeat(np.arange(len(dense)), [len(p) for p in dense])
+        error = self._beyond_rounding(self.skin.wall(points) - d, points, owner, sections)
         return np.split(error, np.cumsum([len(p) for p in dense])[:-1])
 
     def _between(self, drawn, d):
-        """The drawn body's wall error between its sections, a blunt edge's strip included, and the gap each is in."""
+        """The drawn body's wall error between its sections, a blunt edge's strip included, the gap each reading is in
+        and where it was taken."""
         upper, lower = (offset.RowSurface(np.array([inner._model_rows(item, side) for item in drawn]))
                         for side in ("upper", "lower"))
         points, gaps = [], []
@@ -424,4 +448,5 @@ class OuterWing:
                     halves.append(np.linspace(halves[0][0], halves[1][-1], 5)[1:-1])
                 points += halves
                 gaps += [k] * sum(map(len, halves))
-        return self.skin.wall(np.vstack(points)) - d, np.array(gaps)
+        points = np.vstack(points)
+        return self.skin.wall(points) - d, np.array(gaps), points
