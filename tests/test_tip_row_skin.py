@@ -182,7 +182,7 @@ def lean_back(document):
     (change(["nose_index"], HALF - 10), "In section s00, point 70 \\(nose_index\\) is not the most forward point: "
                                         "point 80"),
     (change(["nose_index"], HALF + 25), "In section s00, point 105 \\(nose_index\\) is not the most forward"),
-    (swap_two(1, 30), "s01 does not run from its upper trailing edge to the nose to the lower one: point 31 turns "
+    (swap_two(1, 30), "s01 does not run from its upper trailing edge to the nose to the lower one: point 30 turns "
                       "back"),
     (figure_eight, "Section s01 crosses itself"),
     (flip_up_and_aft, "The axes do not match the sections: aft points forward along s00"),
@@ -198,12 +198,34 @@ def test_a_bad_file_is_refused_naming_the_section(spoil, message):
         read(bad)
 
 
-@pytest.mark.parametrize("by", [1, 5, -3])
-def test_points_moved_round_a_blunt_section_are_refused(by):
+@pytest.mark.parametrize("by, message", [
+    (5, "point 80 .* point 85"), (-8, "point 80 .* point 72"),
+    (1, "point .* of the chord from its place on s00"), (-1, "point .* of the chord from its place on s00"),
+])
+def test_points_moved_round_a_blunt_section_are_refused(by, message):
     bad = document(straight((0.0, 10.0, 20.0), strip=1.0))
     roll(1, by)(bad)
-    with pytest.raises(outer_file.OuterFileError, match=f"In section s01, point 80 .* point {80 + by}"):
+    with pytest.raises(outer_file.OuterFileError, match="In section s01, " + message):
         read(bad)
+
+
+@pytest.mark.parametrize("sections, point, start, message", [
+    ((0, 1, 2), 79, 80, "point 80 .nose_index. is not the most forward point: point 79"),
+    ((0, 1, 2), 60, 61, "point 60 turns back along the chord"),
+    ((1,), 40, 40, "In section s01, point 40 stands 0.0011 of the chord from its place on s00"),
+])
+def test_a_point_may_stand_a_thousandth_of_the_chord_out_of_place(sections, point, start, message):
+    # as far as Wing Builder's exporter lets it: ahead of the nose, behind the point before it, or off its place
+    def moved(by):
+        document_ = document(straight((0.0, 10.0, 20.0), chord=lambda s: 100.0))
+        for n in sections:
+            points = document_["sections"][n]["points"]
+            points[point][2] = points[start][2] + 100.0 * by                   # forward is +z
+        return document_
+
+    assert len(read(moved(0.0009)).points) == 3
+    with pytest.raises(outer_file.OuterFileError, match=message):
+        read(moved(0.0011))
 
 
 def test_sections_whose_planes_meet_outside_them_do_not_cross():
@@ -493,7 +515,8 @@ def capped(rings=16, reach=20.0):
     """A straight wing closed by rings of a half ellipse, the last of them 1.5 mm short of the tip."""
     out = 60.0 + reach * np.sin(np.linspace(0.0, math.asin(1 - 1.5 / reach), rings + 1))[1:]
     size = lambda s: math.sqrt(1 - (max(s - 60.0, 0.0) / reach) ** 2)  # noqa: E731
-    sections = [place(loop(80.0 * size(s)), s * OUTBOARD + 40.0 * (1 - size(s)) * AFT) for s in (0.0, 30.0, 60.0, *out)]
+    sections = [place(loop(80.0 * size(s)), s * OUTBOARD + 40.0 * (1 - size(s)) * AFT)
+                for s in (0.0, 30.0, 60.0, *out)]
     return sections, ["wing"] * 3 + ["cap"] * rings
 
 

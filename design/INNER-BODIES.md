@@ -96,7 +96,8 @@ committed in both repos as a test fixture (byte-identical).
 - Full double precision, no rounding. The reader refuses an unknown version, non-finite numbers, crossing or repeated
   sections, and uneven point counts, naming the section. It also refuses, naming the section: a nose_index that is not
   the section's most forward point, points that do not run upper trailing edge, nose, lower trailing edge (each half
-  moving steadily along the chord), a section that crosses itself, axes that are not right-handed (outboard = up x aft)
+  moving steadily along the chord), points that are not at the same place along the chord as on the first section (each of
+  these three to within 1e-3 of the chord, as the exporter allows), a section that crosses itself, axes that are not right-handed (outboard = up x aft)
   or whose aft runs forward along the first section, and a tip_point that does not lie beyond the last section.
 
 ### Step 1. One skin model for every wing (Converter, `tip/offset.py`)
