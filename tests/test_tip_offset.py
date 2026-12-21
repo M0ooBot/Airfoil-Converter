@@ -152,6 +152,22 @@ def test_the_wing_past_a_winglets_attachment_is_a_winglet_and_reads_back():
     assert all(np.allclose([p.a, p.b, p.n], [r.a, r.b, r.n]) for p, r in zip(again.planes, outer.planes))
 
 
+def test_a_port_wing_is_offset_too():
+    """Seen from its own side, its lower skin comes first; the wall is the depth all the same."""
+    stations, source = wing(STRAIGHT, naca=True)
+    source["span"] = [0, -1, 0]
+    for side in source["sides"]:
+        side["coefficients"] = (np.array(side["coefficients"]) * [1, -1, 1]).tolist()
+    for station in stations["stations"]:
+        station["leading_edge"][1] *= -1
+    _, context = build._build_outer("Port", stations, source, SETTINGS, work_dir=None)
+    outer, _ = law_wing.outer_wing(context)
+    assert outer.outboard.tolist() == [0, -1, 0] and outer.up.tolist() == [0, 0, -1]
+    assert (outer.points[0][outer.nose_index // 2] + [0, 0, 3])[2] < -1.0                # its first skin is the lower one
+    port = row_skin.OuterWing(outer)
+    assert np.abs(port.skin.wall(port.station(0, 1.0)["points"]) - 1.0).max() < 1e-6
+
+
 # The curves and plan of outer bundles as c420e9a wrote them, before offsets had closing caps; NumPy 2.4.6, SciPy 1.18.0.
 OUTER_AS_BEFORE = {"sharp": "fac3bfbf938d99c67a8997d924aaaa649c5bc4408935f3cb9631eac16ba53423",
                    "blunt": "c5532c7868d5a3e2274864d3519793b333061f96bb09ebcb66046303b2ef0a72"}
