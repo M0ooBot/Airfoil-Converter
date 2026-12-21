@@ -486,6 +486,38 @@ def test_a_refused_depth_names_the_deepest_that_works_and_costs_no_other(made):
     assert bodies.has_room(wing, deepest, seam) and not bodies.has_room(wing, deepest + 0.01, seam)
 
 
+def test_a_refusal_inside_a_group_of_pairs_costs_only_itself(monkeypatch):
+    wing = SimpleNamespace(planes=[None], holds=lambda *args: True, offset=lambda d: SimpleNamespace(end=1.0),
+                           outer=SimpleNamespace(names=("s0", "s1")))
+    placed, closes = [], {1.5, 1.65}
+
+    def place(depths, *args, **more):
+        placed.append([depth.d for depth in depths])
+        if 2.65 in placed[-1]:
+            raise offset.OffsetRefusal("runs out too low")
+        return 1.0, None, {depth.d: {} for depth in depths}, False
+
+    def close(wing, body, depth, *args):
+        if depth.d not in closes:
+            raise offset.OffsetRefusal("fails its checks")
+        return depth.d
+
+    monkeypatch.setattr(closing, "Depth", lambda wing, d, end, radius: SimpleNamespace(d=d))
+    monkeypatch.setattr(closing, "place", place)
+    monkeypatch.setattr(bodies, "_close", close)
+    monkeypatch.setattr(bodies, "_pair", lambda a, b: {"depths_mm": [a, b], "passes": True})
+    monkeypatch.setattr(bodies, "deepest_offset", lambda *args, **more: 2.6)
+    build = lambda: bodies.build(wing, [2.65, 1.65, 1.5], pairs=[(1.5, 1.65), (1.65, 2.65)])  # noqa: E731
+    result = build()
+    assert placed == [[1.5, 1.65, 2.65], [1.5, 1.65]] and sorted(result.bodies) == [1.5, 1.65]
+    assert result.refused == {2.65: "2.65 mm: runs out too low. The deepest offset that works is 2.60 mm"}
+    assert [pair["depths_mm"] for pair in result.pairs] == [[1.5, 1.65]]
+    closes.remove(1.5)
+    result = build()
+    assert list(result.bodies) == [1.65] and sorted(result.refused) == [1.5, 2.65] and not result.pairs
+    assert "Depth is not the cause" in result.refused[1.5]
+
+
 def test_a_pair_shares_its_start_and_keeps_its_gap(made):
     _, result = made
     shallow, deep = result.bodies[0.8], result.bodies[0.95]

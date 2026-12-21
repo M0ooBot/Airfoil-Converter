@@ -21,8 +21,6 @@ POINT_SHARE = 0.02
 ARC_STEP_DEG = 3.0
 # How far short of the radius the outline may come to an arc's centre.
 CLEAR_MM = 1e-3
-# An arc shorter than this share of the radius (a turn under 3 deg) is not worth making.
-LEAST_ARC = 0.05
 # The section's own points this close to an arc's end go, so the curve is not drawn through two at one place.
 JOIN_MM = 0.005
 
@@ -80,8 +78,6 @@ def round_nose(section, radius):
             continue                                                        # inside one already taken
         centre = moved[i] + a * (moved[i + 1] - moved[i])
         first, last = (outline[n] + f * (outline[n + 1] - outline[n]) for n, f in ((i, a), (j, b)))
-        if np.linalg.norm(last - first) < LEAST_ARC * radius:
-            continue
         arcs.append({"from": i, "to": j, "centre": centre, "first": first, "last": last})
     if not arcs:
         return section
