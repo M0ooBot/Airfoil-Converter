@@ -32,7 +32,7 @@ Creased noses build as they are, so the body with a rounded nose (`in250r`) was 
 
 ## What SolidWorks built (2026-12-20)
 
-Read from the final STEPs by `check_step.py` at db8dc63, in mm. All six bodies pass alone, and all four pairs pass.
+Read from the final STEPs by `check_step.py` at b56181f, in mm. All six bodies pass alone, and all four pairs pass.
 
 | | 1.40 | 1.50 | 1.65 | 2.50 | 2.60 | 2.65 |
 |---|---|---|---|---|---|---|
@@ -49,7 +49,7 @@ of 0.027 mm, about 0.1 mm under the tip.
 
 | Pair | Gap below the caps | Least gap in the caps | Full report |
 |---|---|---|---|
-| 1.40 / 1.50 | 0.0980 to 0.1066 | 0.1000 | [step-check-140-150-165.json](step-check-140-150-165.json) |
+| 1.40 / 1.50 | 0.0980 to 0.1038 | 0.1000 | [step-check-140-150-165.json](step-check-140-150-165.json) |
 | 1.50 / 1.65 | 0.1489 to 0.1511 | 0.1500 | same |
 | 2.50 / 2.60 | 0.0967 to 0.1022 | 0.1000 | [step-check-250-260-265.json](step-check-250-260-265.json) |
 | 2.50 / 2.65 | 0.1467 to 0.1522 | 0.1500 | same |
@@ -58,17 +58,18 @@ Each is one valid solid with three faces: upper skin, lower skin and the flat ro
 through the stations of the S3F SolidWorks master. The older segmented S3F STEP differs from that surface by up to about
 0.04 mm in the bend, so walls read against it will differ by as much.
 
-**The wall limit.** Spec rule 1 says the wall below the cap is the depth within 0.005 mm. `check_step.py` allows 0.006
-(0.005 for the written curves and 0.001 for SolidWorks following them). The 2.50 body reads -0.0052 in the panel: it
-passes here and is over the spec's number. Which holds is for the designer to decide.
+**The wall limit.** Spec rule 1 allows 0.005 mm on the planned wall and 0.006 mm on the built one. The 2.50 body reads
+-0.0052 in the panel, within it. The designer ruled on 2026-12-20 that errors under 0.01 mm do not matter, because the
+printer cannot print them, and that no part is rebuilt for one.
 
-**1.40 / 1.50 on the creased nose.** One point of 79,728, at [-90.32, 0.01, -90.03], first read 0.1101 mm, 0.0101 over
-the limit. That reading was the gap search stopping short: from the rounded point, 0.0002 mm off the 1.50 body, the 1.40
-body is 0.1002 mm away, and OpenCascade reads the point 0.0101 mm less than the search did. The checker now reads again by
-OpenCascade every point the search puts over the limit below the caps. A crease does not widen the gap by itself: for two
-true offsets of one skin, a point of the deeper one at depth d2 lies on a line of length d2 to its nearest skin point, and
-that line meets the shallower offset at depth d1, so the gap is exactly d2 - d1 there, creased or not. What can widen it is
-each body's own wall error, up to 0.006 mm each, and the 0.010 mm limit does not allow for both at once.
+**1.40 / 1.50 on the creased nose.** One point of 79,728, at [-90.32, 0.01, -90.03], once read 0.1101 mm, 0.0101 over
+the limit, and another 0.1066. Both were the old gap search stopping short: it started only at the nearest samples, and
+read too large. The search now starts on every part of the face's mesh near the nearest point, and the 500 readings of
+each pair that OpenCascade reads too (the 100 lowest, the 100 highest and 300 at random) agree with it within 2e-13 mm.
+A crease does not widen the gap by itself: for two true offsets of one skin, a point of the deeper one at depth d2 lies on
+a line of length d2 to its nearest skin point, and that line meets the shallower offset at depth d1, so the gap is exactly
+d2 - d1 there, creased or not. What can widen it is each body's own wall error, up to 0.006 mm each, and the 0.010 mm
+limit does not allow for both at once.
 
 ## Commands
 
@@ -79,8 +80,8 @@ each body's own wall error, up to 0.006 mm each, and the 0.010 mm limit does not
     python design/inner-bodies/spike/mutate_checks.py --work <new folder>
 
 They need numpy and scipy, and `check_step.py` also cadquery-ocp (checked with Python 3.12, NumPy 2.4.6, SciPy 1.18.0,
-cadquery-ocp 7.9.3.1.1). A bundle takes about two and a half minutes, as does a gap check; three STEPs and two pairs took 20
-to 23 minutes and 1.4 GB. Run them under a memory limit.
+cadquery-ocp 7.9.3.1.1). A bundle takes about two and a half minutes, as does a gap check; three STEPs and two pairs took 16
+to 19 minutes and 1.9 GB. Run them under a memory limit.
 
 - **`build_spike.py`** writes the bundle in one move, and `<bundle>-checks.json` beside it: 3,881 to 4,201 points that
   should lie on the finished body, between the written sections and guides. They come from fresh true offset sections and
@@ -95,7 +96,7 @@ to 23 minutes and 1.4 GB. Run them under a memory limit.
   - no edge or vertex tolerance over **1e-5**, which could hide a slit OpenCascade calls valid. The real STEPs read 1e-7
     to 5.2e-7;
   - wall at most **0.006** under the depth anywhere and over it below the cap: the 0.005 the written curves are held to,
-    and 0.001 for SolidWorks following them between and along the curves. Spec rule 1 says 0.005 (see above);
+    and 0.001 for SolidWorks following them between and along the curves. Spec rule 1 allows the same;
   - in the cap every sample, not only the check points, within 0.020 of the intended cap, and **0.030** in the last 2 mm
     under the tip, where no section holds the skin (was 0.150). Each face is one skin of the intended cap, the one its
     samples lie nearest by their median, and its samples are measured to that skin only, signed. The real bodies need
@@ -105,24 +106,30 @@ to 23 minutes and 1.4 GB. Run them under a memory limit.
     that apart. Under 0.02, at the shared edges and the tip, the skins meet and samples read 0 apart, so only a crossing
     is judged there. The real bodies keep 0.89 or more;
   - check points within 0.020 of the body, 0.030 in the last 2 mm;
-  - pair gap as in `check_gap.py`. Points the search reads over the limit below the caps are read again by OpenCascade.
+  - pair gap as in `check_gap.py`. Each distance (gap, check point, skins apart) is a Newton search started on every
+    part of the faces' meshes within 0.06 of the nearest, so on the part holding the true nearest point (the mesh lies
+    within 0.02 of the face). In each pair the 100 lowest gaps, the 100 highest and 300 at random are read by
+    OpenCascade too, and any difference over 0.001 fails the pair; no reading is replaced. OpenCascade takes a sixth of a
+    second a point, too slow for all 80,000.
 
   It samples the skin so that none of it lies further from a measured point than about 3.1 mm on the wing, 1.8 mm from the
   wing-to-fin run up, 0.7 mm along the nose and tail, 0.25 mm in the cap and 0.12 mm at the crest. A defect narrower than
   that can go unseen unless it changes the faces. A bundle is refused when its hashes do not match, its report does not
   pass, its depth, cap settings, start height or tip differ from what `spike.json` gives the body, or its check points
   are not the file pinned in `spike.json` (the four older bodies) and in its report (in140, in260). The step-check report
-  records each bundle's manifest and check-point hashes, and the hashes of `spike.json` and `check_step.py`.
+  records each bundle's manifest and check-point hashes, and the SHA-256 of the bytes git stores (CRLF read as LF) of
+  `spike.json`, `check_step.py`, `build_spike.py` and the tip modules `inner.py` and `offset.py`.
 
 `tests/test_inner_body_checks.py` holds both checkers to synthetic bodies and inputs: capsules (one round end, three faces)
 and a wafer, a thin closing end with upper and lower skins, 0.18 mm thick 1 mm under its top, on which the reviewer's case
 is tested (both skins dented 0.14 mm toward each other there, so that they cross). The tests that need a solid are skipped
 without cadquery-ocp. How the intended cap measures is tested on the wafer; building it from the wing needs the FW-v1 files,
-and no test covers that part.
+and no test covers that part. The search is held to OpenCascade on a block with a waved top, and a true gap of 0.125 mm
+against 0.15 must fail, below the caps and in them.
 
-`mutate_checks.py` made each change below in turn on a copy of the repo and ran the test file: all 71 at 76a4d5d, and
-`EDGE_BAND_MM 0` once more after its test gained the edge-band reading. "Yes" names the first test that failed. 70 of the
-71 changes are caught.
+`mutate_checks.py` made each change below in turn on a copy of the repo and ran the test file (2026-12-21). The first 28
+ran at 0e1332e and the rest at b56181f, which differ only in how the search gathers its starts. "Yes" names the first
+test that failed. 79 of the 82 changes are caught.
 
 | Change | A test failed |
 |---|---|
@@ -141,7 +148,7 @@ and no test covers that part.
 | ROOT_MM x10 | yes: `test_a_root_off_the_centreline_fails[0.003]` |
 | SEARCH_MM x10 | yes: `test_a_search_that_reads_more_than_opencascade_fails` |
 | CREST_MM 0 (no crest cells) | yes: `test_the_skin_is_sampled_as_finely_as_the_readme_says` |
-| EDGE_BAND_MM 0 | yes: `test_the_skin_is_sampled_as_finely_as_the_readme_says`, after that test gained its edge-band reading (the first run missed it) |
+| EDGE_BAND_MM 0 | yes: `test_the_skin_is_sampled_as_finely_as_the_readme_says` |
 | CELLS_MM x10 | yes: `test_the_skin_is_sampled_as_finely_as_the_readme_says` |
 | CELLS_MM x20 | yes: `test_the_skin_is_sampled_as_finely_as_the_readme_says` |
 | one solid: off | yes: `test_two_solids_fail` |
@@ -155,51 +162,67 @@ and no test covers that part.
 | wall under the depth: off | yes: `test_the_wall_limit_holds_both_ways` |
 | wall under the depth: below the cap only | yes: `test_the_wall_limit_holds_both_ways` |
 | wall over the depth below the cap: off | yes: `test_a_notch_fails_by_its_faces_and_its_shape` |
-| top end: off | yes: `test_a_body_that_stops_short_fails` |
-| root end: off | yes: `test_a_root_end_short_of_the_centreline_fails` |
-| cap samples off the intended cap: off | yes: `test_a_caved_cap_fails_though_its_faces_and_ends_are_right` |
 | cap samples to the nearer skin, unsigned (as before) | yes: `test_a_narrow_dent_between_the_check_points_fails` |
-| IntendedCap.off returns zeros | yes: `test_the_intended_cap_is_measured_signed_to_each_skin` |
-| IntendedCap.off unsigned | yes: `test_the_intended_cap_is_measured_signed_to_each_skin` |
-| check points off the body: off | yes: `test_a_notch_fails_by_its_faces_and_its_shape` |
 | no cap: off | yes: `test_a_body_without_check_points_or_without_a_cap_fails` |
-| no check points: off | yes: `test_a_body_without_check_points_or_without_a_cap_fails` |
-| a skin with no face: off | yes: `test_a_cap_with_one_skin_twice_fails` |
-| skins cross: off | yes: `test_a_cap_with_its_skins_crossed_fails` |
 | skins too close: off | yes: `test_cap_skins_too_close_fail` |
-| skins apart unsigned | yes: `test_a_cap_with_its_skins_crossed_fails` |
-| pair gap below the caps: off | yes: `test_a_gap_too_wide_below_the_caps_fails` |
-| pair gap in the caps: off | yes: `test_a_small_loss_of_gap_in_the_caps_alone_fails` |
+| intended thickness halved | yes: `test_the_intended_cap_is_measured_signed_to_each_skin` |
+| SPLIT_MM x10 | NO |
 | pair: every point in the caps | yes: `test_a_gap_too_wide_below_the_caps_fails` |
-| pair: high readings not read again | yes: `test_a_gap_read_too_wide_by_a_search_that_stops_short_is_read_again` |
-| pair touching: off | yes: `test_a_touching_pair_fails` |
-| pair search against OpenCascade: off | yes: `test_a_search_that_reads_more_than_opencascade_fails` |
-| bundle from other FW-v1 files: off | yes: `test_a_bundle_that_does_not_match_or_pass_is_refused` |
+| cross-check: not the highest readings | yes: `test_a_search_off_opencascade_fails_the_pair_wherever_it_is_read[highest-0.0101]` |
 | bundle not in spike.json: off | yes: `test_a_bundle_that_does_not_match_or_pass_is_refused` |
-| bundle against spike.json: off | yes: `test_a_bundle_that_does_not_match_or_pass_is_refused` |
-| bundle start height: off | yes: `test_a_bundle_that_does_not_match_or_pass_is_refused` |
-| bundle tip: off | yes: `test_a_bundle_that_does_not_match_or_pass_is_refused` |
 | check points pinned by the report first (as before) | yes: `test_a_bundle_that_does_not_match_or_pass_is_refused` |
-| check points not pinned: off | yes: `test_check_points_must_be_the_pinned_file` |
-| check points not the pinned file: off | yes: `test_check_points_must_be_the_pinned_file` |
-| check points count: off | yes: `test_check_points_must_be_the_pinned_file` |
 | check points repeated or not numbers: off | yes: `test_check_points_must_be_the_pinned_file` |
-| check_step main() always 0 | yes: `test_the_step_check_exits_with_its_verdict[False]` |
-| GAP_LIMIT_MM x10 | yes: `test_the_gap_limits_between_bundles` |
-| check_gap CAP_GAP_MM x10 | yes: `test_the_gap_in_the_caps_may_fall_short_by_a_micrometre_only` |
 | SAME_EDGE_MM x10 | NO |
-| SAME_EDGE_MM off | yes: `test_the_gap_between_bundles_is_signed_and_judged` |
-| SEEDS one | yes: `test_the_gap_between_bundles_is_signed_and_judged` |
-| gap below the caps: off | yes: `test_the_gap_between_bundles_is_signed_and_judged` |
 | gap in the caps: off | yes: `test_the_gap_in_the_caps_may_fall_short_by_a_micrometre_only` |
-| gap: every point in the caps (judge) | yes: `test_the_gap_in_the_caps_may_fall_short_by_a_micrometre_only` |
-| gap: every point in the caps (regions) | yes: `test_the_gap_between_bundles_is_judged_below_the_caps_up_to_their_start` |
-| gap: every sample in the caps (samples) | yes: `test_the_gap_between_bundles_is_judged_below_the_caps_up_to_their_start` |
 | gap sign: every point inside | yes: `test_the_gap_between_bundles_is_signed_and_judged` |
+| top end: off | yes: `test_a_body_that_stops_short_fails` |
+| IntendedCap.off returns zeros | yes: `test_the_intended_cap_is_measured_signed_to_each_skin` |
+| no check points: off | yes: `test_a_body_without_check_points_or_without_a_cap_fails` |
+| skins apart unsigned | yes: `test_a_cap_with_its_skins_crossed_fails` |
+| search: one start a point and face | yes: `test_the_gap_search_finds_the_nearest_point_on_a_skin_of_many_hollows` |
+| a moved face's mesh left unmoved | yes: `test_the_gap_search_finds_the_nearest_point_on_a_skin_of_many_hollows` |
+| pair touching: off | yes: `test_a_touching_pair_fails` |
+| cross-check: random only (as the reviewer) | yes: `test_a_search_off_opencascade_fails_the_pair_wherever_it_is_read[lowest--0.0101]` |
+| bundle against spike.json: off | yes: `test_a_bundle_that_does_not_match_or_pass_is_refused` |
+| check points not pinned: off | yes: `test_check_points_must_be_the_pinned_file` |
+| check_step main() always 0 | yes: `test_the_step_check_exits_with_its_verdict[False]` |
+| SAME_EDGE_MM off | yes: `test_the_gap_between_bundles_is_signed_and_judged` |
+| gap: every point in the caps (judge) | yes: `test_the_gap_in_the_caps_may_fall_short_by_a_micrometre_only` |
 | check_gap main() always 0 | yes: `test_the_gap_check_exits_with_its_verdict[False]` |
+| root end: off | yes: `test_a_root_end_short_of_the_centreline_fails` |
+| IntendedCap.off unsigned | yes: `test_the_intended_cap_is_measured_signed_to_each_skin` |
+| a skin with no face: off | yes: `test_a_cap_with_one_skin_twice_fails` |
+| skins apart: edge feet count as crossing | yes: `test_a_sound_wafer_passes` |
+| search: started on the first face only | yes: `test_a_sound_pair_passes` |
+| pair gap below the caps: off | yes: `test_a_gap_too_wide_below_the_caps_fails` |
+| pair search against OpenCascade: off | yes: `test_a_search_that_reads_more_than_opencascade_fails` |
+| cross-check: no random readings | yes: `test_a_search_off_opencascade_fails_the_pair_wherever_it_is_read[random-0.002]` |
+| bundle start height: off | yes: `test_a_bundle_that_does_not_match_or_pass_is_refused` |
+| check points not the pinned file: off | yes: `test_check_points_must_be_the_pinned_file` |
+| GAP_LIMIT_MM x10 | yes: `test_the_gap_limits_between_bundles` |
+| SEEDS one | yes: `test_the_gap_between_bundles_is_signed_and_judged` |
+| gap: every point in the caps (regions) | yes: `test_the_gap_between_bundles_is_judged_below_the_caps_up_to_their_start` |
+| cap samples off the intended cap: off | yes: `test_a_caved_cap_fails_though_its_faces_and_ends_are_right` |
+| check points off the body: off | yes: `test_a_notch_fails_by_its_faces_and_its_shape` |
+| skins cross: off | yes: `test_a_cap_with_its_skins_crossed_fails` |
+| cap skins by mean, not median | yes: `test_a_face_is_the_skin_most_of_its_samples_lie_on` |
+| START_MM 0 | NO |
+| pair gap in the caps: off | yes: `test_a_gap_too_small_never_reads_as_allowed[True]` |
+| cross-check: not the lowest readings | yes: `test_a_search_off_opencascade_fails_the_pair_wherever_it_is_read[lowest--0.0101]` |
+| bundle from other FW-v1 files: off | yes: `test_a_bundle_that_does_not_match_or_pass_is_refused` |
+| bundle tip: off | yes: `test_a_bundle_that_does_not_match_or_pass_is_refused` |
+| check points count: off | yes: `test_check_points_must_be_the_pinned_file` |
+| check_gap CAP_GAP_MM x10 | yes: `test_the_gap_in_the_caps_may_fall_short_by_a_micrometre_only` |
+| gap below the caps: off | yes: `test_the_gap_between_bundles_is_signed_and_judged` |
+| gap: every sample in the caps (samples) | yes: `test_the_gap_between_bundles_is_judged_below_the_caps_up_to_their_start` |
 
-`SAME_EDGE_MM` ten times looser is not caught: it only makes more points near the nose and tail count as on the shared
-edge, where a point is inside only if it is inside both skins, and no test body has a point whose reading that changes.
+Not caught:
+
+- `START_MM` 0 starts the search only on the mesh's nearest part. The mesh lies up to 0.02 mm off the face, so that could
+  pick the wrong one of two places nearly as near. No test body has such a point.
+- `SPLIT_MM` ten times larger changes how much is gathered, not what is found.
+- `SAME_EDGE_MM` ten times looser only makes more points near the nose and tail count as on the shared edge, where a point
+  is inside only if it is inside both skins. No test body has a point whose reading that changes.
 
 ## Choices worth knowing
 
