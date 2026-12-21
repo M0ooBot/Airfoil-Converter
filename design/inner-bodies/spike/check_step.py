@@ -80,6 +80,7 @@ CREST_MM = 1.0                # the crest region: the cap's last millimetre of h
 EDGE_BAND_MM = 1.0            # this close to the nose or tail line the "edge" cells apply
 CELLS_MM = {"wing": 2.5, "winglet": 1.5, "edge": 0.5, "cap": 0.2, "crest": 0.1}
 MESH_MM, MESH_RAD = 0.02, 0.1
+PARTS_AT_ONCE = 300_000        # mesh parts measured at once, for memory
 START_MM, SPLIT_MM = 3 * MESH_MM, 1.0     # where searches start (see above); mesh triangles split to this for finding it
 
 
@@ -220,35 +221,32 @@ class Face:
         self.mesh = np.concatenate(done).astype(np.float32)                    # (T, 3, xyzuv), only to start from
         centres = self.mesh[:, :, :3].mean(axis=1, dtype=float)
         self.centres = cKDTree(centres)
-        self.reach = float(np.linalg.norm(self.mesh[:, :, :3] - centres[:, None], axis=2).max()) + 1e-3
+        self.size = float(np.linalg.norm(self.mesh[:, :, :3] - centres[:, None], axis=2).max()) + 1e-3
 
-    def starts(self, points):
-        """Where to start the search for each point's nearest point on the face: the nearest point of each part of the
-        mesh within START_MM of the mesh's own nearest, one to a MESH_MM cube. Returns the mesh's distance from each point,
-        and the starts as point rows and uv."""
-        import itertools
-
-        tri = self.mesh[:, :, :3]
-        _, near = self.centres.query(points, k=min(8, len(tri)))
-        near = near.reshape(len(points), -1)
+    def within(self, points):
+        """A distance from each point that the face's mesh is within: to the nearest of the eight parts centred nearest."""
+        near = self.centres.query(points, k=min(8, len(self.mesh)))[1].reshape(len(points), -1)
         rows = np.repeat(np.arange(len(points)), near.shape[1])
-        upper = np.full(len(points), np.inf)
-        np.minimum.at(upper, rows, np.linalg.norm(points[rows] - closest_on_triangles(points[rows], tri[near.ravel()])[0],
-                                                  axis=1))
-        # a part within D of a point has its centre within D + reach of it
-        found = self.centres.query_ball_point(points, upper + START_MM + self.reach)
-        counts = np.array([len(f) for f in found])
-        rows, parts = np.repeat(np.arange(len(points)), counts), np.fromiter(itertools.chain.from_iterable(found), int,
-                                                                              int(counts.sum()))
-        foot, weights = closest_on_triangles(points[rows], tri[parts])
-        dist = np.linalg.norm(points[rows] - foot, axis=1)
-        best = np.full(len(points), np.inf)
-        np.minimum.at(best, rows, dist)
-        keep = dist <= best[rows] + START_MM
-        rows, foot = rows[keep], foot[keep]
-        uv = (weights[keep][:, :, None] * self.mesh[parts[keep], :, 3:].astype(float)).sum(axis=1)
-        first = np.unique(np.column_stack([rows, np.floor(foot / MESH_MM)]), axis=0, return_index=True)[1]
-        return best, rows[first], uv[first]
+        foot = closest_on_triangles(points[rows], self.mesh[near.ravel(), :, :3])[0]
+        return np.linalg.norm(points[rows] - foot, axis=1).reshape(near.shape).min(axis=1)
+
+    def starts(self, points, reach):
+        """Where to start the search for each point's nearest point on the face: the nearest point of each part of the
+        mesh within reach of it, one to a MESH_MM cube, as point rows and uv."""
+        # a part within reach of a point has its centre within reach + size of it; at the tip that is 50,000 parts a point
+        counts = self.centres.query_ball_point(points, reach + self.size, return_length=True)
+        block, out = np.cumsum(counts) // PARTS_AT_ONCE, [(np.empty(0, int), np.empty((0, 2)))]
+        for b in np.unique(block[counts > 0]):
+            here = np.flatnonzero((block == b) & (counts > 0))
+            rows = np.repeat(here, counts[here])
+            parts = np.concatenate(self.centres.query_ball_point(points[here], reach[here] + self.size)).astype(int)
+            foot, weights = closest_on_triangles(points[rows], self.mesh[parts, :, :3])
+            keep = np.linalg.norm(points[rows] - foot, axis=1) <= reach[rows]
+            rows, foot = rows[keep], foot[keep]
+            uv = (weights[keep][:, :, None] * self.mesh[parts[keep], :, 3:].astype(float)).sum(axis=1)
+            first = np.unique(np.column_stack([rows, np.floor(foot / MESH_MM)]), axis=0, return_index=True)[1]
+            out.append((rows[first], uv[first]))
+        return tuple(np.concatenate(part) for part in zip(*out))
 
     def at(self, rows):
         points = (self.surface.Value(float(u), float(v)) for u, v in self.uv[rows])
@@ -382,16 +380,15 @@ class Body:
         face (None where the normal cannot say), and whether it was cut away from the face."""
         points = np.asarray(points, float)
         out, inside, cut = np.full(len(points), np.inf), np.full(len(points), None, dtype=object), np.zeros(len(points), bool)
-        for lo in range(0, len(points), 2000):                                   # a few at a time, for memory
-            here = points[lo:lo + 2000]
-            found = [(n, *self.faces[n].starts(here)) for n in faces]
-            mesh = np.min([f[1] for f in found], axis=0)
-            for n, near, rows, uv in found:
-                use = near[rows] <= mesh[rows] + START_MM
-                for i, (u, v) in zip((rows[use] + lo).tolist(), uv[use]):
-                    dist, side, gone = self.faces[n].foot(points[i], u, v)
-                    if dist < out[i]:
-                        out[i], inside[i], cut[i] = dist, side, gone
+        if not len(points):
+            return out, inside, cut
+        reach = np.min([self.faces[n].within(points) for n in faces], axis=0) + START_MM
+        for n in faces:
+            rows, uv = self.faces[n].starts(points, reach)
+            for i, (u, v) in zip(rows.tolist(), uv):
+                dist, side, gone = self.faces[n].foot(points[i], u, v)
+                if dist < out[i]:
+                    out[i], inside[i], cut[i] = dist, side, gone
         return out, inside, cut
 
     def gap(self, points):
