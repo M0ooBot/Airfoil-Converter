@@ -128,8 +128,9 @@ and no test covers that part. The search is held to OpenCascade on a block with 
 against 0.15 must fail, below the caps and in them.
 
 `mutate_checks.py` made each change below in turn on a copy of the repo and ran the test file (2026-12-21). The first 28
-ran at 0e1332e and the rest at b56181f, which differ only in how the search gathers its starts. "Yes" names the first
-test that failed. 79 of the 82 changes are caught.
+ran at f562299 and the rest at b56181f. Between them `check_step.py` changed only in how the search gathers its starts, and
+the test file changed too (84c47ab, the test of the random gap readings). `START_MM 0` ran again once a test for it was
+added after a488a67. "Yes" names the first test that failed. 80 of the 82 changes are caught.
 
 | Change | A test failed |
 |---|---|
@@ -206,7 +207,7 @@ test that failed. 79 of the 82 changes are caught.
 | check points off the body: off | yes: `test_a_notch_fails_by_its_faces_and_its_shape` |
 | skins cross: off | yes: `test_a_cap_with_its_skins_crossed_fails` |
 | cap skins by mean, not median | yes: `test_a_face_is_the_skin_most_of_its_samples_lie_on` |
-| START_MM 0 | NO |
+| START_MM 0 | yes: `test_the_gap_search_starts_past_the_nearest_part_of_the_mesh` |
 | pair gap in the caps: off | yes: `test_a_gap_too_small_never_reads_as_allowed[True]` |
 | cross-check: not the lowest readings | yes: `test_a_search_off_opencascade_fails_the_pair_wherever_it_is_read[lowest--0.0101]` |
 | bundle from other FW-v1 files: off | yes: `test_a_bundle_that_does_not_match_or_pass_is_refused` |
@@ -218,8 +219,6 @@ test that failed. 79 of the 82 changes are caught.
 
 Not caught:
 
-- `START_MM` 0 starts the search only on the mesh's nearest part. The mesh lies up to 0.02 mm off the face, so that could
-  pick the wrong one of two places nearly as near. No test body has such a point.
 - `SPLIT_MM` ten times larger changes how much is gathered, not what is found.
 - `SAME_EDGE_MM` ten times looser only makes more points near the nose and tail count as on the shared edge, where a point
   is inside only if it is inside both skins. No test body has a point whose reading that changes.

@@ -388,6 +388,22 @@ def test_the_gap_search_finds_the_nearest_point_on_a_skin_of_many_hollows(occ):
     assert np.abs(gap - body.distance_by_opencascade(points, body.faces)).max() < 1e-6
 
 
+def test_the_gap_search_starts_past_the_nearest_part_of_the_mesh(occ):
+    # 0.29 mm of wall between a block's flat side and a round hole. The hole's mesh stands off its face, so at x = 100.2
+    # the flat side is nearest by the mesh, 0.15 mm away, and the hole by the faces, 0.1403.
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCylinder
+    from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
+
+    axis = gp_Ax2(gp_Pnt(100, -1, 60.29), gp_Dir(0, 1, 0), gp_Dir(math.cos(0.01), 0, math.sin(0.01)))
+    block = BRepPrimAPI_MakeBox(gp_Pnt(0, 0, 0), gp_Pnt(200, 10, 160)).Shape()
+    solid = BRepAlgoAPI_Cut(block, BRepPrimAPI_MakeCylinder(axis, 60.0, 12).Shape()).Shape()
+    plan = SimpleNamespace(name="hole", d=1.5, start=np.inf, reach=1.0, tip=np.zeros(3), faces=7, edges=np.zeros((1, 3)))
+    body = check_step.Body(solid, plan, Capsule())
+    points = np.column_stack([np.linspace(97, 103, 61), np.full(61, 5.03), np.full(61, 0.15)])
+    assert np.abs(body.gap(points) - body.distance_by_opencascade(points, body.faces)).max() < 1e-6
+
+
 @pytest.mark.parametrize("in_the_caps", [False, True])
 def test_a_gap_too_small_never_reads_as_allowed(occ, in_the_caps):
     # 0.125 mm from the side wall and 0.15 mm under the bottom of a hollow: the true gap is 0.125, 0.025 short of 0.15
