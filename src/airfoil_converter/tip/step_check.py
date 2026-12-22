@@ -25,7 +25,11 @@ A body passes when
   in the last CREST_HEIGHT_MM under the tip, where no section holds the skin. Each face is one skin of the intended cap,
   the one its samples lie nearest, and its samples are measured to that skin only, signed. The intended cap is made here
   afresh: true offset sections shrunk by the closing rule, with the start, reach and nose radius of the bundle's report;
-- in the cap the two skins never cross, and where the intended cap is at least THIN_FROM_MM thick they stay at least
+- in the cap the two skins never cross. SolidWorks can leave a tiny ridge on each skin beside the tip with an open groove
+  between them, and from one ridge the nearest point of the other skin lies across the groove, which reads like a crossing.
+  So where a reading is negative, the PLACES along the line to the other skin are looked at: rays are cut with the exact
+  faces and each cut counted by the way the face looks, which gives 0 in air and 1 in material. Skins that have passed each
+  other give -1 or 2 somewhere. Ridges are reported ("facing_ridges"), not failed. And where the intended cap is at least THIN_FROM_MM thick they stay at least
   THIN_FRACTION of that apart;
 - every check point of the bundle lies on it within SHAPE_MM, or CREST_SHAPE_MM in the last CREST_HEIGHT_MM.
 A pair passes when the deeper body's skin lies inside the shallower's, the gap within GAP_MM of the depths' difference
@@ -89,6 +93,12 @@ PARTS_AT_ONCE = 300_000        # mesh parts measured at once, for memory
 # A seam along a section lies within SEAM_OFF_MM of its written curve, and is read at SEAM_SAMPLES places, closer together
 # toward its ends. The real one (flared in120, 31 sections) turns by at most 0.0003 deg.
 SEAM_DEG, SEAM_OFF_MM, SEAM_SAMPLES = 0.05, 0.05, 64
+# How a crossing of the cap's skins is told from two ridges with air between: the places looked at along the line to the
+# other skin, the directions of the rays, how many must agree, and the most negative readings looked into, deepest first.
+PLACES = (0.1, 0.3, 0.5, 0.7, 0.9)
+RAYS = ((0.13, 0.41, 0.9), (-0.37, 0.22, 0.9), (0.05, -0.6, 0.8), (0.7, 0.1, 0.7), (-0.2, -0.3, -0.93), (0.6, -0.3, -0.7),
+        (-0.8, 0.2, 0.5))
+RAYS_AGREE, MOST_CROSSINGS = 4, 300
 START_MM, SPLIT_MM = 3 * MESH_MM, 1.0     # where searches start (see above); mesh triangles split to this for finding it
 
 
@@ -445,7 +455,7 @@ class Body:
         if len(roots) != 1 or len(flat) != 1:
             self.failures.append(f"{len(flat)} flat faces, {len(roots)} of them the root in its plane; only "
                                  "the root may be flat")
-        self.edges = cKDTree(planned.edges)
+        self.edges, self.cutters = cKDTree(planned.edges), None
 
         def cell(points):
             h = outer.height(points) - planned.start
@@ -532,6 +542,53 @@ class Body:
             out[rows] = np.where(inside == False, -dist, dist)  # noqa: E712
         return out
 
+    def layers(self, points):
+        """How many times over the solid holds each point: 0 in air, 1 in material, anything else where its skins have
+        passed through each other. NaN where under RAYS_AGREE of the RAYS agree."""
+        from OCP.BRepAdaptor import BRepAdaptor_Surface
+        from OCP.IntCurvesFace import IntCurvesFace_Intersector
+        from OCP.TopAbs import TopAbs_REVERSED
+        from OCP.gp import gp_Dir, gp_Lin, gp_Pnt, gp_Vec
+
+        if self.cutters is None:
+            self.cutters = [(IntCurvesFace_Intersector(face, 1e-9), BRepAdaptor_Surface(face),
+                             -1.0 if face.Orientation() == TopAbs_REVERSED else 1.0) for face in parts(self.shape, "face")]
+        out = np.full(len(points), np.nan)
+        for i, point in enumerate(points):
+            counts = []
+            for ray in RAYS:
+                ray, count = np.array(ray) / np.linalg.norm(ray), 0
+                for cutter, surface, side in self.cutters:
+                    cutter.Perform(gp_Lin(gp_Pnt(*map(float, point)), gp_Dir(*map(float, ray))), 0.0, 1e5)
+                    for n in range(1, cutter.NbPnt() + 1):
+                        p, a, b = gp_Pnt(), gp_Vec(), gp_Vec()
+                        surface.D1(cutter.UParameter(n), cutter.VParameter(n), p, a, b)
+                        a, b = (np.array([v.X(), v.Y(), v.Z()]) for v in (a, b))
+                        count += int(np.sign(side * np.cross(a, b) @ ray))              # out of the solid, or into it
+                counts.append(count)
+            most = max(set(counts), key=counts.count)
+            if counts.count(most) >= RAYS_AGREE:
+                out[i] = most
+        return out
+
+    def toward_other_skin(self, points, owner, skin):
+        """layers() at the PLACES along the line from each point to the nearest point of the other skin, (n, places)."""
+        out = []
+        for point, own in zip(points, owner):
+            others = [n for n in range(len(self.faces)) if skin[n] >= 0 and skin[n] != skin[own]]
+            foot = self.nearest_by_opencascade(point, [self.faces[n] for n in others])
+            out.append(self.layers(point + np.array(PLACES)[:, None] * (foot - point)))
+        return np.array(out).reshape(-1, len(PLACES))
+
+    def nearest_by_opencascade(self, point, faces):
+        from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeVertex
+        from OCP.BRepExtrema import BRepExtrema_DistShapeShape
+        from OCP.gp import gp_Pnt
+
+        found = min((BRepExtrema_DistShapeShape(BRepBuilderAPI_MakeVertex(gp_Pnt(*map(float, point))).Vertex(), face.shape)
+                     for face in faces), key=lambda found: found.Value()).PointOnShape2(1)
+        return np.array([found.X(), found.Y(), found.Z()])
+
     def distance_by_opencascade(self, points, faces):
         from OCP.BRep import BRep_Builder
         from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeVertex
@@ -615,7 +672,9 @@ def check_body(shape, planned, outer):
             if missing:
                 body.failures.append(f"no face is the cap's {missing[0]} skin")
             else:
-                thin_skins(body, cap, body.apart(cap, owner, skin), thick[skin[owner], rows], heights(cap)[1])
+                apart = body.apart(cap, owner, skin)
+                crossed = crossed_skins(body, cap, owner, skin, apart)
+                thin_skins(body, cap, apart, crossed, thick[skin[owner], rows], heights(cap)[1])
     else:
         body.failures.append("the body has no cap")
     if len(planned.checks):
@@ -634,9 +693,28 @@ def cap_skins(off, owner, faces):
     return skin
 
 
-def thin_skins(body, points, apart, intended, names):
+def crossed_skins(body, points, owner, skin, apart):
+    """Which points lie where the cap's skins have crossed. A negative reading alone does not say: across a groove between
+    two ridges it is negative too. One that cannot be told apart counts as crossed. The ridges go in the report."""
+    crossed, negative = apart < 0, np.flatnonzero(apart < 0)
+    looked = negative[np.argsort(apart[negative], kind="stable")][:MOST_CROSSINGS]
+    layers = body.toward_other_skin(points[looked], owner[looked], skin)
+    ridge = ((layers == 0) | (layers == 1)).all(axis=1)
+    crossed[looked[ridge]] = False
+    ridges, found = looked[ridge], {}
+    for row in layers[ridge].astype(int).tolist():
+        found[str(row)] = found.get(str(row), 0) + 1
+    body.record["facing_ridges"] = {
+        "points": len(ridges), "largest_reading_mm": float(-apart[ridges[0]]) if len(ridges) else None,
+        "largest_at": points[ridges[0]].round(3).tolist() if len(ridges) else None,
+        "in_material_at_places": found, "negative_readings": len(negative), "looked_into": len(looked)}
+    return crossed
+
+
+def thin_skins(body, points, apart, crossed, intended, names):
     """Judge how far apart the cap's two skins are against the intended thickness there. Where that is under
-    THIN_FROM_MM, close to the shared edges and the tip, a share of it means little, so only a crossing is judged."""
+    THIN_FROM_MM, close to the shared edges and the tip, a share of it means little, so only a crossing is judged. A
+    reading across a groove (crossed_skins) is no thickness: how deep a groove may be is for the cap's shape to limit."""
     held = intended >= THIN_FROM_MM
     share = np.where(held, apart / np.maximum(intended, 1e-12), np.inf)
     record = {}
@@ -651,7 +729,7 @@ def thin_skins(body, points, apart, intended, names):
                         "apart_there_mm": float(apart[worst])}
     body.record["cap_skins_apart"] = record
     thin = held & (apart >= 0) & (share < THIN_FRACTION)
-    for wrong, text in ((apart < 0, "the cap's skins cross"),
+    for wrong, text in ((crossed, "the cap's skins cross"),
                         (thin, f"the cap's skins are under {THIN_FRACTION:g} of the intended thickness apart")):
         if wrong.any():
             body.failures.append(worst_of(apart, wrong, points, text))

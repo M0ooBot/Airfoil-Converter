@@ -545,6 +545,11 @@ def wafer_point(u, v, dent=0.0):
 
 def wafer(dent=0.0):
     """The solid, both skins dented alike, toward each other."""
+    return two_skins(lambda u, v: wafer_point(u, v, dent))
+
+
+def two_skins(point, us=np.linspace(0, 1, 49), vs=np.linspace(-1, 1, 49)):
+    """The solid between a skin through point(u, v) and its mirror image in the plane y = 0, closed by its flat root."""
     from OCP.BRepBuilderAPI import (BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakeSolid,
                                     BRepBuilderAPI_MakeWire, BRepBuilderAPI_Sewing)
     from OCP.GeomAPI import GeomAPI_PointsToBSplineSurface
@@ -553,12 +558,11 @@ def wafer(dent=0.0):
     from OCP.gp import gp_Pnt
 
     sew, root = BRepBuilderAPI_Sewing(1e-6), BRepBuilderAPI_MakeWire()
-    us, vs = np.linspace(0, 1, 49), np.linspace(-1, 1, 49)
     for flip in (1, -1):
         grid = TColgp_Array2OfPnt(1, len(us), 1, len(vs))
         for i, u in enumerate(us):
             for j, v in enumerate(vs):
-                grid.SetValue(i + 1, j + 1, gp_Pnt(*map(float, wafer_point(u, v, dent) * [1, flip, 1])))
+                grid.SetValue(i + 1, j + 1, gp_Pnt(*map(float, point(u, v) * [1, flip, 1])))
         fit = GeomAPI_PointsToBSplineSurface()
         fit.Interpolate(grid)
         surface = fit.Surface()
@@ -602,7 +606,7 @@ def cap_of_wafer(checker):
     return wafer_cap()
 
 
-def check_wafer(dent, cap, monkeypatch):
+def check_wafer(dent, cap, monkeypatch, solid=None):
     monkeypatch.setitem(check_step.CELLS_MM, "cap", 0.25)
     monkeypatch.setitem(check_step.CELLS_MM, "crest", 0.25)
     nose = np.array([wafer_point(u, -1.0) for u in np.linspace(0, 1, 100)])
@@ -610,7 +614,7 @@ def check_wafer(dent, cap, monkeypatch):
                        for v in np.linspace(-0.9, 0.9, 13) for flip in (1, -1)])
     plan = SimpleNamespace(name="wafer", d=1.0, start=-0.5, reach=H + 0.5, tip=np.array([-H, 0.0, 0.0]), faces=3,
                            edges=np.vstack([nose, nose * [1, 1, -1]]), checks=checks, off_cap=cap.off)
-    return check_step.check_body(wafer(dent), plan, Around())
+    return check_step.check_body(solid or wafer(dent), plan, Around())
 
 
 def test_the_intended_cap_is_measured_signed_to_each_skin(cap_of_wafer):
@@ -758,6 +762,67 @@ def test_a_skin_cut_in_any_other_way_fails(monkeypatch):
                                   "lower half of section 3"]
     miscounted = check_leaf(monkeypatch, leaf(), body={"faces": 3, "edges": 5, "vertices": 3})
     assert len(miscounted.failures) == 1 and "and not cut at its sections" in miscounted.failures[0]
+
+
+@pytest.fixture
+def general(monkeypatch):
+    """The general checker alone: the spike's calls every negative reading a crossing."""
+    pytest.importorskip("OCP")
+    monkeypatch.setitem(globals(), "check_step", step_check)
+    monkeypatch.setattr(step_check, "SHAPE_MM", 1.0)                       # so that the skins alone are judged
+    monkeypatch.setattr(step_check, "CREST_SHAPE_MM", 1.0)
+
+
+@pytest.mark.parametrize("by", [0.02, 0.005, 0.002])
+def test_skins_that_cross_by_a_hair_fail(general, monkeypatch, by):
+    # past each other by that much over about 1.5 by 2 mm, a third of the way under the top
+    def point(u, v):
+        x, y, z = wafer_point(u, v)
+        share = math.exp(-((u - 0.6) * H / 1.0) ** 4 - (v * CHORD / 2 / 1.4) ** 4)
+        return np.array([x, (1 - share) * y - share * by / 2, z])
+
+    body = check_wafer(0.0, wafer_cap(), monkeypatch, two_skins(point, np.linspace(0, 1, 97), np.linspace(-1, 1, 97)))
+    text = next(text for text in body.failures if "the cap's skins cross" in text)
+    assert float(text.split(": ")[1].split(" mm")[0]) == pytest.approx(-by, abs=6e-4)
+    told = body.record["facing_ridges"]
+    assert told["negative_readings"] >= 10 and told["points"] < 0.5 * told["negative_readings"]
+
+
+def ridged_point(u, v):
+    """The wafer with a ridge along each skin's top, 0.02 mm at the most over the line where the two skins meet, and so an
+    open groove between them: what SolidWorks leaves beside the tip."""
+    x, y, z = wafer_point(u, v)
+    w = (1 - u) / 0.005
+    return np.array([x - 0.02 * (1 - v * v) * w * math.exp(1 - w), y, z])
+
+
+def test_two_ridges_with_air_between_are_reported_not_failed(general, monkeypatch):
+    fine = np.r_[0.0, np.linspace(0.0005, 0.03, 60), np.geomspace(0.033, 1.0, 30)]
+    body = check_wafer(0.0, wafer_cap(), monkeypatch, two_skins(ridged_point, (1 - fine)[::-1]))
+    assert body.failures == []
+    # points on the groove's two walls, whether or not the sampling met them
+    walls = np.array([ridged_point(1 - w, v) * [1, flip, 1] for w in (0.001, 0.002, 0.003) for v in (-0.5, 0.0, 0.4)
+                      for flip in (1, -1)])
+    skin = np.array(body.record["cap_skin_of_each_face"])
+    upper = next(n for n, face in enumerate(body.faces) if skin[n] >= 0 and face.near[:, 1].mean() > 0)
+    owner = np.where(walls[:, 1] > 0, upper, 1 - upper)
+    apart = body.apart(walls, owner, skin)
+    assert (apart < 0).sum() >= 6 and apart.min() < -0.001                 # they read like a crossing
+    crossed = step_check.crossed_skins(body, walls, owner, skin, apart)
+    told = body.record["facing_ridges"]
+    assert not crossed.any() and told["points"] == (apart < 0).sum()
+    assert told["largest_reading_mm"] == pytest.approx(-apart.min()) and "[0, 0, 0, 0, 0]" in told["in_material_at_places"]
+    # one that the rays cannot tell counts as crossed, and so do those past the number looked into
+    monkeypatch.setattr(step_check, "MOST_CROSSINGS", 2)
+    assert step_check.crossed_skins(body, walls, owner, skin, apart).sum() == (apart < 0).sum() - 2
+    monkeypatch.setattr(step_check, "RAYS_AGREE", len(step_check.RAYS) + 1)
+    assert step_check.crossed_skins(body, walls, owner, skin, apart).sum() == (apart < 0).sum()
+
+
+def test_layers_count_material_and_air(general, monkeypatch):
+    body = check_wafer(0.0, wafer_cap(), monkeypatch)
+    inside, above, beyond = [-3.0, 0.0, 0.5], [-3.0, 1.0, 0.5], [-7.0, 0.0, 0.0]
+    assert body.layers(np.array([inside, above, beyond])).tolist() == [1.0, 0.0, 0.0]
 
 
 ARC, SAG = 40.0, 37.0             # two arcs of radius ARC, centres SAG either side of the chord: sharp at both ends
