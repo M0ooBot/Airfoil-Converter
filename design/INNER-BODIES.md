@@ -162,7 +162,7 @@ How the rules were read where they left room:
   proven for a sharp one only. The refusal names the depth from which the edge is sharp all along, or says that the offset
   runs out first. The other body of its pair is made as if asked for alone. An offset closes a blunt edge only at a depth of about 0.57 times the edge's thickness on
   NACA 0012 (more where the skins meet it at a wider angle), so a 1.5 mm edge refuses 0.8 mm, and the FW locked-nose wing,
-  whose fin_s025 to fin_s028 stay blunt, refuses offsets up to 0.4 mm.
+  whose sections round fin_s028 close last, refuses offsets under 0.42 mm.
 - **No top seam given** means the cap may start anywhere on the wing.
 - **The deepest offset that works** is looked for at the lowest place a cap may start (at the pinned start, if any) where the
   wing's stations get no thicker and no longer from there to the tip. Elsewhere, a wing thickest mid-span say, the whole
