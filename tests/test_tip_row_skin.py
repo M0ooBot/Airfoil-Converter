@@ -441,6 +441,31 @@ def test_an_edge_the_span_takes_past_shut_between_stations_counts_as_crossed():
     assert wing.deepest(4.4) <= 0.5 * height          # it read 3.91 mm in a section 3.59 mm thick
 
 
+@pytest.mark.parametrize("flip", [False, True])
+def test_an_edge_past_shut_only_near_one_station_counts_as_crossed(flip):
+    # open a little again at the sixth station: past shut over less than half the gap, on the side of the shut one
+    gaps = [2.0, 1.5, 1.0, 0.5, 0.0, 0.1, 0.2][::-1 if flip else 1]
+    wing = wing_of(straight(np.linspace(0.0, 300.0, 7), chord=lambda s: 150.0, camber=0.03, thick=0.5,
+                            strip=lambda s: gaps[round(s / 50.0)]))
+    crossed = [at for at in np.linspace(0.05, 5.95, 119) if outer_file._crossing(
+        wing.plane_at(at).to_2d(wing.skin.wing.surface.points_at(np.array([at]))[0]))]
+    assert crossed and (min(crossed) > 1.5 if flip else max(crossed) < 4.5)
+    assert wing.skin.crossed
+
+
+def test_an_edge_past_shut_up_a_winglet_is_seen_in_its_own_frame():
+    # the edge shuts on the upright part, which the root's plane sees end on
+    sections, kinds = bent(6)
+    nose, gaps = sections[-3][HALF], (1.0, 0.5, 0.0, 0.0, 0.0)
+    sections = [*straight((0.0, 20.0, 40.0), chord=lambda s: 60.0, strip=1.5),
+                *(place(loop(60.0, strip=1.5), points[HALF], turn)
+                  for points, turn in zip(sections[3:9], np.linspace(0.0, math.pi / 2, 7)[1:])),
+                *(place(loop(60.0, strip=gap), nose + 15.0 * (n + 1) * UP, math.pi / 2) for n, gap in enumerate(gaps))]
+    wing = wing_of(sections, ["wing"] * 3 + ["winglet"] * 11)
+    assert not any(outer_file._crossing(plane.to_2d(loop)) for plane, loop in zip(wing.planes, wing.outer.points))
+    assert wing.skin.crossed
+
+
 def test_a_section_leaning_past_upright_is_read_in_its_own_frame():
     # a winglet curling inboard past upright, its skins crossed by a hair at the edge
     leans = np.radians(np.linspace(0.0, 120.0, 7))
@@ -587,11 +612,10 @@ def test_a_failed_section_ends_the_body_only_where_no_wing_follows(cone, monkeyp
 
 
 @pytest.mark.parametrize("stations, message", [
-    ((0,), "No inner section at s00 with an offset of 2.5 mm: does not close. An offset of 2.52 mm builds there"),
-    (range(8), "An offset of 2.5 mm is refused at s00, in the centre plane: does not close. An offset of 2.52 mm "
-               "builds there"),
+    ((0,), "No inner section at s00 with an offset of 2.5 mm: does not close"),
+    (range(8), "An offset of 2.5 mm is refused at s00, in the centre plane: does not close"),
 ])
-def test_a_refusal_under_a_depth_that_builds_says_so(cone, monkeypatch, stations, message):
+def test_a_refusal_under_a_depth_that_builds_carries_it(cone, monkeypatch, stations, message):
     # refusals can come in a window under depths that build; the deepest that works, found by halving, is under it
     real = row_skin.OuterWing.station
 
@@ -604,19 +628,21 @@ def test_a_refusal_under_a_depth_that_builds_says_so(cone, monkeypatch, stations
     with pytest.raises(offset.OffsetRefusal) as refusal:
         cone.offset(2.5)
     assert str(refusal.value) == message
+    assert refusal.value.station == 0 and refusal.value.past_window_mm == 2.52
 
 
-def test_a_piece_between_two_crossings_that_reads_a_hair_short_is_kept(monkeypatch):
+@pytest.mark.parametrize("d", [2.9762, 2.9758281735059118])
+def test_a_piece_between_two_crossings_that_reads_a_hair_short_is_kept(monkeypatch, d):
     # USA 35B at 130 mm, 2.98 mm in: just past the nose the offset folds back by about a micrometre, and the piece
     # left between two crossings reads short by a hair (under 0.5 um) on most of its points; dropping it left the
-    # section open
+    # section open. At the first depth sampling the piece more closely is enough, at the second it has to be kept too.
     monkeypatch.setitem(globals(), "HALF", 240)
     with np.load(Path(__file__).with_name("s1221-usa35b-profiles.npz")) as data:
         profile = data["usa35b"]
     wing = wing_of([place(c * profile, f * (150.0 * OUTBOARD + 60.0 * AFT))
                     for c, f in zip((130.0, 120.0, 110.0, 100.0), np.linspace(0.0, 1.0, 4))])
-    section = wing.station(0, 2.9762)
-    assert np.abs(wing.skin.wall(section["points"]) - 2.9762).max() < offset.NEARLY_CLEAR_MM
+    section = wing.station(0, d)
+    assert np.abs(wing.skin.wall(section["points"]) - d).max() < offset.NEARLY_CLEAR_MM
 
 
 def test_a_section_that_is_lost_is_not_taken_for_the_end(cone, monkeypatch):

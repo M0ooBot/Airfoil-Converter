@@ -233,8 +233,9 @@ class Depth:
         """The four conditions on a cap started on a plane (reach None: REACH_CHORDS of the chord there): what it
         measures, and what it misses. first stops at the first miss."""
         if min(self.room(base), self.sampled(base)) <= 0:
-            return {"fits": False, "reach_mm": float(reach or 0.0), "end_below_run_out_mm": self.room(base),
-                    "misses": [f"the offset runs out {self.room(base):.2f} mm above the start"]}
+            room = self.room(base)
+            return {"fits": False, "reach_mm": float(reach or 0.0), "end_below_run_out_mm": room,
+                    "misses": [f"the offset runs out {abs(room):.2f} mm {'above' if room > 0 else 'below'} the start"]}
         found = self.measure(base)
         found["reach_mm"] = REACH_CHORDS * found["chord_mm"] if reach is None else float(reach)
         found["reach_chords"] = found["reach_mm"] / found["chord_mm"]
@@ -242,11 +243,13 @@ class Depth:
         misses = []
         if found["thick_mm"] < MIN_THICK_MM:
             misses.append(f"it is {found['thick_mm']:.2f} mm thick at the start, under {MIN_THICK_MM:g}")
-        if found["end_below_run_out_mm"] < END_BELOW_MM:
-            misses.append(f"the cap would end {found['end_below_run_out_mm']:.2f} mm below where the offset runs out, "
-                          f"under {END_BELOW_MM:g}")
+        below = found["end_below_run_out_mm"]
+        if below <= 0:
+            misses.append(f"the cap would end {-below:.2f} mm past where the offset runs out")
+        elif below < END_BELOW_MM:
+            misses.append(f"the cap would end {below:.2f} mm below where the offset runs out, under {END_BELOW_MM:g}")
         found["fits"] = found["reach_mm"] < min(self.room(base), self.sampled(base))
-        if not found["fits"]:
+        if not found["fits"] and below > 0:
             misses.append("there are no offset sections up to the cap's end")
         if not (misses and first) and found["fits"]:
             found["outline_radius_mm"] = self.outline_radius(base, found["reach_mm"])
@@ -400,7 +403,7 @@ def place(depths, partners=frozenset(), *, seam=None, start=None, reaches=None):
         if not found[depth.d]["fits"]:
             raise offset.OffsetRefusal(f"The {depth.d:g} mm offset runs out {depth.room(base):.2f} mm above the cap's "
                                        f"start, short of its {found[depth.d]['reach_mm']:.2f} mm reach")
-        if seam is not None and start < seam:
+        if seam is not None and start < seam - 1e-9:       # more than a rounding of its position
             found[depth.d]["misses"].append("the cap starts below the top print seam")
     return start, base, found, needs_camber(depths, base)
 
@@ -435,7 +438,8 @@ def _furthest(depths, partners, seam, reaches):
         z = _narrow(good, z, beyond)
     if z is None:
         found = _reaches(depths, partners, lead.wing.plane_at(lead.position(floor)), reaches)
-        why = "; ".join(f"at {d:g} mm, {m}" for d, f in found.items() for m in f["misses"])
+        missed = {d: ", and ".join(f["misses"]) for d, f in found.items() if f["misses"]}
+        why = "; ".join(f"at {d:g} mm deep {m}" if len(depths) > 1 else m for d, m in missed.items())
         raise offset.OffsetRefusal("No cap start " + ("above the top print seam" if seam else "on the wing")
                                    + f" works. At the lowest, {why}")
     return lead.position(z)

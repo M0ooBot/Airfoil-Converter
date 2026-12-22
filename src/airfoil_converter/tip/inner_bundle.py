@@ -227,7 +227,11 @@ def _refusal(reason, deepest):
         entry["why_no_deepest"] = (
             "depth is not the cause, so no other depth is looked for" if "Depth is not the cause" in reason else
             "a shallower offset leaves the trailing edge blunter still; the reason names the depth it is sharp from"
-            if "sharp from" in reason else "no shallower offset leaves room for a closing cap")
+            if "sharp from" in reason else
+            "a shallower offset leaves the trailing edge blunter still, and a deeper one runs out before it is sharp"
+            if "before that edge is sharp" in reason else
+            "every offset leaves no room for a closing cap or a blunt trailing edge"
+            if "sharp trailing edge either" in reason else "no shallower offset leaves room for a closing cap")
     return entry
 
 

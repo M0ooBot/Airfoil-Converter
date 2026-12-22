@@ -9,13 +9,12 @@ from __future__ import annotations
 
 import contextlib
 import math
-import re
 from dataclasses import dataclass, field
 
 import numpy as np
 
 from .. import export, geometry, writer
-from . import closing, inner, offset, rounding
+from . import closing, inner, offset, rounding, row_skin
 from .closing import CLOSE_AT
 
 # Guide fractions on each skin. The outer wing's 47.5 and 50 % are 45 and 55 % here: a guide within GUIDE_CLEAR of where
@@ -117,39 +116,52 @@ def build(wing, depths, *, pairs=(), top_seam=None, starts=None, reaches=None, n
     result = Result({}, {}, [])
 
     def refuse(d, why, also=None):
-        window = re.search(r"An offset of ([0-9.]+) mm builds there", str(why))
-        if window and also is None:
-            # refused inside a window of depths that a deeper offset is past: that depth is the one to name
-            also, result.deepest[d] = "", float(window.group(1))
         if also is None:
-            deepest = result.deepest[d] = deepest_offset(wing, seam, pins.get(d), reaches.get(d), radii[d], below=d)
-            also = f"The deepest offset that works is {deepest:.2f} mm" if deepest else \
-                "No shallower offset leaves room for a closing cap there either"
+            asked = seam, pins.get(d), reaches.get(d), radii[d]
+            past = getattr(why, "past_window_mm", None)
+            if past and works(wing, past, *asked):
+                # refused inside a window of depths that a deeper offset is past: that depth is the one to name
+                result.deepest[d], also = past, f"An offset of {past:.2f} mm works"
+            else:
+                deepest = result.deepest[d] = deepest_offset(wing, *asked, below=d, station=getattr(why, "station", None))
+                also = f"The deepest offset that works is {deepest:.2f} mm" if deepest else \
+                    "No shallower offset leaves room for a closing cap there either" if not wing.skin.blunt else \
+                    "No shallower offset leaves both room for a closing cap there and a sharp trailing edge either"
         result.refused[d] = f"{d:g} mm: {why}." + (f" {also}" if also else "")
         note(f"refused {result.refused[d]}")
 
     def make(members, nested, start):
-        """Place the caps of depths that share a start, and close each body."""
+        """Place the caps of depths that share a start, and close each body. Raises BluntEdge for the first of them with
+        a blunt edge, and OffsetRefusal where they cannot share a start; then none of them is kept."""
         depths_here = [made[d][1] for d in members]
         own = {d: reaches[d] for d in members if d in reaches}
         placed = closing.place(depths_here, nested, seam=seam, start=start, reaches=own)
+        for d in members:                                 # before the guides, which are laid out for a sharp edge
+            if blunt := _blunt_sections(*made[d], placed):
+                raise _blunt(wing, d, blunt)
         if start is None:
             again = lambda position: closing.place(depths_here, nested, seam=seam, start=position, reaches=own)  # noqa
-            placed = _as_built(placed, again, lambda p: _guides_hold(p, depths_here, fractions, turn_limit_deg),
-                               depths_here[0], seam, note)
+            holds = lambda p: not any(_blunt_sections(*made[d], p) for d in members) and _guides_hold(  # noqa: E731
+                p, depths_here, fractions, turn_limit_deg)
+            placed = _as_built(placed, again, holds, depths_here[0], seam, note)
+        closed, gaps, failed = {}, [], []
         for d in members:
             try:
-                shallower = [result.bodies[e] for e in members if e < d and e in result.bodies
-                             and frozenset((d, e)) in nested]
+                shallower = [closed[e] for e in members if e < d and e in closed and frozenset((d, e)) in nested]
                 close = lambda: _close(wing, *made[d], placed, fractions, turn_limit_deg, note)  # noqa: E731, B023
-                result.bodies[d], gaps = _nested(close, shallower, made[d][1], placed, d in reaches, note)
-                result.pairs += gaps
-            except BluntEdge as error:
-                refuse(d, error, also="")
+                drawn = lambda p: _guides_hold(p, [made[d][1]], fractions, turn_limit_deg)  # noqa: E731, B023
+                closed[d], found = _nested(close, shallower, made[d][1], placed, d in reaches, note, drawn)
+                gaps += found
+            except (BluntEdge, ClearanceLost):
+                raise
             except rounding.RoundingRefusal as error:
-                refuse(d, error)
+                failed.append((d, error, None))
             except offset.OffsetRefusal as error:
-                refuse(d, error, also="Depth is not the cause: at this depth there is room for a closing cap")
+                failed.append((d, error, "Depth is not the cause: at this depth there is room for a closing cap"))
+        result.bodies.update(closed)
+        result.pairs += gaps
+        for d, error, also in failed:
+            refuse(d, error, also)
 
     with _minimum_step(1.01 * STEP_MM):          # so that rounding a row cannot bring two closer than STEP_MM
         made = {}
@@ -158,42 +170,54 @@ def build(wing, depths, *, pairs=(), top_seam=None, starts=None, reaches=None, n
                 if not wing.holds(wing.planes[0], d, 0.0):
                     raise offset.OffsetRefusal("The offset leaves no section in the centre plane")
                 body = wing.offset(d)
-                made[d] = body, closing.Depth(wing, d, body.end, radii[d])
                 note(f"{d:g} mm: offset, ends near {wing.outer.names[round(body.end)]}")
+                # no cap starts lower than this, so every one of these sections would be in the body
+                if blunt := [s for s in body.sections if s["blunt"] and s["start"] <= pins.get(d, seam or 0.0)]:
+                    raise _blunt(wing, d, blunt)
+                made[d] = body, closing.Depth(wing, d, body.end, radii[d])
+            except BluntEdge as error:
+                refuse(d, error, also="")
             except offset.OffsetRefusal as error:
                 refuse(d, error)
         for group in _groups(depths, partners):
-            members = [d for d in group if d in made]
-            if len(members) < 2:
-                singles = members
-            else:
+            members, split = [d for d in group if d in made], False
+            while len(members) > 1 and not split:
                 try:
                     make(members, partners, next((pins[d] for d in members if d in pins), None))
-                    singles = []
+                    break
+                except BluntEdge as error:                # the others go on without it
+                    refuse(error.depth_mm, error, also="")
+                    members.remove(error.depth_mm)
                 except offset.OffsetRefusal as error:
                     # the pair cannot share a start: each body is made on its own, as if asked for alone
                     note(f"pairs of {', '.join(f'{d:g}' for d in members)} mm split: {error}")
-                    singles = members
+                    split = True
                     for pair in sorted(sorted(p) for p in partners if p <= set(members)):
                         result.pairs.append({"depths_mm": pair, "split": True, "passes": False,
                                              "least_gap_in_caps_mm": None, "why": f"no shared start: {error}"})
-            for d in singles:
+            for d in members if split or len(members) == 1 else ():
                 try:
                     make([d], frozenset(), pins.get(d))
-                except rounding.RoundingRefusal as error:
-                    refuse(d, error)
+                except BluntEdge as error:
+                    refuse(d, error, also="")
                 except offset.OffsetRefusal as error:
                     refuse(d, error)
-                if d in result.bodies and len(members) > 1:
+                if d in result.bodies and split:
                     body = result.bodies[d]
                     body.notes = (*body.notes, "Built on its own: its pair could not share a cap start")
     result.pairs.sort(key=lambda pair: pair["depths_mm"])
     return result
 
 
-def _nested(close, shallower, depth, placed, pinned, note):
+class ClearanceLost(offset.OffsetRefusal):
+    """Two caps as drawn that cannot keep their pair's clearance."""
+
+
+def _nested(close, shallower, depth, placed, pinned, note, holds):
     """A closed body and its gap to each shallower body of a pair. Where the drawn curves lose the clearance the plan
-    kept, the cap is shortened a little more, unless its reach is pinned: then the pair is only marked as failing."""
+    kept, the cap is shortened a little more, unless its reach is pinned: then the pair is only marked as failing.
+    holds says whether a placing's guides can be drawn as built; a shortened cap is asked again. Raises ClearanceLost
+    where shortening does not help."""
     _, base, measures, _ = placed
     for _ in range(SHORTEN_TRIES):
         body = close()
@@ -205,7 +229,9 @@ def _nested(close, shallower, depth, placed, pinned, note):
         note(f"{depth.d:g} mm: gap {min(gap['least_gap_in_caps_mm'] for gap in gaps):.4f} mm, reach cut to {reach:.2f}")
         measures[depth.d] = {**depth.judge(base, reach),
                              "shortened_from_mm": before.get("shortened_from_mm", before["reach_mm"])}
-    raise offset.OffsetRefusal("The drawn cap does not keep the pair's clearance")
+        if "guides_as_built" in before:                   # a default start
+            measures[depth.d]["guides_as_built"] = before["guides_as_built"] and holds(placed)
+    raise ClearanceLost(f"The {depth.d:g} mm cap as drawn does not keep the pair's clearance")
 
 
 def _request(wing, depths, pairs, starts, reaches, nose_radius, fractions):
@@ -263,15 +289,20 @@ def has_room(wing, d, seam=None, start=None, reach=None, radius=None, outline=Tr
                                    outline=outline)
         if not outline:
             return True                  # the search below is the whole answer
-        k = int(floor)
-        limit = wing._limit(d)
-        if k > limit or not wing.holds(wing.planes[k], d, float(k)):
-            return False
-        depth = closing.Depth(wing, d, wing._end(k, d, limit)[0], radius)
-        closing.place([depth], seam=seam, reaches={} if reach is None else {depth.d: reach})
+        _searched(wing, d, seam, reach, radius)
         return True
     except offset.OffsetRefusal:
         return False
+
+
+def _searched(wing, d, seam, reach, radius):
+    """The whole search for the start of a cap: its closing.Depth, position and reach. Raises OffsetRefusal for none."""
+    k, limit = int(seam or 0.0), wing._limit(d)
+    if k > limit or not wing.holds(wing.planes[k], d, float(k)):
+        raise offset.OffsetRefusal("The offset has run out at the lowest place a cap may start")
+    depth = closing.Depth(wing, d, wing._end(k, d, limit)[0], radius)
+    at, _, found, _ = closing.place([depth], seam=seam, reaches={} if reach is None else {depth.d: reach})
+    return depth, at, found[depth.d]["reach_mm"]
 
 
 # A station may be this much thicker or longer than the one before and the wing still count as thinning outward.
@@ -295,22 +326,72 @@ def thins_outward(wing, floor):
     return bool((np.diff(sizes, axis=0) <= THINNING_SLACK * sizes[:-1]).all())
 
 
-def deepest_offset(wing, seam=None, start=None, reach=None, radius=None, below=math.inf):
-    """The deepest offset under a depth, in hundredths of a mm, with room for its cap, or None.
+def deepest_offset(wing, seam=None, start=None, reach=None, radius=None, below=math.inf, station=None):
+    """The deepest offset under a depth, in hundredths of a mm, that works, or None. station is one that refused the
+    depth, so it has to build there too.
 
-    Found on the conditions that take a section or two to check, and only then on the outline."""
+    Found on the conditions that take a section or two to check, and only then on the outline. A blunt edge is looked
+    for last: where the deepest with room has one, so has every shallower offset."""
     if not math.isfinite(below):
         below = wing.deepest(0.0) + 0.01
     high = math.ceil(100 * below - 1e-6)
     for outline in (False, True):
-        works = lambda steps: has_room(wing, steps / 100, seam, start, reach, radius, outline)  # noqa: E731, B023
-        if outline and (high == 1 or works(high - 1)):
+        fits = lambda steps: (has_room(wing, steps / 100, seam, start, reach, radius, outline)  # noqa: E731
+                              and (station is None or wing.builds(station, steps)))  # noqa: B023
+        if outline and (high == 1 or fits(high - 1)):
             break
         low = 0
         while high - low > 1:
             middle = (low + high) // 2
-            low, high = (middle, high) if works(middle) else (low, middle)
-    return (high - 1) / 100 if high > 1 else None
+            low, high = (middle, high) if fits(middle) else (low, middle)
+    found = (high - 1) / 100
+    return found if high > 1 and not edge_blunt(wing, found, seam, start, reach, radius) else None
+
+
+def works(wing, d, seam=None, start=None, reach=None, radius=None):
+    """Whether an offset leaves room for a closing cap on a sharp trailing edge."""
+    return has_room(wing, d, seam, start, reach, radius) and not edge_blunt(wing, d, seam, start, reach, radius)
+
+
+def edge_blunt(wing, d, seam=None, start=None, reach=None, radius=None):
+    """Whether an offset that has room leaves its trailing edge blunt below its cap's end, at the stations where the
+    edge should be the last to close."""
+    if not wing.skin.blunt:
+        return False
+    floor = start if start is not None else seam or 0.0
+    if start is not None or thins_outward(wing, floor):
+        depth, at = closing.Depth(wing, d, wing.last, radius), floor
+        reach = reach or closing.REACH_CHORDS * closing._frame2(depth._sample(at))[3]
+    else:
+        depth, at, reach = _searched(wing, d, seam, reach, radius)
+    end = closing.Cap(depth, at, reach, False).plane(reach)[1]
+    closes = closing_depths(wing)[:int(end) + 1]
+    for k in np.argsort(-closes, kind="stable")[:BLUNT_SECTIONS]:
+        with contextlib.suppress(offset.OffsetRefusal):
+            section = wing.station(int(k), d)
+            if section is not None and section["blunt"]:
+                return True
+    return False
+
+
+def closing_depths(wing):
+    """About how deep an offset has to be at each station for its trailing edge to be sharp: each corner of the strip
+    moves along it by the depth over the tangent of half its angle."""
+    out = np.zeros(len(wing.planes))
+    for k, (plane, loop) in enumerate(zip(wing.planes, wing.outer.points)):
+        flat = plane.to_2d(loop)
+        strip = flat[-1] - flat[0]
+        width = float(np.linalg.norm(strip))
+        if width <= row_skin.STRIP_OPEN_MM:
+            continue
+        nose, closed = wing.outer.nose_index, 0.0
+        for skin, along in ((flat[:nose + 1], strip), (flat[nose:][::-1], -strip)):
+            away = np.linalg.norm(skin - skin[0], axis=1)
+            ahead = skin[min(int(np.searchsorted(away, width)), len(skin) - 1)] - skin[0]    # over about the strip's width
+            angle = math.acos(np.clip(ahead @ along / (np.linalg.norm(ahead) * width), -1.0, 1.0))
+            closed += 1 / math.tan(0.5 * angle)
+        out[k] = width / closed
+    return out
 
 
 # ---------------------------------------------------------------- one closed body
@@ -400,39 +481,64 @@ def _close(wing, body, depth, placed, fractions, turn_limit, note):
 
 
 class BluntEdge(offset.OffsetRefusal):
-    """The inner trailing edge would be blunt; sharp_from_mm is the shallowest depth from which it is sharp."""
+    """The inner trailing edge would be blunt at depth_mm; sharp_from_mm is the shallowest depth from which it is sharp,
+    None where the offset runs out first."""
 
 
+# The depth at which a blunt edge closes is looked for at this many of its sections, the likely last to close.
 BLUNT_SECTIONS = 3
 
 
+def _blunt_sections(body, depth, placed):
+    """The sections of a body and its cap whose trailing edge is blunt, with the cap placed as closing.place gives it."""
+    start, _, measures, camber = placed
+    if not depth.wing.skin.blunt:
+        return []
+    cap = closing.Cap(depth, start, measures[body.d]["reach_mm"], camber)
+    end = cap.plane(cap.reach)[1]
+    found = [s for s in body.sections if s["start"] <= end]
+    for s in (1.0, *CAP_LEVELS, 0.0):
+        with contextlib.suppress(offset.OffsetRefusal):  # one that cannot be made is refused where it is needed
+            found.append(cap.true(s)[0])
+    return [s for s in found if s["blunt"]]
+
+
 def _blunt(wing, d, sections):
-    """The refusal for a blunt inner trailing edge, naming the depth from which the widest strips close."""
-    widest = sorted(sections, key=lambda s: -s["strip_mm"])[:BLUNT_SECTIONS]
-    sharp = max(_sharp_from(wing, s["plane"], s["start"], d) for s in widest)
-    error = BluntEdge(f"At {d:g} mm the inner trailing edge would be blunt, {widest[0]['strip_mm']:.3f} mm wide near "
-                      f"{wing._near(widest[0])}, and the closing cap is made for a sharp one only. It is sharp from "
-                      f"{math.ceil(100 * sharp) / 100:.2f} mm")
-    error.sharp_from_mm = sharp
+    """The refusal for a blunt inner trailing edge, naming the depth from which it is sharp all along."""
+    closes = closing_depths(wing)
+    widest = max(sections, key=lambda s: s["strip_mm"])
+    last = sorted(sections, key=lambda s: -np.interp(s["start"], np.arange(len(closes)), closes))[:BLUNT_SECTIONS]
+    depths = [_sharp_from(wing, s["plane"], s["start"], d) for s in last]
+    sharp = None if None in depths else max(depths)
+    error = BluntEdge(f"At {d:g} mm the inner trailing edge would be blunt, {widest['strip_mm']:.3f} mm wide near "
+                      f"{wing._near(widest)}, and the closing cap is made for a sharp one only. " +
+                      ("The offset runs out before that edge is sharp" if sharp is None else
+                       f"It is sharp from {math.ceil(100 * sharp) / 100:.2f} mm"))
+    error.depth_mm, error.sharp_from_mm = d, sharp
     return error
 
 
 def _sharp_from(wing, plane, position, d):
-    """The least depth, to SHARP_TOLERANCE_MM, at which the inner trailing edge on a plane comes to a point."""
-    def sharp(depth):
+    """The least depth, to SHARP_TOLERANCE_MM, at which the inner trailing edge on a plane comes to a point, or None if
+    there is no section left by then."""
+    def edge(depth):
         try:
             section = wing.section(plane, depth, position)
         except offset.OffsetRefusal:
-            return False
-        return section is None or not section["blunt"]
+            return "blunt"                               # it says nothing, so look deeper
+        return "gone" if section is None else "blunt" if section["blunt"] else "sharp"
 
     low, high = d, 2 * d
-    while not sharp(high):
+    while (found := edge(high)) == "blunt":
         low, high = high, 2 * high
     while high - low > SHARP_TOLERANCE_MM:
         middle = 0.5 * (low + high)
-        low, high = (low, middle) if sharp(middle) else (middle, high)
-    return high
+        now = edge(middle)
+        if now == "blunt":
+            low = middle
+        else:
+            high, found = middle, now
+    return high if found == "sharp" else None
 
 
 SHARP_TOLERANCE_MM = 0.002
@@ -460,8 +566,8 @@ def _guides_hold(placed, depths, fractions, limit):
 
 
 # The default start is moved inboard in steps of this until the guides can be drawn as built, a few at a time and then
-# twice as far each time.
-AS_BUILT_STEP_MM, AS_BUILT_EVEN_STEPS = 0.25, 16
+# twice as far each time up to the last, so that no stretch longer than that is passed over.
+AS_BUILT_STEP_MM, AS_BUILT_EVEN_STEPS, AS_BUILT_LAST_STEP_MM = 0.25, 16, 8.0
 
 
 def _as_built(placed, place_at, holds, depth, seam, note):
@@ -480,8 +586,9 @@ def _as_built(placed, place_at, holds, depth, seam, note):
     if holds(placed):
         return flag(placed, True)
     floor, bad = depth.length(seam or 0.0), depth.length(placed[0])
-    z, step, tries = bad, AS_BUILT_STEP_MM, 0
-    while (z := z - step) >= floor:
+    step, tries = AS_BUILT_STEP_MM, 0
+    while bad > floor:
+        z = max(bad - step, floor)
         if (found := good(z)) is not None:
             while bad - z > closing.START_TOLERANCE_MM:
                 middle = 0.5 * (z + bad)
@@ -492,7 +599,7 @@ def _as_built(placed, place_at, holds, depth, seam, note):
             note(f"cap start moved {depth.length(placed[0]) - z:.2f} mm in, for guides drawn as built")
             return flag(found, True)
         bad, tries = z, tries + 1
-        step *= 2 if tries >= AS_BUILT_EVEN_STEPS else 1
+        step = min(2 * step, AS_BUILT_LAST_STEP_MM) if tries >= AS_BUILT_EVEN_STEPS else step
     note("no start lets the guides be drawn as built")
     return flag(placed, False)
 

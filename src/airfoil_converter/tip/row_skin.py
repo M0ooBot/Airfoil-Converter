@@ -342,18 +342,18 @@ class OuterWing:
                 continue
             if failed:
                 # a section too thin to trace just before the end is the end; one with more wing past it is not
-                raise offset.OffsetRefusal(f"No inner section at {self.outer.names[failed[0]]} with an offset of "
-                                           f"{d:g} mm: {failed[1]}{self._deeper_builds(failed[0], d)}")
+                raise self._refused_at(failed[0], d, f"No inner section at {self.outer.names[failed[0]]} with an offset "
+                                                     f"of {d:g} mm: {failed[1]}")
             if ended:
                 resumes = self.outer.names[k]
                 break
             sections.append(section)
         if not sections:
-            deeper = self._deeper_builds(0, d) if failed and failed[0] == 0 else ""
-            if deeper:
-                # refused rather than run out, and a deeper offset builds: name that, not a shallower one
-                raise offset.OffsetRefusal(f"An offset of {d:g} mm is refused at {self.outer.names[0]}, in the centre "
-                                           f"plane: {failed[1]}{deeper}")
+            if failed and failed[0] == 0:
+                refusal = self._refused_at(0, d, f"An offset of {d:g} mm is refused at {self.outer.names[0]}, in the "
+                                                 f"centre plane: {failed[1]}")
+                if refusal.past_window_mm:                # refused rather than run out: a deeper offset has a section
+                    raise refusal
             raise offset.OffsetRefusal(f"An offset of {d:g} mm leaves no section at {self.outer.names[0]}, in the "
                                        f"centre plane. The deepest offset that works is {self._deepest_body():.2f} mm")
         end, ran_out = self._end(len(sections) - 1, d, limit)
@@ -381,23 +381,26 @@ class OuterWing:
             lo, hi = (mid, hi) if test(mid) else (lo, mid)
         return float(lo)
 
-    def _builds(self, k, steps):
+    def builds(self, k, steps):
         """Whether an offset of steps hundredths of a mm has a section at station k."""
         try:
             return self.station(k, steps / 100) is not None
         except offset.OffsetRefusal:
             return False
 
-    def _deeper_builds(self, k, d):
-        """Where station k refuses depth d but a little deeper builds, a sentence that says so; else nothing. Refusals
-        can come in a window, and halving from the deepest that works would land under it."""
+    def _refused_at(self, k, d, text):
+        """The refusal of depth d at station k. Refusals can come in a window of depths, and halving from the deepest
+        that works would land under it, so past_window_mm is the next depth with a section at k, or None. Whether the
+        rest of a body can be made at that depth is not looked at here."""
         first = math.floor(100 * d + 1e-6) + 1
-        deeper = next((s for s in range(first, first + WINDOW_STEPS) if self._builds(k, s)), None)
-        return "" if deeper is None else f". An offset of {deeper / 100:.2f} mm builds there"
+        deeper = next((s for s in range(first, first + WINDOW_STEPS) if self.builds(k, s)), None)
+        error = offset.OffsetRefusal(text)
+        error.station, error.past_window_mm = k, None if deeper is None else deeper / 100
+        return error
 
     def _deepest_body(self):
         """The deepest offset, in hundredths, with a section in the centre plane."""
-        works = lambda steps: self._builds(0, steps)  # noqa: E731
+        works = lambda steps: self.builds(0, steps)  # noqa: E731
         steps = math.floor(100 * min(self.deepest(0), self._short_of_last(0)))
         low, high = 0, steps + 1
         while high - low > 1:                            # the first try is nearly always the answer

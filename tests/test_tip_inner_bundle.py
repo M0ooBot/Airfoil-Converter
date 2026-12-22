@@ -78,6 +78,9 @@ def test_a_refused_depth_is_in_the_manifest_with_the_deepest_that_works(files):
     assert "why_no_deepest" not in refused
     for reason, why in (("1 mm: x. Depth is not the cause: room", "depth is not the cause"),
                         ("1 mm: blunt. It is sharp from 1.40 mm.", "names the depth it is sharp from"),
+                        ("1 mm: blunt. The offset runs out before that edge is sharp.", "a deeper one runs out"),
+                        ("1 mm: x. No shallower offset leaves both room for a closing cap there and a sharp trailing edge "
+                         "either", "or a blunt trailing edge"),
                         ("1 mm: x. No shallower offset leaves room for a closing cap there either", "no shallower")):
         assert why in inner_bundle._refusal(reason, None)["why_no_deepest"]
 

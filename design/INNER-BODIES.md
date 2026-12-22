@@ -148,24 +148,27 @@ How the rules were read where they left room:
   (`guide_row_ratio_built_before` is false). Where that fails too, the guide's last rows are dropped, as the spike does.
   By rule 3 a default start only comes to this when no start allows 0.60 or 0.65 without dropped rows.
 - **Guides drawn as built (rule 3's fifth condition).** From the furthest start that meets the first four, the start is
-  moved inboard 0.25 mm at a time, 16 times, then twice as far each time down to the seam or the root, until the guides of
-  every cap in it can be drawn at 0.60 or 0.65 with none dropped; then narrowed to 0.01 mm. If none can, the first start
+  moved inboard 0.25 mm at a time, 16 times, then twice as far each time up to 8 mm, down to the seam or the root itself,
+  until the guides of every cap in it can be drawn at 0.60 or 0.65 with none dropped; then narrowed to 0.01 mm. If none can, the first start
   stays and `cap.guides_as_built` is false.
 - **Pairs.** The clearance is the difference of the depths. The shared start is the furthest that works with the deeper
   cap already shortened. The plan uses half of the 0.001 mm; if the drawn caps still lose it, the reach is cut by 1 % and
-  the body made again. Depths joined by several pairs all share one start. When they cannot share one (a pinned start or
+  the body made again, four times at most, and `cap.guides_as_built` is worked out again for the shorter cap. Depths joined by several pairs all share one start. When they cannot share one (a pinned start or
   reach that does not fit, a deeper body that runs out, caps that cannot keep the clearance), each body is made on its own
   as if asked for alone, the pair is listed as split, and each body carries a note saying so.
 - **Pins.** A pinned start or reach is taken as long as there are offset sections up to the cap's end. Whatever else it
   misses is listed in the body's `cap.misses`.
-- **A blunt inner trailing edge** is refused: the cap recipe is proven for a sharp one only. The refusal names the depth
-  from which the edge is sharp. An offset closes a blunt edge only at a depth of about 0.57 times the edge's thickness on
+- **A blunt inner trailing edge** anywhere up to the cap's end is refused, before the guides are laid out: the cap recipe is
+  proven for a sharp one only. The refusal names the depth from which the edge is sharp all along, or says that the offset
+  runs out first. The other body of its pair is made as if asked for alone. An offset closes a blunt edge only at a depth of about 0.57 times the edge's thickness on
   NACA 0012 (more where the skins meet it at a wider angle), so a 1.5 mm edge refuses 0.8 mm, and the FW locked-nose wing,
   whose fin_s025 to fin_s028 stay blunt, refuses offsets up to 0.4 mm.
 - **No top seam given** means the cap may start anywhere on the wing.
 - **The deepest offset that works** is looked for at the lowest place a cap may start (at the pinned start, if any) where the
   wing's stations get no thicker and no longer from there to the tip. Elsewhere, a wing thickest mid-span say, the whole
   search for a start is made at each depth tried. A nose radius that does not fit is the reason given, not a lack of room.
+  No depth with a blunt trailing edge is named. Where a station refuses a depth and builds again a little deeper, that deeper
+  one is named if its cap has room, or else the deepest under the one asked for that has room and builds at that station.
 - **A cap that bends the wall below it.** The stations below the cap are chosen before the cap exists; where adding its
   section moves the wall of a gap below past 0.005 mm, a station is added in that gap and the body measured again, twice
   at most.

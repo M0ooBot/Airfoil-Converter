@@ -241,15 +241,28 @@ def test_a_drawn_cap_that_loses_the_clearance_is_shortened_again(monkeypatch):
     def made(pinned=False, reach=20.3):
         measures = {1.15: depth.judge(base, reach)}
         close = lambda: measures[1.15]["reach_mm"]  # noqa: E731
-        return bodies._nested(close, ["shallower"], depth, (50.0, base, measures, False), pinned, lambda text: None), measures
+        return bodies._nested(close, ["shallower"], depth, (50.0, base, measures, False), pinned, lambda text: None,
+                              None), measures
 
     (body, gaps), measures = made()
     assert body == pytest.approx(0.99**2 * 20.3) and gaps[0]["passes"]
     assert measures[1.15]["shortened_from_mm"] == 20.3 and measures[1.15]["reach_mm"] == body
     (body, gaps), _ = made(pinned=True)
     assert body == 20.3 and not gaps[0]["passes"]
-    with pytest.raises(offset.OffsetRefusal, match="does not keep the pair's clearance"):
+    with pytest.raises(bodies.ClearanceLost, match="1.15 mm cap as drawn does not keep the pair's clearance"):
         made(reach=25.0)
+
+
+@pytest.mark.parametrize("holds_to, flag", [(19.8, True), (19.95, False)])
+def test_a_shortened_caps_guides_are_checked_again(monkeypatch, holds_to, flag):
+    depth = Stub(lambda z: 60.0, lambda z: 5.0, 130.0, 1.15)
+    base = depth.wing.plane_at(50.0)
+    monkeypatch.setattr(bodies, "_pair", lambda other, body: {"passes": body <= 20.0, "least_gap_in_caps_mm": 0.14})
+    measures = {1.15: {**depth.judge(base, 20.1), "guides_as_built": True}}
+    holds = lambda placed: placed[2][1.15]["reach_mm"] >= holds_to  # noqa: E731
+    bodies._nested(lambda: measures[1.15]["reach_mm"], ["shallower"], depth, (50.0, base, measures, False), False,
+                   lambda text: None, holds)
+    assert measures[1.15]["shortened_from_mm"] == 20.1 and measures[1.15]["guides_as_built"] is flag
 
 
 # ---------------------------------------------------------------- camber
@@ -495,9 +508,18 @@ def test_a_refused_depth_names_the_deepest_that_works_and_costs_no_other(made):
         placed(deepest + 0.01)
 
 
+def unmade(monkeypatch):
+    """A wing for bodies.build with every step that measures a section or a gap left out."""
+    monkeypatch.setattr(closing, "Depth", lambda wing, d, end, radius: SimpleNamespace(
+        d=d, judge=lambda base, reach: {"reach_mm": reach}))
+    monkeypatch.setattr(bodies, "_blunt_sections", lambda *args: [])
+    monkeypatch.setattr(bodies, "_as_built", lambda placed, *args: placed)
+    return SimpleNamespace(planes=[None], holds=lambda *args: True, outer=SimpleNamespace(names=("s0", "s1")),
+                           offset=lambda d: SimpleNamespace(d=d, end=1.0, sections=[]))
+
+
 def test_a_pair_that_cannot_share_a_start_is_split(monkeypatch):
-    wing = SimpleNamespace(planes=[None], holds=lambda *args: True, offset=lambda d: SimpleNamespace(end=1.0),
-                           outer=SimpleNamespace(names=("s0", "s1")))
+    wing = unmade(monkeypatch)
     placed, closes = [], {1.5, 1.65}
 
     def place(depths, *args, **more):
@@ -511,10 +533,8 @@ def test_a_pair_that_cannot_share_a_start_is_split(monkeypatch):
             raise offset.OffsetRefusal("fails its checks")
         return SimpleNamespace(d=depth.d, notes=())
 
-    monkeypatch.setattr(closing, "Depth", lambda wing, d, end, radius: SimpleNamespace(d=d))
     monkeypatch.setattr(closing, "place", place)
     monkeypatch.setattr(bodies, "_close", close)
-    monkeypatch.setattr(bodies, "_as_built", lambda placed, *args: placed)
     monkeypatch.setattr(bodies, "_pair", lambda a, b: {"depths_mm": [a.d, b.d], "passes": True})
     monkeypatch.setattr(bodies, "deepest_offset", lambda *args, **more: 2.6)
     build = lambda: bodies.build(wing, [2.65, 1.65, 1.5], pairs=[(1.5, 1.65), (1.65, 2.65)])  # noqa: E731
@@ -537,13 +557,56 @@ def test_a_pair_that_cannot_share_a_start_is_split(monkeypatch):
     assert result.pairs == [{"depths_mm": [1.5, 1.65], "passes": True}] and result.bodies[1.65].notes == ()
 
 
-def test_a_refusal_under_a_depth_that_builds_names_that_depth(monkeypatch):
+def test_a_pair_whose_drawn_caps_lose_the_clearance_is_split(monkeypatch):
+    wing, closed = unmade(monkeypatch), []
+    monkeypatch.setattr(closing, "place", lambda depths, *args, **more: (
+        1.0, None, {depth.d: {"reach_mm": 10.0} for depth in depths}, False))
+
+    def close(wing, body, depth, placed, *rest):
+        closed.append((depth.d, placed[2][depth.d]["reach_mm"]))
+        return SimpleNamespace(d=depth.d, notes=())
+
+    monkeypatch.setattr(bodies, "_close", close)
+    monkeypatch.setattr(bodies, "_pair", lambda a, b: {"passes": False, "least_gap_in_caps_mm": 0.148})
+    result = bodies.build(wing, [1.5, 1.65], pairs=[(1.5, 1.65)])
+    assert not result.refused and closed[-2:] == [(1.5, 10.0), (1.65, 10.0)]         # each again, alone, at its own reach
+    pair, = result.pairs
+    assert pair["split"] and not pair["passes"] and "does not keep the pair's clearance" in pair["why"]
+    assert [body.notes for body in result.bodies.values()] == [
+        ("Built on its own: its pair could not share a cap start",)] * 2
+
+
+def windowed(monkeypatch, station, low, high):
+    """One station refuses every depth between two."""
+    real = row_skin.OuterWing.station
+
+    def refusing(self, k, d):
+        if k == station and low < d < high:
+            raise offset.OffsetRefusal("does not close")
+        return real(self, k, d)
+
+    monkeypatch.setattr(row_skin.OuterWing, "station", refusing)
+
+
+def test_a_refusal_under_a_depth_that_works_names_that_depth(monkeypatch):
+    windowed(monkeypatch, 5, 1.0, 1.115)
     wing = tapered()
-    text = "An offset of 1.1 mm is refused at s00, in the centre plane: does not close. An offset of 1.13 mm builds there"
-    monkeypatch.setattr(wing, "offset", lambda d: (_ for _ in ()).throw(offset.OffsetRefusal(text)))
-    monkeypatch.setattr(bodies, "deepest_offset", lambda *args, **more: 0.84)
     result = bodies.build(wing, [1.1])
-    assert result.refused[1.1] == f"1.1 mm: {text}." and result.deepest[1.1] == 1.13
+    assert result.refused[1.1] == ("1.1 mm: No inner section at s05 with an offset of 1.1 mm: does not close. An offset "
+                                   "of 1.12 mm works") and result.deepest[1.1] == 1.12
+    assert bodies.works(wing, 1.12) and wing.offset(1.12).sections
+
+
+@pytest.mark.parametrize("low, named", [(2.9, 2.76), (2.505, 2.50)])
+def test_a_depth_past_a_window_is_not_named_when_its_cap_has_no_room(monkeypatch, low, named):
+    # s01 builds again from 3.02 mm, where no cap has room; room begins at 2.76, which the wider window refuses too
+    windowed(monkeypatch, 1, low, 3.015)
+    wing, seam = tapered(), {"outboard": 30.0}
+    result = bodies.build(wing, [3.0], top_seam=seam)
+    assert result.deepest[3.0] == named
+    assert result.refused[3.0].endswith(f"does not close. The deepest offset that works is {named:.2f} mm")
+    assert "3.02" not in result.refused[3.0]
+    assert bodies.works(wing, named, closing.locate(wing, seam)) and wing.builds(1, round(100 * named))
 
 
 def test_a_pinned_pair_that_does_not_fit_builds_each_body_alone():
@@ -752,7 +815,116 @@ def test_a_blunt_inner_trailing_edge_is_refused_naming_where_it_is_sharp():
     assert wing.station(1, sharp)["blunt"] is False and wing.station(1, sharp - 0.03)["blunt"] is True
 
 
+def test_a_blunt_edge_costs_no_other_depth_at_its_default_start():
+    wing = wing_of(straight((0.0, 30.0, 60.0, 90.0), strip=1.5))
+    result = bodies.build(wing, [0.2, 1.0])
+    assert list(result.bodies) == [1.0] and list(result.refused) == [0.2]
+    assert "the inner trailing edge would be blunt" in result.refused[0.2] and "sharp from 0.87 mm" in result.refused[0.2]
+
+
+def test_an_edge_blunt_only_further_out_is_found_up_to_the_caps_end():
+    # sharp at the root, and open from the third station out
+    wing = wing_of(straight(np.arange(0.0, 121.0, 20.0), strip=lambda s: 0.0 if s < 40.0 else 1.5))
+    body = wing.offset(0.3)
+    assert [s["blunt"] for s in body.sections] == [False] * 2 + [True] * (len(body.sections) - 2)
+    depth = closing.Depth(wing, 0.3, body.end)
+    blunt = lambda start, reach: bodies._blunt_sections(body, depth, (  # noqa: E731
+        start, None, {0.3: {"reach_mm": reach}}, False))
+    assert not blunt(0.2, 10.0)
+    found = blunt(0.2, 45.0)                               # from 4 to 49 mm out: one station and the top of the cap
+    assert found[0]["name"] == "s02" and len(found) > 1 and all(s["blunt"] for s in found)
+    text = bodies.build(wing, [0.3]).refused[0.3]
+    assert "the inner trailing edge would be blunt" in text and "It is sharp from" in text
+
+
+def test_a_pair_goes_on_without_the_body_whose_edge_is_blunt(monkeypatch):
+    wing, placed = unmade(monkeypatch), []
+
+    def place(depths, *args, **more):
+        placed.append([depth.d for depth in depths])
+        return 1.0, None, {depth.d: {} for depth in depths}, False
+
+    def blunt(wing, d, sections):
+        error = bodies.BluntEdge("blunt")
+        error.depth_mm = d
+        return error
+
+    monkeypatch.setattr(closing, "place", place)
+    monkeypatch.setattr(bodies, "_blunt_sections", lambda body, *args: [1] if body.d == 1.5 else [])
+    monkeypatch.setattr(bodies, "_blunt", blunt)
+    monkeypatch.setattr(bodies, "_close", lambda wing, body, depth, *args: SimpleNamespace(d=depth.d, notes=()))
+    result = bodies.build(wing, [1.5, 1.65], pairs=[(1.5, 1.65)])
+    assert placed == [[1.5, 1.65], [1.65]] and result.refused == {1.5: "1.5 mm: blunt."}
+    assert result.bodies[1.65].notes == () and not result.pairs
+
+
+def test_the_depth_an_edge_is_sharp_from_is_that_of_the_last_station_to_close():
+    # one width all along, but the skins meet at a wider angle on the thick outer half, which closes later
+    wing = wing_of(straight(np.arange(0.0, 121.0, 20.0), strip=1.0, thick=lambda s: 0.6 if s < 70.0 else 1.6))
+    text = bodies.build(wing, [0.2], starts={0.2: {"outboard": 90.0}}).refused[0.2]
+    sharp = round(100 * float(text.split("It is sharp from ")[1].split(" mm")[0]))
+    blunt = lambda steps: [k for k in (0, 4, 5, 6) if wing.station(k, steps / 100)["blunt"]]  # noqa: E731
+    assert blunt(sharp) == [] and blunt(sharp - 2) and 0 not in blunt(sharp - 2)
+
+
+def test_an_edge_that_never_closes_is_not_called_sharp():
+    # a wedge, thickest at its edge: the edge is the last of it to go
+    wing = wing_of(straight((0.0, 30.0, 60.0, 90.0), strip=2.0, thick=0.02))
+    assert wing.station(0, 0.9)["blunt"] and wing.station(0, 1.2) is None
+    assert bodies._sharp_from(wing, wing.planes[1], 1.0, 0.3) is None
+    text = bodies.build(wing, [0.3]).refused[0.3]
+    assert "The offset runs out before that edge is sharp" in text and "sharp from" not in text
+
+
+def test_no_depth_with_a_blunt_edge_is_named():
+    # a cap has room to 0.6 mm or so, but the edge is blunt to about 1 mm
+    wing = wing_of(straight((0.0, 30.0, 60.0, 90.0), chord=lambda s: 60.0, strip=2.0, thick=0.2))
+    result = bodies.build(wing, [1.1])
+    assert bodies.has_room(wing, 0.4) and not bodies.works(wing, 0.4)
+    assert result.deepest[1.1] is None and "a sharp trailing edge either" in result.refused[1.1]
+
+
 # ---------------------------------------------------------------- fixes after review
+def test_a_refusal_says_once_what_the_cap_misses():
+    body = Stub(lambda z: 60.0, lambda z: 0.9, 20.0)
+    with pytest.raises(offset.OffsetRefusal) as refusal:
+        closing.place([body])
+    assert str(refusal.value) == ("No cap start on the wing works. At the lowest, it is 0.90 mm thick at the start, under "
+                                  "1, and the cap would end 1.00 mm past where the offset runs out")
+    with pytest.raises(offset.OffsetRefusal, match="At the lowest, at 1 mm deep it is .* runs out; at 1.2 mm deep it"):
+        closing.place([body, Stub(lambda z: 60.0, lambda z: 0.8, 20.0, 1.2)])
+    assert body.judge(body.wing.plane_at(20.5))["misses"] == ["the offset runs out 0.50 mm below the start"]
+
+
+def test_guides_that_turn_too_far_do_not_hold(made):
+    wing, result = made
+    body = result.bodies[0.8]
+    depth, cap = closing.Depth(wing, 0.8, wing.offset(0.8).end), body.cap
+    placed = cap["start_position"], None, {0.8: {"reach_mm": cap["reach_mm"]}}, False
+    hold = lambda limit: bodies._guides_hold(placed, [depth], bodies.FRACTIONS, limit)  # noqa: E731
+    with bodies._minimum_step(1.01 * bodies.STEP_MM):
+        turn = body.report["guide_turn_by_ratio_deg"]["0.6"]
+        assert hold(turn + 0.01) and hold(turn - 0.05)           # at 0.60, then at 0.65, whose guides turn less
+        assert not hold(5.0)
+
+
+@pytest.mark.parametrize("start, seam, holds, found", [
+    (100.0, 0.0, lambda z: z <= 20.0, 20.0), (64.3, 35.4, lambda z: z <= 37.0, 37.0),
+    (100.0, 0.0, lambda z: z <= 0.0, 0.0), (437.0, 100.0, lambda z: 200.0 <= z <= 208.0, 208.0)])
+def test_the_whole_way_down_is_searched_for_guides_drawn_as_built(start, seam, holds, found):
+    depth = SimpleNamespace(position=float, length=float)
+    at = lambda z: (z, None, {1.0: {"misses": []}}, False)  # noqa: E731
+    placed = bodies._as_built(at(start), at, lambda p: holds(p[0]), depth, seam, lambda m: None)
+    assert placed[0] == pytest.approx(found, abs=0.011) and holds(placed[0])
+    assert placed[2][1.0]["guides_as_built"] is True
+
+
+def test_a_cap_may_start_on_the_top_seam_itself():
+    # a start found at the seam, a rounding of its position under it, is not below it
+    body = Stub(lambda z: 60.0, lambda z: 5.0, 100.0)
+    assert closing.place([body], start=60.0 - 1e-13, seam=60.0)[2][1.0]["misses"] == []
+
+
 def test_a_cap_is_moved_inboard_until_its_guides_are_drawn_as_built():
     depth = SimpleNamespace(position=float, length=float)
     measures = lambda: {1.0: {"misses": []}}  # noqa: E731
