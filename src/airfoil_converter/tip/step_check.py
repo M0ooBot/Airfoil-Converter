@@ -83,7 +83,7 @@ SHAPE_MM, CREST_SHAPE_MM, CREST_HEIGHT_MM = 0.020, 0.030, 2.0
 # The real bodies keep 0.89 (in140) or more of the intended thickness where it is 0.02 or more. Under that the skins meet at their
 # shared edges, and samples there read 0 apart.
 THIN_FRACTION, THIN_FROM_MM = 0.5, 0.02
-TOLERANCE_MM = 1e-5           # the real STEPs read at most 5.2e-7 (in140)
+TOLERANCE_MM = 1e-5           # the real STEPs read at most 5.75e-6 (flared in120), the others 5.2e-7
 END_MM = 0.05
 ROOT_MM = 1e-3                # the root face lies in the centre plane within this
 TIP_MM = 1e-5                 # a cap made afresh starts and closes where the report says within this
