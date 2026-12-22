@@ -355,7 +355,7 @@ class OuterWing:
                 if refusal.past_window_mm:                # refused rather than run out: a deeper offset has a section
                     raise refusal
             raise offset.OffsetRefusal(f"An offset of {d:g} mm leaves no section at {self.outer.names[0]}, in the "
-                                       f"centre plane. The deepest offset that works is {self._deepest_body():.2f} mm")
+                                       f"centre plane. The deepest with a section there is {self._deepest_body():.2f} mm")
         end, ran_out = self._end(len(sections) - 1, d, limit)
         notes = tuple(f"At {s['name']} an offset of {d:g} mm falls into separate parts, with a waist between them too "
                       "thin for it. Only the main part is built." for s in sections if s["lumps"])

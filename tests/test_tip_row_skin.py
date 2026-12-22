@@ -587,7 +587,7 @@ def test_the_offset_runs_out_where_the_cone_gets_too_thin(cone):
 def test_a_depth_that_leaves_nothing_names_the_deepest_that_works(cone):
     with pytest.raises(offset.OffsetRefusal, match="8 mm leaves no section at s00") as refusal:
         cone.offset(8.0)
-    deepest = float(str(refusal.value).split("works is ")[1].split(" mm")[0])
+    deepest = float(str(refusal.value).split("section there is ")[1].split(" mm")[0])
     assert cone.offset(deepest).end > 0
     with pytest.raises(offset.OffsetRefusal, match="no section at s00"):
         cone.offset(deepest + 0.02)
