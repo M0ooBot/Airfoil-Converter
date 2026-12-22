@@ -384,6 +384,8 @@ def _offset_option(offset: Any) -> Dict[str, Any]:
             number = next((d for d in depths if str(depth) == str(d) or _same(depth, d)), None)
             if number is None:
                 raise InputError(f"offset {key} is given for {depth}, which is not in inward_mm.")
+            if number in out:
+                raise InputError(f"offset {key} gives the {number:g} mm depth twice: once is enough.")
             out[number] = item
         return out
 

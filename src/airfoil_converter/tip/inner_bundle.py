@@ -276,11 +276,14 @@ def _by_depth(items, read, parser):
     for item in items:
         depth, equals, value = item.partition("=")
         try:
-            out[float(depth)] = read(value)
+            depth, value = float(depth), read(value)
         except ValueError:
             equals = ""
         if not equals:
             parser.error(f"Expected DEPTH=VALUE, not {item!r}")
+        if depth in out:
+            parser.error(f"{depth:g} mm is given twice, the second time as {item!r}")
+        out[depth] = value
     return out
 
 

@@ -233,6 +233,9 @@ def test_the_command_passes_its_options_on_and_exits_with_what_it_got(outer, tmp
                      "reaches": {1.5: 9.5}, "nose_radius": 0.2, "data": outer[1]}
     said = capsys.readouterr()
     assert "note: Look." in said.out and "refused: too deep" in said.err and "no shared start: runs out" in said.out
+    with pytest.raises(SystemExit):                                               # one depth, two pinned starts
+        inner_bundle.main([*arguments[:-1], "--start", "1.50=up:90", "--out", str(tmp_path / "twice")])
+    assert "1.5 mm is given twice, the second time as '1.50=up:90'" in capsys.readouterr().err
     with pytest.raises(SystemExit):                                               # never into a folder that is there
         inner_bundle.main([*arguments, str(tmp_path / "out0")])
     with pytest.raises(ValueError, match="must not exist yet"):
