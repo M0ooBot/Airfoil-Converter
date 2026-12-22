@@ -230,6 +230,12 @@ was read where it left room:
   3: one smooth skin cut across at each of its 31 sections (the faces' normals turn by at most 0.0003 deg there). Such a body
   is accepted if it has exactly those counts. `build-inner.cs` and `swboundary` count and say which of the two it is;
   `step_check` also finds one seam along each half of each section and fails any that turns by more than 0.05 deg.
+- **Ridges beside the tip.** On S3F SolidWorks leaves a ridge about 0.01 mm high on each skin 0.03 to 0.2 mm aft of the tip,
+  with an open groove between them. From one ridge the other skin reads as crossed. `step_check` therefore counts the exact
+  faces along the line between them (0 in air, 1 in material) and fails only skins that have really passed each other, which
+  give -1 or 2; it was tried on crossings down to 0.002 mm. The ridges are listed as `facing_ridges` in its report.
+- **The foot search along an edge.** `offset._newton_foot` stopped short where the nearest point lies on an edge of a skin, so
+  `step_check` read the intended cap beside its nose joint up to several times too thick. It now goes on along the edge.
 - **A law-built wing's cap** is 23 or more rings of its law, closer toward the tip, at the profile parameters of the last
   wing section's points. On the flared wing and Wing B they stand within 0.003 mm of the exporter's files.
 - **One change to step 2's checks.** Past the last section a round inner nose is now carried on in the model the checks read,

@@ -343,8 +343,12 @@ def _newton_foot(evaluate, p, a, b, bounds, iterations=50):
         hbb = np.where(bad, gbb * 1.01, hbb)
         hab = np.where(bad, gab, hab)
         det = haa * hbb - hab * hab
-        da = -(hbb * ga - hab * gb) / det
-        db = -(haa * gb - hab * ga) / det
+        # a parameter at its bound that would step out of it is held there, and the other solved for alone: clipping the
+        # step of both would stop short of the nearest point along that edge
+        held_a = ((a[idx] <= alo) & (ga > 0)) | ((a[idx] >= ahi) & (ga < 0))
+        held_b = ((b[idx] <= blo) & (gb > 0)) | ((b[idx] >= bhi) & (gb < 0))
+        da = np.where(held_a, 0.0, np.where(held_b, -ga / haa, -(hbb * ga - hab * gb) / det))
+        db = np.where(held_b, 0.0, np.where(held_a, -gb / hbb, -(haa * gb - hab * ga) / det))
         # backtrack until the distance does not grow: near a nose whose radius is about d the distance is
         # nearly flat along the section and a full step can land on a worse point
         # Gauss-Newton under-steps where the skin curves at about 1 / d: try long steps first there

@@ -671,6 +671,28 @@ def test_surface_evaluation_builds_only_the_rows_it_uses():
         assert np.array_equal(whole[n, take], near)
 
 
+@pytest.mark.parametrize("flip", [False, True])
+def test_the_foot_search_goes_on_along_an_edge_it_has_reached(flip):
+    # a flat patch with its two directions far from square: past its edge at 0 (or 1) the nearest point is on the edge,
+    # and not where the search over both parameters, cut off at the edge, leaves the other one
+    A, B = np.array([1.0, 0.0, 0.0]), np.array([0.8, 0.6, 0.0])
+
+    def evaluate(a, b):
+        zero = np.zeros((len(a), 3))
+        return a[:, None] * A + b[:, None] * B, np.tile(A, (len(a), 1)), np.tile(B, (len(a), 1)), zero, zero, zero
+
+    edge = 1.0 if flip else 0.0
+    points = edge * A + 0.5 * B + np.array([[side, 0.0, 0.1] for side in np.linspace(0.05, 0.3, 6)]) * [1 if flip else -1, 0, 1]
+    a, b, dist, _ = offset._newton_foot(evaluate, points, np.full(6, 0.5), np.full(6, 0.5), ((0.0, 1.0), (0.0, 1.0)))
+    along = (points - edge * A) @ B
+    assert (a == edge).all() and np.abs(b - along).max() < 1e-9
+    assert np.abs(dist - np.linalg.norm(points - edge * A - along[:, None] * B, axis=1)).max() < 1e-12
+    # the same with the two parameters changed over
+    swapped = lambda b, a: tuple(evaluate(a, b)[n] for n in (0, 2, 1, 3, 4, 5))  # noqa: E731
+    b, a, again, _ = offset._newton_foot(swapped, points, np.full(6, 0.5), np.full(6, 0.5), ((0.0, 1.0), (0.0, 1.0)))
+    assert (a == edge).all() and np.abs(again - dist).max() < 1e-12
+
+
 def test_the_foot_search_crosses_a_station_between_uneven_gaps():
     # stations 80 mm and 1 mm apart either side of station 2: the plain search stops there up to half a mm short
     rows = uneven_rows((0.0, 40.0, 120.0, 121.0, 200.0, 280.0))
