@@ -327,6 +327,39 @@ def test_the_root_is_square_to_the_wings_own_span():
     assert not any(step_check.is_root(face, np.array([0.0, 1.0, 0.0])) for face in faces)
 
 
+def test_a_body_of_a_wing_that_starts_outboard_is_judged_from_its_own_root(checker, monkeypatch):
+    if check_step is not step_check:
+        pytest.skip("the spike's wing starts on the centre plane")
+    pytest.importorskip("OCP")
+    monkeypatch.setattr(step_check, "CELLS_MM", {"wing": 2.0, "winglet": 2.0, "edge": 2.0, "cap": 1.5, "crest": 0.7})
+    out = np.array([-60.0, 0.0, 0.0])
+
+    class Outboard(Capsule):
+        """The outer capsule 60 mm further out."""
+
+        root = (Capsule.outboard, out)
+
+        def height(self, points):
+            return super().height(points - out)
+
+        def wall(self, points):
+            return super().wall(points - out)
+
+    plan = planned(1.5)
+    plan = planned(1.5, tip=plan.tip + out, edges=plan.edges + out, checks=plan.checks + out,
+                   off_cap=lambda points: off_sphere(8.5)(points - out))
+    body = step_check.check_body(moved(capsule(8.5), *out), plan, Outboard())
+    assert body.failures == [] and body.record["root_faces"] == 1
+    assert body.record["ends"]["root_past_its_plane_mm"] == pytest.approx(0.0, abs=1e-6)
+    short = step_check.check_body(moved(capsule(8.5, length=LENGTH - 0.1), *(out - [0.1, 0, 0])), plan, Outboard())
+    assert short.record["ends"]["root_past_its_plane_mm"] == pytest.approx(-0.1, abs=1e-6)
+    assert says(short, "0 of them the root") and says(short, "root -0.100 mm")
+    # measured from the centre plane the same sound body fails
+    monkeypatch.delattr(Outboard, "root")
+    centred = step_check.check_body(moved(capsule(8.5), *out), plan, Outboard())
+    assert says(centred, "0 of them the root") and says(centred, "root -60.000 mm")
+
+
 def test_wall_a_rounded_nose_took_off_is_allowed_there_alone(checker):
     if check_step is not step_check:
         pytest.skip("the spike has no rounded noses")

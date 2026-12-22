@@ -373,7 +373,7 @@ def _offset_option(offset: Any) -> Dict[str, Any]:
     if not isinstance(pairs, list) or not all(
             isinstance(pair, list) and len(pair) == 2 and all(map(_distance, pair)) and pair[0] != pair[1]
             and all(d in depths for d in pair) for pair in pairs):
-        raise InputError("offset pairs must be a list of [depth, depth], two different depths of inward_mm.")
+        raise InputError("offset pairs must be a list of [depth, depth]: two different depths, both in inward_mm.")
     if "top_seam" in options and not _place(options["top_seam"]):
         raise InputError(f"offset top_seam must be {_PLACE}.")
 

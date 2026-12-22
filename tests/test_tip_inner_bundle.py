@@ -2,6 +2,7 @@
 
 import dataclasses
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -401,3 +402,11 @@ def test_a_rounded_nose_may_be_thicker_there_by_what_was_taken_off(outer, tmp_pa
     assert isinstance(cap, closing.Cap) and "rounded" in cap.true(0.9)[0]
     capped = planned.checks[step_check.Surroundings(wing, planned.base).height(planned.checks) > 1e-6]
     assert np.abs(planned.off_cap(capped)[0]).min(axis=0).max() < 2e-3
+
+
+def test_the_sw_agent_script_refuses_a_network_path_before_it_reads_or_draws():
+    script = (Path(__file__).resolve().parents[1] / "design" / "inner-bodies" / "build-inner.cs").read_text("utf-8")
+    guard = script.index('if (folder.StartsWith(@"\\\\") || folder.StartsWith("//"))\n    throw new InvalidOperationException(')
+    assert script.index('var folder = ctx.Params.GetString("bundle");') < guard
+    for later in ("File.ReadAllText(", "Kit.Batch(", "InsertCurveFile("):
+        assert guard < script.index(later)

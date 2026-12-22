@@ -346,7 +346,7 @@ class Body:
         if len(faces) != planned.faces:
             self.failures.append(f"{len(faces)} faces, not the planned {planned.faces}")
         if len(roots) != 1 or len(flat) != 1:
-            self.failures.append(f"{len(flat)} flat faces, {len(roots)} of them the root in the centre plane; only "
+            self.failures.append(f"{len(flat)} flat faces, {len(roots)} of them the root in its plane; only "
                                  "the root may be flat")
         self.edges = cKDTree(planned.edges)
 
