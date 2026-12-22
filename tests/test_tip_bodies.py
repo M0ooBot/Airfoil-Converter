@@ -537,6 +537,15 @@ def test_a_pair_that_cannot_share_a_start_is_split(monkeypatch):
     assert result.pairs == [{"depths_mm": [1.5, 1.65], "passes": True}] and result.bodies[1.65].notes == ()
 
 
+def test_a_refusal_under_a_depth_that_builds_names_that_depth(monkeypatch):
+    wing = tapered()
+    text = "An offset of 1.1 mm is refused at s00, in the centre plane: does not close. An offset of 1.13 mm builds there"
+    monkeypatch.setattr(wing, "offset", lambda d: (_ for _ in ()).throw(offset.OffsetRefusal(text)))
+    monkeypatch.setattr(bodies, "deepest_offset", lambda *args, **more: 0.84)
+    result = bodies.build(wing, [1.1])
+    assert result.refused[1.1] == f"1.1 mm: {text}." and result.deepest[1.1] == 1.13
+
+
 def test_a_pinned_pair_that_does_not_fit_builds_each_body_alone():
     # the shallower's pinned reach runs past its end, so the two cannot share a start: the deeper still builds
     wing = tapered()

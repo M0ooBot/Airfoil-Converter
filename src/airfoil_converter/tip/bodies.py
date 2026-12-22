@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+import re
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -116,6 +117,10 @@ def build(wing, depths, *, pairs=(), top_seam=None, starts=None, reaches=None, n
     result = Result({}, {}, [])
 
     def refuse(d, why, also=None):
+        window = re.search(r"An offset of ([0-9.]+) mm builds there", str(why))
+        if window and also is None:
+            # refused inside a window of depths that a deeper offset is past: that depth is the one to name
+            also, result.deepest[d] = "", float(window.group(1))
         if also is None:
             deepest = result.deepest[d] = deepest_offset(wing, seam, pins.get(d), reaches.get(d), radii[d], below=d)
             also = f"The deepest offset that works is {deepest:.2f} mm" if deepest else \
