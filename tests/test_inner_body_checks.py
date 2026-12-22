@@ -320,6 +320,11 @@ def test_the_root_is_square_to_the_wings_own_span():
     roots = [face for face in step_check.parts(BRepBuilderAPI_Transform(capsule(8.5), turn, True).Shape(), "face")
              if step_check.is_root(face, np.array([0.0, 1.0, 0.0]))]
     assert len(roots) == 1 and not step_check.is_root(roots[0])
+    # a wing that starts 60 mm outboard has its root there
+    shifted = moved(BRepBuilderAPI_Transform(capsule(8.5), turn, True).Shape(), 0, 60, 0)
+    faces = step_check.parts(shifted, "face")
+    assert sum(step_check.is_root(face, np.array([0.0, 1.0, 0.0]), np.array([5.0, 60.0, 1.0])) for face in faces) == 1
+    assert not any(step_check.is_root(face, np.array([0.0, 1.0, 0.0])) for face in faces)
 
 
 def test_wall_a_rounded_nose_took_off_is_allowed_there_alone(checker):

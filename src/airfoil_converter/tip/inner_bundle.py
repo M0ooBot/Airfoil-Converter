@@ -186,13 +186,14 @@ def build_set(wing, data, depths, *, frame=FRAME, source=None, progress=None, **
     source = source or {"generator": "airfoil_converter.tip.inner_bundle", "outer_source": wing.outer.source}
     outer = {"outer_name": wing.outer.name, "outer_sections_sha256": digest}
     files, built = {OUTER_COPY: data}, []
-    refused = {d: {"reason": reason, "deepest_mm": result.deepest.get(d)} for d, reason in result.refused.items()}
+    refused = {d: _refusal(reason, result.deepest.get(d)) for d, reason in result.refused.items()}
     for d, body in result.bodies.items():
         own = {**source, "case_id": f"{wing.outer.name}-{body.stem}", **outer}
         try:
             bundle = body_files(wing, body, frame=frame, source=own, outer=outer)
         except offset.OffsetRefusal as error:
-            refused[d] = {"reason": f"{d:g} mm: {error}", "deepest_mm": None}
+            refused[d] = _refusal(f"{d:g} mm: {error}. Depth is not the cause: the body was made, and its written "
+                                  "curves fail a check", None)
             continue
         files.update({f"{body.stem}/{leaf}": content for leaf, content in bundle.items()})
         report = json.loads(bundle[OFFSET_REPORT])
@@ -217,6 +218,17 @@ def build_set(wing, data, depths, *, frame=FRAME, source=None, progress=None, **
         "refused": [{"depth_mm": d, **why} for d, why in sorted(refused.items())],
         "environment": inner.environment()})
     return files
+
+
+def _refusal(reason, deepest):
+    """A refused depth for the manifest: why, and the deepest depth that works, or why there is none to name (rule 6)."""
+    entry = {"reason": reason, "deepest_mm": deepest}
+    if deepest is None:
+        entry["why_no_deepest"] = (
+            "depth is not the cause, so no other depth is looked for" if "Depth is not the cause" in reason else
+            "a shallower offset leaves the trailing edge blunter still; the reason names the depth it is sharp from"
+            if "sharp from" in reason else "no shallower offset leaves room for a closing cap")
+    return entry
 
 
 def _keyed(value):

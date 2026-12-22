@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import glob
 import json
+import math
 import os
 import re
 import shutil
@@ -368,10 +369,13 @@ def _offset_option(offset: Any) -> Dict[str, Any]:
         raise InputError("offset folder must be a folder path.")
     options = {key: offset[key] for key in _OFFSET_OPTIONS if offset.get(key) is not None}
     pairs = options.get("pairs", [])
+    # every value's type is checked here, before anything is built
     if not isinstance(pairs, list) or not all(
-            isinstance(pair, (list, tuple)) and len(pair) == 2 and set(pair) <= set(depths) and pair[0] != pair[1]
-            for pair in pairs):
-        raise InputError("offset pairs must be a list of [depth, depth], both in inward_mm.")
+            isinstance(pair, list) and len(pair) == 2 and all(map(_distance, pair)) and pair[0] != pair[1]
+            and all(d in depths for d in pair) for pair in pairs):
+        raise InputError("offset pairs must be a list of [depth, depth], two different depths of inward_mm.")
+    if "top_seam" in options and not _place(options["top_seam"]):
+        raise InputError(f"offset top_seam must be {_PLACE}.")
 
     def by_depth(key: str, value: Dict[str, Any]) -> Dict[float, Any]:
         # JSON keys are text: "1.5" is the depth 1.5
@@ -387,9 +391,26 @@ def _offset_option(offset: Any) -> Dict[str, Any]:
         if isinstance(options.get(key), dict):
             options[key] = by_depth(key, options[key])
         elif key in options and (key != "nose_radius" or not _distance(options[key])):
-            raise InputError("offset nose_radius must be a distance above 0 mm." if key == "nose_radius" else
-                             f"offset {key} must be an object from depth to value.")
+            raise InputError("offset nose_radius must be a distance above 0 mm, or an object from depth to one."
+                             if key == "nose_radius" else f"offset {key} must be an object from depth to value.")
+    if not all(map(_place, options.get("starts", {}).values())):
+        raise InputError(f"offset starts must give each depth {_PLACE}.")
+    for key in ("reaches", "nose_radius"):
+        if isinstance(options.get(key), dict) and not all(map(_distance, options[key].values())):
+            raise InputError(f"offset {key} must give each depth a distance above 0 mm.")
     return {"inward_mm": inward, "folder": offset.get("folder"), "options": options}
+
+
+_PLACE = 'a station\'s name (wing_s004) or {"up": mm} or {"outboard": mm}'
+
+
+def _place(value: Any) -> bool:
+    """Whether a value names a place along the wing."""
+    if isinstance(value, str):
+        return bool(value)
+    return (isinstance(value, dict) and len(value) == 1 and set(value) <= {"up", "outboard"}
+            and all(not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v)
+                    for v in value.values()))
 
 
 def _same(text: Any, depth: float) -> bool:

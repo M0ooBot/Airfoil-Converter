@@ -420,6 +420,21 @@ def test_a_list_of_depths_gives_a_set_beside_an_unchanged_outer_bundle(pair_of_d
     assert report["feature_prefix"] == "in100_" and "outer_manifest_sha256" not in report
 
 
+def test_the_step_check_reads_a_set_whose_wing_starts_outboard(pair_of_depths, tmp_path):
+    from airfoil_converter.tip import step_check
+
+    *_, files = pair_of_depths
+    for path, data in files.items():
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / path).write_bytes(data)
+    with pytest.raises(outer_file.OuterFileError, match="off the centre plane"):
+        outer_file.parse_outer_sections(files["outer-sections.json"])
+    manifest, wing_ = step_check.read_set(tmp_path)
+    planned = step_check.read_bundle(tmp_path, "in100", manifest, wing_)
+    axis, origin = step_check.root_of(step_check.Surroundings(wing_, planned.base))
+    assert np.allclose(axis, [0, 1, 0]) and origin[1] == pytest.approx(-60.0)
+
+
 class Core:
     """tools_tip's core, answering with what is ready and recording what was asked."""
 
@@ -522,6 +537,16 @@ def test_mcp_a_set_that_cannot_be_published_leaves_no_manifest(pair_of_depths, t
     ({"inward_mm": [1.0], "starts": "wing_s001"}, "starts must be an object"),
     ({"inward_mm": [1.0], "nose_radius": 0}, "nose_radius must be a distance"),
     ({"inward_mm": [1.0], "seam": 3}, "with any of pairs, top_seam"),
+    ({"inward_mm": [1.5, 1.65], "pairs": [[[1.5], [1.65]]]}, "two different depths"),
+    ({"inward_mm": [1.5, 1.65], "pairs": [[1.5, {"a": 1}]]}, "two different depths"),
+    ({"inward_mm": [1.5, 1.65], "pairs": [(1.5, 1.65)]}, "two different depths"),
+    ({"inward_mm": [1.0], "top_seam": 3}, "top_seam must be"), ({"inward_mm": [1.0], "top_seam": {"up": "x"}}, "top_seam"),
+    ({"inward_mm": [1.0], "top_seam": {"aft": 3}}, "top_seam"), ({"inward_mm": [1.0], "top_seam": ""}, "top_seam"),
+    ({"inward_mm": [1.0], "starts": {"1.0": 80}}, "starts must give each depth"),
+    ({"inward_mm": [1.0], "reaches": {"1.0": -2}}, "reaches must give each depth a distance"),
+    ({"inward_mm": [1.0], "reaches": {"1.0": "9"}}, "reaches must give each depth a distance"),
+    ({"inward_mm": [1.0], "nose_radius": {"1.0": [0.2]}}, "nose_radius must give each depth a distance"),
+    ({"inward_mm": 1.0, "nose_radius": "0.2"}, "nose_radius must be a distance"),
 ])
 def test_mcp_offset_requests_that_make_no_sense(tmp_path, offset, message):
     pytest.importorskip("mcp")

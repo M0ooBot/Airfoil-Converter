@@ -793,7 +793,9 @@ Flags to look at before building: `guide_row_ratio_not_built_before` (SolidWorks
 `guide_rows_dropped`, `cap_misses_its_conditions` (a pinned start or reach), `creased_nose` (these build) and `notes`.
 
 Through SW-Agent, [design/inner-bodies/build-inner.cs](design/inner-bodies/build-inner.cs) builds one bundle in a new part;
-its only parameter is the bundle's folder. To check what SolidWorks built, from the STEP files (needs cadquery-ocp):
+its only parameter is the bundle's folder. SolidWorks cannot read curve files from a network path such as
+`\\wsl.localhost\...`, so the script refuses one before it starts: copy the set to a local drive first. `swboundary` copies the
+curves into `--out` before SolidWorks reads them, so there only `--out` must be on a local drive. To check what SolidWorks built, from the STEP files (needs cadquery-ocp):
 
 ```
 python -m airfoil_converter.tip.step_check bodies in150=in150.STEP in165=in165.STEP --out report.json

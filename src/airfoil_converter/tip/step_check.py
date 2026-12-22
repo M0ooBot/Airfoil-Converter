@@ -12,7 +12,7 @@ STEP. Needs numpy, scipy and cadquery-ocp. Run it with a memory limit.
 
 A body passes when
 - it is one valid solid, right side out, with the planned number of faces, exactly one of them flat: the root,
-  in the centre plane;
+  in the plane of the outer wing's first section, the centre plane but for a wing that starts outboard of it;
 - its top is at the planned tip within END_MM;
 - the wall is nowhere under the depth by more than WALL_MM + FOLLOW_MM, nor over it by more below the cap, not counting
   what rounding a nose took off there. WALL_MM is what the written curves are held to, FOLLOW_MM what SolidWorks may add
@@ -124,8 +124,9 @@ def volume_of(solid):
     return props.Mass()
 
 
-def is_root(face, outboard=(-1.0, 0.0, 0.0)):
-    """Whether a face is the flat cut in the centre plane, square to outboard through the origin."""
+def is_root(face, axis=(-1.0, 0.0, 0.0), origin=(0.0, 0.0, 0.0)):
+    """Whether a face is the flat root: square to axis, through origin (the centre plane, unless the wing starts
+    outboard of it)."""
     from OCP.BRepAdaptor import BRepAdaptor_Surface
     from OCP.GeomAbs import GeomAbs_Plane
 
@@ -134,7 +135,7 @@ def is_root(face, outboard=(-1.0, 0.0, 0.0)):
         return False
     plane = surface.Plane()
     normal, place = (np.array([v.X(), v.Y(), v.Z()]) for v in (plane.Axis().Direction(), plane.Location()))
-    return abs(normal @ outboard) > 1 - 1e-9 and abs(place @ outboard) <= ROOT_MM
+    return abs(normal @ axis) > 1 - 1e-9 and abs((place - origin) @ axis) <= ROOT_MM
 
 
 def is_flat(face):
@@ -325,7 +326,7 @@ class Body:
         self.planned, self.name, self.d = planned, planned.name, planned.d
         self.solids, faces = parts(shape, "solid"), parts(shape, "face")
         self.shape, self.failures = shape, []
-        roots, flat = [f for f in faces if is_root(f, outer.outboard)], [f for f in faces if is_flat(f)]
+        roots, flat = [f for f in faces if is_root(f, *root_of(outer))], [f for f in faces if is_flat(f)]
         valid = bool(BRepCheck_Analyzer(shape).IsValid())
         volume = sum(volume_of(solid) for solid in self.solids)
         tolerance = {kind: max((BRep_Tool.Tolerance_s(part) for part in parts(shape, kind)), default=0.0)
@@ -466,6 +467,12 @@ def worst_of(values, wrong, points, text):
     return f"{text}: {values[worst]:+.4f} mm at {points[worst].round(2).tolist()} ({len(rows)} points)"
 
 
+def root_of(outer):
+    """The root plane's axis, pointing outboard, and a point on it: the outer wing's first section where outer knows it,
+    else the centre plane."""
+    return getattr(outer, "root", (np.asarray(outer.outboard, float), np.zeros(3)))
+
+
 def check_body(shape, planned, outer):
     """Read one body and judge it; returns it with its record, failures and samples."""
     body = Body(shape, planned, outer)
@@ -480,8 +487,9 @@ def check_body(shape, planned, outer):
         if wrong.any():
             body.failures.append(worst_of(wall, wrong, points, text))
     tip = float(outer.height(planned.tip[None])[0])
-    top, root = float(outer.height(body.near).max()) - tip, -float((body.near @ outer.outboard).min())
-    body.record["ends"] = {"top_past_planned_tip_mm": top, "root_past_centre_plane_mm": root}
+    axis, origin = root_of(outer)
+    top, root = float(outer.height(body.near).max()) - tip, -float(((body.near - origin) @ axis).min())
+    body.record["ends"] = {"top_past_planned_tip_mm": top, "root_past_its_plane_mm": root}
     if abs(top) > END_MM or abs(root) > END_MM:
         body.failures.append(f"the ends miss their plan: top {top:+.3f} mm, root {root:+.3f} mm")
 
@@ -589,6 +597,8 @@ class Surroundings:
         from scipy.spatial import cKDTree
 
         self.wing, self.base, self.outboard = wing, base, wing.outer.outboard
+        first = wing.planes[0]
+        self.root = (-first.n if first.n @ self.outboard < 0 else first.n, first.origin)
         points = wing.outer.points[:, ::4]
         self.stations, self.near = np.repeat(np.arange(len(points)), points.shape[1]), cKDTree(points.reshape(-1, 3))
         self.first = int(wing.position_of(base)) - 1                 # heights mean nothing inboard of this station
@@ -699,7 +709,7 @@ def read_set(folder):
     manifest = json.loads((folder / PARENT).read_bytes())
     if manifest.get("format") != PARENT_FORMAT or manifest.get("version") != 1 or manifest.get("units") != "mm":
         raise ValueError(f"{folder / PARENT} is not a version 1 set of inner bodies")
-    outer = parse_outer_sections((folder / OUTER_COPY).read_bytes())
+    outer = parse_outer_sections((folder / OUTER_COPY).read_bytes(), root_anywhere=True)
     if outer.sha256 != manifest["outer"]["sha256"]:
         raise ValueError(f"{OUTER_COPY} is not the file the set was made from")
     return manifest, OuterWing(outer)

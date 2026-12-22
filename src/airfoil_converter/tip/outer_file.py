@@ -53,8 +53,11 @@ def read_outer_sections(path):
     return parse_outer_sections(Path(path).read_bytes())
 
 
-def parse_outer_sections(data):
-    """The sections in the file's bytes, or OuterFileError."""
+def parse_outer_sections(data, root_anywhere=False):
+    """The sections in the file's bytes, or OuterFileError.
+
+    root_anywhere takes a first section off the centre plane, as tip/law_wing writes for a wing whose stations start
+    outboard of it. The format does not allow that, but the checks of a set made from such a wing must read it."""
     try:
         document = json.loads(data)
     except ValueError as error:
@@ -86,7 +89,7 @@ def parse_outer_sections(data):
     if planes[0].a @ aft <= 0:
         raise OuterFileError(f"The axes do not match the sections: aft points forward along {names[0]}")
     off = np.abs(points[0] @ outboard).max()
-    if off > PLANAR_MM:
+    if off > PLANAR_MM and not root_anywhere:
         raise OuterFileError(f"The first section, {names[0]}, stands up to {off:.3g} mm off the centre plane")
     _in_place(names, points, planes)
     _in_order(names, points, planes)

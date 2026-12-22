@@ -223,6 +223,14 @@ was read where it left room:
   as a rounded one already was. Drawn from the 36 guide points alone it was up to 0.07 mm off, and a plain NACA 0014 wing
   offset 1 mm was refused for it. No curve changes. A trailing edge as round as a nose is still drawn from the guides
   alone, so a wing with one is refused; no real wing here has one.
+- **Which wings the round-trailing-edge refusal hits.** Sections whose thickness runs like sqrt(1 - x) to the tail, so that
+  the edge is as round as a nose: round-edged flat-plate fins, say. Past the last section the checks draw the cap from the
+  guide points alone, and between the 95 % guides and the edge that misses such a tail by up to 0.09 mm; the wall below
+  the cap then reads off and the body is refused. Airfoils with a wedge or blunt edge are not hit.
+- **A wing that starts outboard of the centre plane**, as a law-station wing can, is offset all the same, but its
+  `outer-sections.json` breaks the format's rule that the first section lies in the centre plane. The STEP check reads it
+  anyway and takes the root plane from that first section. The flared wing and Wing B, Wing Builder's law-station wings,
+  both start on the centre plane (their files from law_wing and from the exporter both pass the reader).
 - **Check points** sit halfway between written sections, or at two planes where the sections lean more than 1 deg from each
   other, and at heights between the cap's rows.
 

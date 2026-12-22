@@ -13,6 +13,10 @@ if (doc is not PartDoc part || !string.IsNullOrEmpty(doc.GetPathName()))
 
 const double OnBodyMm = 0.02, CrestHeight = 0.002;
 var folder = ctx.Params.GetString("bundle");
+// SolidWorks cannot read curve files from a network path such as \\wsl.localhost\...: say so before the part takes any
+if (folder.StartsWith(@"\\") || folder.StartsWith("//"))
+    throw new InvalidOperationException($"The bundle {folder} is on a network path, and SolidWorks cannot read curve files "
+        + "from one. Copy the set to a local drive (C:\\...) and pass that folder.");
 using var specification = System.Text.Json.JsonDocument.Parse(File.ReadAllText(Path.Combine(folder, "boundary-plan.json")));
 var plan = specification.RootElement;
 if (plan.GetProperty("format").GetString() != "airfoil-converter-boundary-plan" || plan.GetProperty("version").GetInt32() != 1
@@ -66,7 +70,7 @@ try { using (Kit.Batch(doc)) {
     foreach (var name in imports) {
         doc.ClearSelection2(true);
         if (!doc.InsertCurveFile(Path.Combine(folder, files[name])))
-            throw new InvalidOperationException("Could not read curve " + name);
+            throw new InvalidOperationException($"SolidWorks could not read curve {name} from {Path.Combine(folder, files[name])}.");
         features[name] = Named(name);
     }
     foreach (var join in joins) {

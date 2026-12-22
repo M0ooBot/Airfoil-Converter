@@ -74,6 +74,11 @@ def test_a_refused_depth_is_in_the_manifest_with_the_deepest_that_works(files):
     refused, = read(files, "inner-bodies.json")["refused"]
     assert refused["depth_mm"] == 2.9 and 0.95 < refused["deepest_mm"] < 2.9
     assert f"The deepest offset that works is {refused['deepest_mm']:.2f} mm" in refused["reason"]
+    assert "why_no_deepest" not in refused
+    for reason, why in (("1 mm: x. Depth is not the cause: room", "depth is not the cause"),
+                        ("1 mm: blunt. It is sharp from 1.40 mm.", "names the depth it is sharp from"),
+                        ("1 mm: x. No shallower offset leaves room for a closing cap there either", "no shallower")):
+        assert why in inner_bundle._refusal(reason, None)["why_no_deepest"]
 
 
 def test_every_name_in_a_bundle_starts_with_its_depth(files):
@@ -165,7 +170,8 @@ def test_a_body_whose_curves_fail_their_checks_costs_only_itself(outer, result, 
     files = inner_bundle.build_set(*outer, [0.8, 0.95], pairs=[(0.8, 0.95)])
     parent = read(files, "inner-bodies.json")
     assert [body["folder"] for body in parent["bodies"]] == ["in095"] and not bundle_of(files, "in080")
-    assert parent["refused"][0]["reason"] == "0.8 mm: The written curves fail their checks: counts"
+    assert parent["refused"][0]["reason"].startswith("0.8 mm: The written curves fail their checks: counts. Depth is not")
+    assert parent["refused"][0]["deepest_mm"] is None and "depth is not the cause" in parent["refused"][0]["why_no_deepest"]
     assert parent["pairs"] == [{"depths_mm": [0.8, 0.95], "clearance_mm": pytest.approx(0.15), "passes": False,
                                 "reason": "not built: 0.8 mm was refused"}]
 
