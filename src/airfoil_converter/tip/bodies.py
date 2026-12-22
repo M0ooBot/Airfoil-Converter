@@ -585,7 +585,9 @@ def _as_built(placed, place_at, holds, depth, seam, note):
 
     if holds(placed):
         return flag(placed, True)
-    floor, bad = depth.length(seam or 0.0), depth.length(placed[0])
+    # the seam, or as near the root as leaves a section below the start
+    floor = max(depth.length(seam or 0.0), inner.REFINE_MIN_GAP_MM + 1e-6)
+    bad = depth.length(placed[0])
     step, tries = AS_BUILT_STEP_MM, 0
     while bad > floor:
         z = max(bad - step, floor)

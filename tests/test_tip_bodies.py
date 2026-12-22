@@ -910,7 +910,7 @@ def test_guides_that_turn_too_far_do_not_hold(made):
 
 @pytest.mark.parametrize("start, seam, holds, found", [
     (100.0, 0.0, lambda z: z <= 20.0, 20.0), (64.3, 35.4, lambda z: z <= 37.0, 37.0),
-    (100.0, 0.0, lambda z: z <= 0.0, 0.0), (437.0, 100.0, lambda z: 200.0 <= z <= 208.0, 208.0)])
+    (100.0, 0.0, lambda z: z <= inner.REFINE_MIN_GAP_MM + 2e-6, inner.REFINE_MIN_GAP_MM), (437.0, 100.0, lambda z: 200.0 <= z <= 208.0, 208.0)])
 def test_the_whole_way_down_is_searched_for_guides_drawn_as_built(start, seam, holds, found):
     depth = SimpleNamespace(position=float, length=float)
     at = lambda z: (z, None, {1.0: {"misses": []}}, False)  # noqa: E731
