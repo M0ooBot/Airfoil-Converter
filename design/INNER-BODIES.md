@@ -3,6 +3,7 @@
 Status: **approved 2026-12-20. Step 0 is done: all four S3F bodies are built in SolidWorks 2026 and pass their checks
 ([results](inner-bodies/spike/README.md)). Steps 1-5, the general feature, are being built.** Branch `inner-bodies` (off
 `tip-offset` c0e2362). Replaces the cap ruling of 2026-12-07 in `TIP-OFFSET.md` for all wings.
+Paused 2026-12-22 for a fresh agent: see [the handoff](inner-bodies/HANDOFF.md).
 
 ## Goal
 
