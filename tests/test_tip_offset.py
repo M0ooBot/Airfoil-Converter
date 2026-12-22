@@ -272,7 +272,7 @@ def test_a_blunt_inner_trailing_edge_is_refused_and_says_why():
     stations, source = wing(STRAIGHT, strip=1.5, naca=True)
     _, files, refusal = build.build_tip_offset("Blunt", stations, source, SETTINGS, 0.2, work_dir=None,
                                                starts={0.2: {"outboard": -30.0}})
-    assert files is None and "stays blunt" in refusal and "a deeper offset closes it" in refusal
+    assert files is None and "inner trailing edge would be blunt" in refusal and "It is sharp from" in refusal
 
 
 @pytest.fixture(scope="module")
