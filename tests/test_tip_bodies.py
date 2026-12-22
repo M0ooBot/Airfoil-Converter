@@ -859,12 +859,15 @@ def test_a_pair_goes_on_without_the_body_whose_edge_is_blunt(monkeypatch):
 
 
 def test_the_depth_an_edge_is_sharp_from_is_that_of_the_last_station_to_close():
-    # one width all along, but the skins meet at a wider angle on the thick outer half, which closes later
-    wing = wing_of(straight(np.arange(0.0, 121.0, 20.0), strip=1.0, thick=lambda s: 0.6 if s < 70.0 else 1.6))
+    # a little narrower on the thick outer half, but the skins meet at a wider angle there, so it closes later
+    wing = wing_of(straight(np.arange(0.0, 121.0, 20.0), strip=lambda s: 1.08 if s < 70.0 else 1.0,
+                            thick=lambda s: 0.6 if s < 70.0 else 1.6))
     text = bodies.build(wing, [0.2], starts={0.2: {"outboard": 90.0}}).refused[0.2]
     sharp = round(100 * float(text.split("It is sharp from ")[1].split(" mm")[0]))
     blunt = lambda steps: [k for k in (0, 4, 5, 6) if wing.station(k, steps / 100)["blunt"]]  # noqa: E731
     assert blunt(sharp) == [] and blunt(sharp - 2) and 0 not in blunt(sharp - 2)
+    # the root alone is enough to refuse it, and the depth named is still the last station's
+    assert f"sharp from {sharp / 100:.2f} mm" in bodies.build(wing, [0.2]).refused[0.2]
 
 
 def test_an_edge_that_never_closes_is_not_called_sharp():
@@ -910,7 +913,8 @@ def test_guides_that_turn_too_far_do_not_hold(made):
 
 @pytest.mark.parametrize("start, seam, holds, found", [
     (100.0, 0.0, lambda z: z <= 20.0, 20.0), (64.3, 35.4, lambda z: z <= 37.0, 37.0),
-    (100.0, 0.0, lambda z: z <= inner.REFINE_MIN_GAP_MM + 2e-6, inner.REFINE_MIN_GAP_MM), (437.0, 100.0, lambda z: 200.0 <= z <= 208.0, 208.0)])
+    (100.0, 0.0, lambda z: z <= inner.REFINE_MIN_GAP_MM + 2e-6, inner.REFINE_MIN_GAP_MM), (437.0, 100.0, lambda z: 160.0 <= z <= 200.0, 200.0),
+    (100.0, 0.0, lambda z: 70.0 <= z <= 78.0, 78.0)])
 def test_the_whole_way_down_is_searched_for_guides_drawn_as_built(start, seam, holds, found):
     depth = SimpleNamespace(position=float, length=float)
     at = lambda z: (z, None, {1.0: {"misses": []}}, False)  # noqa: E731

@@ -172,8 +172,9 @@ def build(wing, depths, *, pairs=(), top_seam=None, starts=None, reaches=None, n
                 body = wing.offset(d)
                 note(f"{d:g} mm: offset, ends near {wing.outer.names[round(body.end)]}")
                 # no cap starts lower than this, so every one of these sections would be in the body
-                if blunt := [s for s in body.sections if s["blunt"] and s["start"] <= pins.get(d, seam or 0.0)]:
-                    raise _blunt(wing, d, blunt)
+                blunt = [s for s in body.sections if s["blunt"]]
+                if blunt and blunt[0]["start"] <= pins.get(d, seam or 0.0):
+                    raise _blunt(wing, d, blunt)          # all of them, to name a depth from which none is
                 made[d] = body, closing.Depth(wing, d, body.end, radii[d])
             except BluntEdge as error:
                 refuse(d, error, also="")
@@ -566,8 +567,9 @@ def _guides_hold(placed, depths, fractions, limit):
 
 
 # The default start is moved inboard in steps of this until the guides can be drawn as built, a few at a time and then
-# twice as far each time up to the last, so that no stretch longer than that is passed over.
-AS_BUILT_STEP_MM, AS_BUILT_EVEN_STEPS, AS_BUILT_LAST_STEP_MM = 0.25, 16, 8.0
+# twice as far each time, but no further than the last, or than this share of the way moved so far where that is more: a
+# stretch of good starts longer than that is not passed over.
+AS_BUILT_STEP_MM, AS_BUILT_EVEN_STEPS, AS_BUILT_LAST_STEP_MM, AS_BUILT_STEP_SHARE = 0.25, 16, 8.0, 0.2
 
 
 def _as_built(placed, place_at, holds, depth, seam, note):
@@ -601,7 +603,8 @@ def _as_built(placed, place_at, holds, depth, seam, note):
             note(f"cap start moved {depth.length(placed[0]) - z:.2f} mm in, for guides drawn as built")
             return flag(found, True)
         bad, tries = z, tries + 1
-        step = min(2 * step, AS_BUILT_LAST_STEP_MM) if tries >= AS_BUILT_EVEN_STEPS else step
+        if tries >= AS_BUILT_EVEN_STEPS:
+            step = min(2 * step, max(AS_BUILT_LAST_STEP_MM, AS_BUILT_STEP_SHARE * (depth.length(placed[0]) - z)))
     note("no start lets the guides be drawn as built")
     return flag(placed, False)
 
