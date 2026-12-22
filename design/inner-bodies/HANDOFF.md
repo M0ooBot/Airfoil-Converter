@@ -16,7 +16,7 @@ This note only says where things stand.
 |---|---|
 | 0. S3F spike | Done. Six real bodies built in SolidWorks 2026 and checked: 1.40, 1.50, 1.65, 2.50, 2.60, 2.65 mm. They are in FW-v1's `cad/assembly/v0 Manufacture/Offset Wings` (the designer uses the 1.40/1.50 and 2.50/2.60 pairs, clearance 0.1 mm). Checker reports: `spike/step-check-140-150-165.json`, `spike/step-check-250-260-265.json`. |
 | 1. One skin model | Done and reviewed (outer_file.py, row_skin.py, offset.py). Last fixes 58f0e6b (crossing between stations, near-clear pieces) are **not yet reviewed**. |
-| 2. Closing cap, pairs, rounding | Built and reviewed once (closing.py, rounding.py, bodies.py). The fix round ea4be02 is **not yet reviewed**: default start now moves inboard until the guides use a built row ratio (0.60 or 0.65, no rows dropped), split pairs, refusal names and reasons, re-measure after the cap. The default starts for the S3F pairs, flared and Wing B were never finished (commands in `~/scratch-wb/inner-step2/q12.sh`); the defaults table in the spec's step 2 notes is stale. |
+| 2. Closing cap, pairs, rounding | Built and reviewed once (closing.py, rounding.py, bodies.py). The fix round ea4be02 is **not yet reviewed**: default start now moves inboard until the guides use a built row ratio (0.60 or 0.65, no rows dropped), split pairs, refusal names and reasons, re-measure after the cap. The default starts were settled on 2026-12-22 for S3F 1.40/1.50 and 2.50/2.60, flared 0.8/1.2 and Wing B 0.8/1.5: no pair split, all guides at a built ratio (table in the spec's step 2 notes). |
 | 3. Bundles, executor, MCP | Built and reviewed (inner_bundle.py, law_wing.py, step_check.py, swboundary, MCP offset options, general build-inner.cs; old closed-tip code removed). The four review fixes of aa39fcb are tested (2026-12-22): MCP type checks, a root off the centre plane in step_check (`parse_outer_sections(root_anywhere=True)`), `why_no_deepest`, UNC path refusal in build-inner.cs. Not yet reviewed. The record key `root_past_centre_plane_mm` became `root_past_its_plane_mm`. |
 | 4a. Wing Builder exporter | Done and reviewed (src/planeopt/outer_sections.py). The shared example fixture is byte-identical in both repos (SHA-256 7493be6b...). |
 | 4b. Wing Builder tool | **WIP commit aac5c3c, never run**: src/planeopt/inner_bodies.py (Converter pin by commit via git archive, export, subprocess call, wall report, CLI, --from-set). Missing: inner_bodies_preview.draw_previews (side and front pictures), tests (fast ones need a fake converter; one real run marked slow), README and skill entry, the S3F, flared and too-deep runs. Scratch and reference pictures: `~/scratch-wb/wb-step4b`. |
@@ -27,7 +27,7 @@ This note only says where things stand.
 - The designer allowed SolidWorks use for this work, then asked to **pause** it on 2026-12-22. Ask before using it again.
 - One build was cancelled part way: an untitled **Part1** of ours may still be open in SolidWorks (not dirty). Close it without saving once the designer says SolidWorks is free.
 - Build route that works (SW-Agent only, never raw COM): `sw_run_snippet` with the general `design/inner-bodies/build-inner.cs`, effects edits-open-document, newDocument part, writeContract agent-v1, recoveryPolicy agent-managed, `params.bundle` = the bundle folder's **Windows** path. Then save with `Kit.Docs.FirstSaveOpenPart(title, path)` into an empty folder after activating the part, export with `Kit.Docs.Export`, and close only our own saved parts.
-- Bundle copies ready to build: `C:\Users\M0obo\Documents\ConverterTip\inner-bodies\general\{s3f,flared,wing-b}`. They were written at 2c0bb8c, before 58f0e6b and ea4be02, so regenerate them from the current head first (`~/scratch-wb/inner-step3-out` has the old ones and the commands in the step 3 README).
+- Bundle copies ready to build: `C:\Users\M0obo\Documents\ConverterTip\inner-bodies\general-554e1c4\{s3f,flared,wing-b}`, written at 554e1c4 (WSL copy `~/scratch-wb/inner-sets-554e1c4`). The older `general` folder there, written at 2c0bb8c, turned out byte-identical, so 58f0e6b and ea4be02 change nothing in these eight bodies.
 - Check each STEP with `python -m airfoil_converter.tip.step_check <set> inNNN=<STEP> ... --out report.json`.
 
 ## Designer rulings in this work
@@ -50,8 +50,8 @@ Slid nose points accepted, up to about 0.04 mm off; swept kinks can over-read th
 
 ## Suggested next steps
 
-1. Test and finish aa39fcb (step 3 fixes).
-2. One fresh review of 58f0e6b + ea4be02 + aa39fcb together; finish the default-start runs and update the spec table.
-3. With the designer's go-ahead for SolidWorks: regenerate the general sets and build S3F (1.40/1.50, 2.50/2.60), flared 0.8/1.2 and Wing B 0.8/1.5, then step_check them.
+1. ~~Test and finish aa39fcb (step 3 fixes).~~ Done 2026-12-22.
+2. One fresh review of 58f0e6b + ea4be02 + aa39fcb together.
+3. With the designer's go-ahead for SolidWorks: from the general-554e1c4 sets build S3F (1.40/1.50, 2.50/2.60), flared 0.8/1.2 and Wing B 0.8/1.5, then step_check them.
 4. Finish step 4b (previews, tests, S3F and flared runs), then review.
 5. Step 5 acceptance as the spec's table says.

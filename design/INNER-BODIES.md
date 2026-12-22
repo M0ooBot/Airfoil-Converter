@@ -171,28 +171,33 @@ How the rules were read where they left room:
   at most.
 - **Nose rounding** of 0.2 mm on S3F 1.50 / 1.65 adds at most 0.03 mm of wall on the wing, 0.17 on the winglet and 0.19 in
   the cap; the nose moves aft up to 0.04, 0.97 and 2.16 mm. The shared start moves down to 78.64.
+  (Measured before the start also had to keep to guides drawn as built; not run again.)
 
-What the defaults choose (2026-12-21; S3F with its top seam at fin_s036, the other two with none), in mm. Start is the
-height of the leading edge there, for the flared wing the distance outboard. With the spike's pinned starts and reaches the
-six S3F bodies match the spike's written sections, tip points and guide rows in the cap to 1e-8 mm.
+What the defaults choose (2026-12-22, sets written at 554e1c4; S3F with its top seam at fin_s036, the other two with none), in
+mm. Start is the height of the leading edge there, for the flared wing the distance outboard. With the spike's pinned starts
+and reaches the six S3F bodies match the spike's written sections, tip points and guide rows in the cap to 1e-8 mm.
 
 | Wing, depth | Start | Reach | End below run-out | Thick at start | Least outline radius | Wall minus depth in the cap | Row ratio | Guides off the cap |
 |---|---|---|---|---|---|---|---|---|
-| S3F 1.40 | 81.83 | 9.66 | 3.03 | 1.65 | 5.00 | 0.000 / 0.356 | 0.70, 5 rows dropped on two guides | 0.049 |
-| S3F 1.50 (pair) | 80.72 | 9.49 | 3.67 | 1.56 | 5.54 | 0.000 / 0.332 | 0.65 | 0.004 |
-| S3F 1.65 (pair) | 80.72 | 8.47, from 8.52 | 3.36 | 1.26 | 5.00 | 0.000 / 0.234 | 0.70 | 0.004 |
-| S3F 2.50 (pair) | 60.63 | 10.20 | 5.25 | 1.30 | 8.07 | 0.000 / 0.233 | 0.60 | 0.005 |
-| S3F 2.60 | 61.85 | 8.86 | 3.06 | 1.00 | 5.56 | 0.000 / 0.137 | 0.65 | 0.003 |
-| S3F 2.65 (pair) | 60.63 | 8.70, from 8.94 | 3.31 | 1.00 | 6.22 | 0.000 / 0.146 | 0.60 | 0.004 |
-| Flared 0.8 | 437.20 out | 31.54 | 0.40 | 7.73 | 5.07 | -0.002 / 2.206 | 0.65, 3 rows dropped on one guide | 0.020 |
-| Flared 1.2 | 438.11 out | 29.82 | 0.40 | 6.93 | 5.02 | 0.000 / 1.907 | 0.70 | 0.015 |
+| S3F 1.40 (pair) | 80.14 | 10.29 | 4.12 | 1.81 | 6.28 | 0.000 / 0.423 | 0.65 | 0.005 |
+| S3F 1.50 (pair) | 80.14 | 9.71 | 4.05 | 1.61 | 5.98 | 0.000 / 0.353 | 0.65 | 0.004 |
+| S3F 2.50 (pair) | 61.85 | 9.72 | 4.49 | 1.20 | 7.25 | 0.000 / 0.200 | 0.60 | 0.004 |
+| S3F 2.60 (pair) | 61.85 | 8.68, from 8.86 | 3.24 | 1.00 | 6.03 | 0.000 / 0.144 | 0.60 | 0.004 |
+| Flared 0.8 | 437.19 out | 31.54 | 0.41 | 7.73 | 5.16 | -0.001 / 2.210 | 0.65 | 0.019 |
+| Flared 1.2 | 438.09 out | 29.82 | 0.42 | 6.93 | 5.20 | 0.000 / 1.909 | 0.65 | 0.015 |
 | Wing B 0.8 | 103.56 | 16.30 | 1.12 | 3.88 | 5.00 | -0.001 / 1.077 | 0.65 | 0.010 |
 | Wing B 1.5 | 102.39 | 13.37 | 3.60 | 2.55 | 5.00 | 0.000 / 0.818 | 0.60 | 0.006 |
 
-Least gap in the caps as drawn: 0.1495 (1.50 / 1.65) and 0.1496 (2.50 / 2.65). At 4 mm S3F is refused, naming 3.62.
-
-- **Dropped rows** cut the inside of the guide's last bend, within 0.05 mm of the S3F tip, so the cap is up to 0.05 mm
-  smaller there and the wall thicker. At the pinned start of 80.0 the 1.40 body needs none.
+- **No pair split and no depth was refused.** Least gap in the caps as drawn: 0.1000 (1.40 / 1.50) and 0.0995 (2.50 / 2.60),
+  for a clearance of 0.1.
+- **No start fell back to guides SolidWorks has never built.** All eight have `cap.guides_as_built` true, at ratio 0.60 or
+  0.65 with no rows dropped. To get there the start moved inboard 1.94 mm for the 1.40 / 1.50 pair, 0.01 for flared 0.8 and
+  0.02 for flared 1.2. The other four needed no move.
+- **Below the caps** the planned wall is within -0.0050 / +0.0042 mm of the depth on S3F, -0.0021 / +0.0019 on the flared wing
+  and -0.0024 / +0.0028 on Wing B.
+- **Not run again:** S3F 1.65 and 2.65 at the default starts. At 4 mm S3F is refused, naming 3.62 (2026-12-21).
+- **Dropped rows**, where a cap falls back to them, cut the inside of the guide's last bend, so the cap is a little smaller
+  there and the wall thicker: up to 0.05 mm on an earlier 1.40 body.
 - **The flared wing's long caps** keep the nine row heights, now 3 mm apart, and its guides run up to 0.02 mm off the
   intended cap between them. The wall holds.
 
