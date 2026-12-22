@@ -159,6 +159,32 @@ def test_what_a_person_should_know_reaches_the_manifest(outer, result, monkeypat
         assert report["flags"] == entry["flags"] and report["notes"] == entry["notes"]
 
 
+def test_a_start_moved_far_in_is_told(outer, result, monkeypatch):
+    body = result.bodies[0.95]
+    assert body.cap["start_moved_in_mm"] >= 0.0
+    monkeypatch.setattr(inner_bundle, "check_points", lambda *args: np.zeros((1, 3)))
+
+    def entry_of(moved):
+        cap = {**body.cap, "start_moved_in_mm": moved, "start_moved_from_position": 7.0}
+        told = dataclasses.replace(body, cap=cap, report={**body.report, "cap": cap})
+        monkeypatch.setattr(bodies, "build", lambda *args, **options: bodies.Result({0.95: told}, {}, []))
+        files = inner_bundle.build_set(*outer, [0.95])
+        entry, = read(files, "inner-bodies.json")["bodies"]
+        report = read(files, "in095/offset-report.json")
+        assert report["flags"] == entry["flags"] and report["notes"] == entry["notes"]
+        assert report["cap"]["start_moved_in_mm"] == entry["cap"]["start_moved_in_mm"] == moved
+        return entry
+
+    near = entry_of(3.0)
+    assert "cap_start_moved_far_in" not in near["flags"] and near["notes"] == list(body.notes)
+    far = entry_of(92.85)
+    names = outer[0].outer.names
+    assert "cap_start_moved_far_in" in far["flags"]
+    note = far["notes"][-1]
+    assert "0.95 mm body" in note and "92.8 mm" in note and "drawn as SolidWorks has built them" in note
+    assert f"near {names[round(body.cap['start_position'])]} and not {names[7]}" in note
+
+
 def test_a_body_whose_curves_fail_their_checks_costs_only_itself(outer, result, monkeypatch):
     real = inner._checks
 

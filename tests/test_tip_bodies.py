@@ -258,11 +258,13 @@ def test_a_shortened_caps_guides_are_checked_again(monkeypatch, holds_to, flag):
     depth = Stub(lambda z: 60.0, lambda z: 5.0, 130.0, 1.15)
     base = depth.wing.plane_at(50.0)
     monkeypatch.setattr(bodies, "_pair", lambda other, body: {"passes": body <= 20.0, "least_gap_in_caps_mm": 0.14})
-    measures = {1.15: {**depth.judge(base, 20.1), "guides_as_built": True}}
+    measures = {1.15: {**depth.judge(base, 20.1), "guides_as_built": True, "start_moved_in_mm": 30.0,
+                       "start_moved_from_position": 80.0}}
     holds = lambda placed: placed[2][1.15]["reach_mm"] >= holds_to  # noqa: E731
     bodies._nested(lambda: measures[1.15]["reach_mm"], ["shallower"], depth, (50.0, base, measures, False), False,
                    lambda text: None, holds)
     assert measures[1.15]["shortened_from_mm"] == 20.1 and measures[1.15]["guides_as_built"] is flag
+    assert (measures[1.15]["start_moved_in_mm"], measures[1.15]["start_moved_from_position"]) == (30.0, 80.0)
 
 
 # ---------------------------------------------------------------- camber
@@ -920,7 +922,16 @@ def test_the_whole_way_down_is_searched_for_guides_drawn_as_built(start, seam, h
     at = lambda z: (z, None, {1.0: {"misses": []}}, False)  # noqa: E731
     placed = bodies._as_built(at(start), at, lambda p: holds(p[0]), depth, seam, lambda m: None)
     assert placed[0] == pytest.approx(found, abs=0.011) and holds(placed[0])
-    assert placed[2][1.0]["guides_as_built"] is True
+    told = placed[2][1.0]
+    assert told["guides_as_built"] is True
+    assert told["start_moved_in_mm"] == start - placed[0] and told["start_moved_from_position"] == start
+
+
+@pytest.mark.parametrize("moved, reach, far", [(0.0, 5.0, False), (9.9, 5.0, False), (10.1, 5.0, True), (14.0, 15.0, False),
+                                               (15.1, 15.0, True)])
+def test_a_start_is_moved_far_past_10_mm_and_past_the_caps_reach(moved, reach, far):
+    assert bodies.moved_far({"start_moved_in_mm": moved, "reach_mm": reach}) is far
+    assert not bodies.moved_far({"reach_mm": reach})                      # a pinned start is never moved
 
 
 def test_a_cap_may_start_on_the_top_seam_itself():
@@ -946,7 +957,7 @@ def test_a_cap_is_moved_inboard_until_its_guides_are_drawn_as_built():
     # none does: the four conditions' start, flagged
     start, _, found, _ = bodies._as_built((81.83, None, measures(), False), place_at, lambda found: False, depth, 75.0,
                                           lambda m: None)
-    assert start == 81.83 and found[1.0]["guides_as_built"] is False
+    assert start == 81.83 and found[1.0]["guides_as_built"] is False and found[1.0]["start_moved_in_mm"] == 0.0
 
 
 def test_the_default_start_draws_its_guides_as_built(made):

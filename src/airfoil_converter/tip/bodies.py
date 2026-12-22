@@ -231,7 +231,8 @@ def _nested(close, shallower, depth, placed, pinned, note, holds):
         measures[depth.d] = {**depth.judge(base, reach),
                              "shortened_from_mm": before.get("shortened_from_mm", before["reach_mm"])}
         if "guides_as_built" in before:                   # a default start
-            measures[depth.d]["guides_as_built"] = before["guides_as_built"] and holds(placed)
+            measures[depth.d] |= {**{k: before[k] for k in ("start_moved_in_mm", "start_moved_from_position") if k in before},
+                                  "guides_as_built": before["guides_as_built"] and holds(placed)}
     raise ClearanceLost(f"The {depth.d:g} mm cap as drawn does not keep the pair's clearance")
 
 
@@ -587,11 +588,14 @@ def _guides_hold(placed, depths, fractions, limit):
 # twice as far each time, but no further than the last, or than this share of the way moved so far where that is more: a
 # stretch of good starts longer than that is not passed over.
 AS_BUILT_STEP_MM, AS_BUILT_EVEN_STEPS, AS_BUILT_LAST_STEP_MM, AS_BUILT_STEP_SHARE = 0.25, 16, 8.0, 0.2
+# A person is told of a start moved by more than this and by more than the cap's own reach: the body then ends well short of
+# where it could, and not by a trifle.
+MOVED_FAR_MM = 10.0
 
 
 def _as_built(placed, place_at, holds, depth, seam, note):
     """The furthest start that also lets the guides be drawn at a proven ratio with no rows dropped (rule 3), or the
-    placing given, flagged, when no start does."""
+    placing given, flagged, when no start does. Each cap's measures tell how far in the start was moved, and from where."""
     def good(z):
         try:
             found = place_at(depth.position(z))
@@ -599,8 +603,9 @@ def _as_built(placed, place_at, holds, depth, seam, note):
             return None
         return found if not any(f["misses"] for f in found[2].values()) and holds(found) else None
 
-    def flag(found, ok):
-        return (*found[:2], {d: {**m, "guides_as_built": ok} for d, m in found[2].items()}, found[3])
+    def flag(found, ok, moved=0.0):
+        told = {"guides_as_built": ok, "start_moved_in_mm": moved, "start_moved_from_position": placed[0]}
+        return (*found[:2], {d: {**m, **told} for d, m in found[2].items()}, found[3])
 
     if holds(placed):
         return flag(placed, True)
@@ -617,13 +622,19 @@ def _as_built(placed, place_at, holds, depth, seam, note):
                     z, found = middle, better
                 else:
                     bad = middle
-            note(f"cap start moved {depth.length(placed[0]) - z:.2f} mm in, for guides drawn as built")
-            return flag(found, True)
+            moved = depth.length(placed[0]) - z
+            note(f"cap start moved {moved:.2f} mm in, for guides drawn as built")
+            return flag(found, True, moved)
         bad, tries = z, tries + 1
         if tries >= AS_BUILT_EVEN_STEPS:
             step = min(2 * step, max(AS_BUILT_LAST_STEP_MM, AS_BUILT_STEP_SHARE * (depth.length(placed[0]) - z)))
     note("no start lets the guides be drawn as built")
     return flag(placed, False)
+
+
+def moved_far(cap):
+    """Whether a cap's start was moved so far in for its guides that a person should know."""
+    return cap.get("start_moved_in_mm", 0.0) > max(MOVED_FAR_MM, cap["reach_mm"])
 
 
 def _row_ratio(turn_at, turn_cut, limit):

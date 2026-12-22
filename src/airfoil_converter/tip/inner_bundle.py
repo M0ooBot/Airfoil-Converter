@@ -91,6 +91,15 @@ def _renamed(value, old, new):
     return new + value[len(old):] if isinstance(value, str) and value.startswith(old + "_") else value
 
 
+def moved_note(wing, body):
+    """What to tell a person of a cap whose start was moved far in, as a list of one or none."""
+    cap, name = body.cap, lambda position: wing.outer.names[round(position)]
+    return [f"The {body.d:g} mm body's cap starts {cap['start_moved_in_mm']:.1f} mm further in than there is room for, near "
+            f"{name(cap['start_position'])} and not {name(cap['start_moved_from_position'])}, so the body ends that much "
+            "sooner: no start found nearer the tip lets the guides be drawn as SolidWorks has built them."
+            ] if bodies.moved_far(cap) else []
+
+
 def flags_of(body):
     """What a person should look at before building the body, as short names."""
     report, corners = body.report, [c for s in body.sections for c in s["corners"]]
@@ -98,6 +107,7 @@ def flags_of(body):
         ("guide_row_ratio_not_built_before", not report["guide_row_ratio_built_before"]),
         ("guide_rows_dropped", bool(report["last_rows_dropped"])),
         ("cap_misses_its_conditions", bool(body.cap["misses"])),
+        ("cap_start_moved_far_in", bodies.moved_far(body.cap)),
         ("creased_nose", any(c["where"] == "nose" and c["turn_deg"] >= CREASE_MIN_DEG for c in corners)),
         ("notes", bool(body.notes)),
     ) if on]
@@ -143,7 +153,7 @@ def body_files(wing, body, *, frame, source, stem=None, prefix=None, outer=None)
     radius = (body.report["nose_rounding"] or {}).get("radius_mm")
     cap = cap_of(wing, body.d, body.report["cap"], radius)
     checked = check_points(wing, body, cap)
-    notes, flags = [*body.notes, *body.cap["misses"]], flags_of(body)
+    notes, flags = [*body.notes, *body.cap["misses"], *moved_note(wing, body)], flags_of(body)
     measured = _renamed(body.report, body.stem, stem)
     measured["cap"]["up"] = cap.up.tolist()
     files["tip-point.json"] = _json_bytes(point)
@@ -199,7 +209,8 @@ def build_set(wing, data, depths, *, frame=FRAME, source=None, progress=None, **
         report = json.loads(bundle[OFFSET_REPORT])
         built.append({"depth_mm": d, "folder": body.stem, "manifest_sha256": writer.sha256_hex(bundle[MANIFEST]),
                       "sections": len(body.sections), "guides": len(body.guides),
-                      "cap": {k: report["cap"][k] for k in ("start_position", "start_mm", "reach_mm", "tip_mm")},
+                      "cap": {**{k: report["cap"][k] for k in ("start_position", "start_mm", "reach_mm", "tip_mm")},
+                              "start_moved_in_mm": report["cap"].get("start_moved_in_mm", 0.0)},
                       **{k: report[k] for k in ("guide_row_ratio", "guide_row_ratio_built_before", "nose_rounding",
                                                 "notes", "flags")}})
     asked = [sorted(map(float, pair)) for pair in options.get("pairs") or ()]

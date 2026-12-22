@@ -149,8 +149,11 @@ How the rules were read where they left room:
   By rule 3 a default start only comes to this when no start allows 0.60 or 0.65 without dropped rows.
 - **Guides drawn as built (rule 3's fifth condition).** From the furthest start that meets the first four, the start is
   moved inboard 0.25 mm at a time, 16 times, then twice as far each time, but by no more than 8 mm or a fifth of the way
-  moved so far, down to the seam or the root itself, until the guides of every cap in it can be drawn at 0.60 or 0.65 with none dropped; then narrowed to 0.01 mm. If none can, the first start
-  stays and `cap.guides_as_built` is false.
+  moved so far, down to the seam or to 0.5 mm short of the root (a section has to fit below the start), until the guides of
+  every cap in it can be drawn at 0.60 or 0.65 with none dropped; then narrowed to 0.01 mm. If none can, the first start
+  stays and `cap.guides_as_built` is false. `cap.start_moved_in_mm` says how far it was moved. Past 10 mm and past the cap's
+  own reach the body also gets the flag `cap_start_moved_far_in` and a note with the distance and the reason: on the FW wing
+  at 1.0 mm the start moves 92.85 mm, from fin_s015 to fin_s001.
 - **Pairs.** The clearance is the difference of the depths. The shared start is the furthest that works with the deeper
   cap already shortened. The plan uses half of the 0.001 mm; if the drawn caps still lose it, the reach is cut by 1 % and
   the body made again, four times at most, and `cap.guides_as_built` is worked out again for the shorter cap. Depths joined by several pairs all share one start. When they cannot share one (a pinned start or
