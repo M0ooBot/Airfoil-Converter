@@ -355,8 +355,7 @@ def works(wing, d, seam=None, start=None, reach=None, radius=None):
 
 
 def edge_blunt(wing, d, seam=None, start=None, reach=None, radius=None):
-    """Whether an offset that has room leaves its trailing edge blunt below its cap's end, at the stations where the
-    edge should be the last to close."""
+    """Whether an offset that has room leaves its trailing edge blunt at any station below its cap's end."""
     if not wing.skin.blunt:
         return False
     floor = start if start is not None else seam or 0.0
@@ -367,7 +366,9 @@ def edge_blunt(wing, d, seam=None, start=None, reach=None, radius=None):
         depth, at, reach = _searched(wing, d, seam, reach, radius)
     end = closing.Cap(depth, at, reach, False).plane(reach)[1]
     closes = closing_depths(wing)[:int(end) + 1]
-    for k in np.argsort(-closes, kind="stable")[:BLUNT_SECTIONS]:
+    for k in np.argsort(-closes, kind="stable"):          # the likely last to close first
+        if EDGE_CLOSED_BY * closes[k] <= d:
+            break
         with contextlib.suppress(offset.OffsetRefusal):
             section = wing.station(int(k), d)
             if section is not None and section["blunt"]:
@@ -375,9 +376,14 @@ def edge_blunt(wing, d, seam=None, start=None, reach=None, radius=None):
     return False
 
 
+# A blunt edge is taken as closed, unlooked at, from this many times the depth closing_depths gives. The FW locked-nose wing
+# needs up to 1.2 times it.
+EDGE_CLOSED_BY = 2.0
+
+
 def closing_depths(wing):
     """About how deep an offset has to be at each station for its trailing edge to be sharp: each corner of the strip
-    moves along it by the depth over the tangent of half its angle."""
+    moves along it by the depth over the tangent of half its angle, as if the skins were straight there."""
     out = np.zeros(len(wing.planes))
     for k, (plane, loop) in enumerate(zip(wing.planes, wing.outer.points)):
         flat = plane.to_2d(loop)
@@ -486,10 +492,6 @@ class BluntEdge(offset.OffsetRefusal):
     None where the offset runs out first."""
 
 
-# The depth at which a blunt edge closes is looked for at this many of its sections, the likely last to close.
-BLUNT_SECTIONS = 3
-
-
 def _blunt_sections(body, depth, placed):
     """The sections of a body and its cap whose trailing edge is blunt, with the cap placed as closing.place gives it."""
     start, _, measures, camber = placed
@@ -505,30 +507,45 @@ def _blunt_sections(body, depth, placed):
 
 
 def _blunt(wing, d, sections):
-    """The refusal for a blunt inner trailing edge, naming the depth from which it is sharp all along."""
-    closes = closing_depths(wing)
+    """The refusal for a blunt inner trailing edge, naming the depth from which it is sharp at every one of sections."""
     widest = max(sections, key=lambda s: s["strip_mm"])
-    last = sorted(sections, key=lambda s: -np.interp(s["start"], np.arange(len(closes)), closes))[:BLUNT_SECTIONS]
-    depths = [_sharp_from(wing, s["plane"], s["start"], d) for s in last]
-    sharp = None if None in depths else max(depths)
+    left, sharp = [(s["strip_mm"], n) for n, s in enumerate(sections)], d
+    while left:
+        # where the widest closes, then which of the others are still blunt there: the last to close need not be the widest
+        section = sections[max(left)[1]]
+        found = _sharp_from(wing, section["plane"], section["start"], sharp)
+        if found is None:
+            sharp = None
+            break
+        sharp, still = math.ceil(100 * found - 1e-6) / 100, []
+        for _, n in left:
+            edge, strip = _edge_at(wing, sections[n]["plane"], sections[n]["start"], sharp)
+            if edge == "blunt" and sections[n] is not section:
+                still.append((strip, n))
+        left = still
     error = BluntEdge(f"At {d:g} mm the inner trailing edge would be blunt, {widest['strip_mm']:.3f} mm wide near "
                       f"{wing._near(widest)}, and the closing cap is made for a sharp one only. " +
                       ("The offset runs out before that edge is sharp" if sharp is None else
-                       f"It is sharp from {math.ceil(100 * sharp) / 100:.2f} mm"))
+                       f"It is sharp from {sharp:.2f} mm"))
     error.depth_mm, error.sharp_from_mm = d, sharp
     return error
+
+
+def _edge_at(wing, plane, position, d):
+    """The inner trailing edge on a plane at depth d, "blunt", "sharp" or "gone" with its section, and its width."""
+    try:
+        section = wing.section(plane, d, position)
+    except offset.OffsetRefusal:
+        return "blunt", 0.0                              # it says nothing, so look deeper
+    if section is None:
+        return "gone", 0.0
+    return "blunt" if section["blunt"] else "sharp", section["strip_mm"]
 
 
 def _sharp_from(wing, plane, position, d):
     """The least depth, to SHARP_TOLERANCE_MM, at which the inner trailing edge on a plane comes to a point, or None if
     there is no section left by then."""
-    def edge(depth):
-        try:
-            section = wing.section(plane, depth, position)
-        except offset.OffsetRefusal:
-            return "blunt"                               # it says nothing, so look deeper
-        return "gone" if section is None else "blunt" if section["blunt"] else "sharp"
-
+    edge = lambda depth: _edge_at(wing, plane, position, depth)[0]  # noqa: E731
     low, high = d, 2 * d
     while (found := edge(high)) == "blunt":
         low, high = high, 2 * high
