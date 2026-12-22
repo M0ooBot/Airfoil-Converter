@@ -257,6 +257,21 @@ def test_a_body_that_fails_does_not_stop_the_others(files, tmp_path, wrong):
     assert not (tmp_path / "out" / "in080" / "boundary.STEP").exists()
 
 
+def test_a_body_cut_at_every_section_is_built_and_said(files, tmp_path):
+    sections = len(read(files, "in080/boundary-plan.json")["joins"])
+    cut = {"faces": 2 * sections + 1, "edges": 4 * sections, "vertices": 2 * sections + 1}
+    assert swboundary.cut_body({"faces": 3, "edges": 4, "vertices": 3}, 31) == {"faces": 63, "edges": 124, "vertices": 63}
+    folder = write(tmp_path / "set", files)
+    for n, (wrong, built) in enumerate(((cut, True), ({**cut, "edges": cut["edges"] - 1}, False),
+                                        ({**cut, "faults": 1}, False), ({**cut, "twice": True}, False),
+                                        ({**cut, "faces": cut["faces"] - 2}, False))):
+        receipt = swboundary.build_set(lambda: Bodies({"in080_tip_boundary": wrong}), folder, tmp_path / f"out{n}")  # noqa
+        assert [body["built"] for body in receipt["bodies"]] == [built, True]
+    for stem, shape in (("in080", "cut at every section"), ("in095", "as planned")):
+        rows = json.loads((tmp_path / "out0" / stem / "boundary.json").read_bytes())["ops"]
+        assert [row["shape"][:len(shape)] for row in rows if "shape" in row] == [shape]
+
+
 def test_a_set_is_checked_whole_before_solidworks(files, tmp_path):
     def attach():
         raise AssertionError("SolidWorks was asked for")
@@ -304,6 +319,8 @@ def test_a_sets_bundles_are_read_for_the_step_check(files, result, tmp_path):
     manifest, wing = step_check.read_set(folder)
     body = result.bodies[0.95]
     planned = step_check.read_bundle(folder, "in095", manifest, wing)
+    assert len(planned.sections) == len(body.drawn) and planned.body == {"faces": 3, "edges": 4, "vertices": 3}
+    assert np.allclose(planned.sections[0]["upper"][[0, -1]], body.drawn[0]["upper"][[0, -1]], atol=1e-6)
     assert planned.d == 0.95 and planned.faces == 3 and planned.reach == body.cap["reach_mm"]
     assert np.allclose(planned.tip, body.tip, atol=1e-6) and np.allclose(planned.base.origin, body.cap["start_mm"])
     outer = step_check.Surroundings(wing, planned.base)

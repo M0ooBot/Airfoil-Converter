@@ -4,8 +4,9 @@
 // params: bundle = Windows path of the bundle's folder (in150, with boundary-plan.json, offset-report.json and
 // check-points.json in it).
 // A refusal, or a Boundary with a rebuild error, is returned and not thrown, so the part stays open for a look.
-// built = one Boundary without error, one fault-free solid with the planned faces, edges and vertices, and every point
-// read (sections, guides and check points) within 0.02 mm of it, leaving out the crest (the last 2 mm of height below the
+// built = one Boundary without error, one fault-free solid with the planned faces, edges and vertices or with exactly those
+// of the same solid cut at every section (shape says which; this script does not look whether the cuts are smooth, step_check
+// does), and every point read (sections, guides and check points) within 0.02 mm of it, leaving out the crest (the last 2 mm of height below the
 // tip), which is reported apart: near the crest judge the wall on the exported STEP (airfoil_converter.tip.step_check).
 var doc = ctx.Document ?? throw new InvalidOperationException("A new isolated part is required.");
 if (doc is not PartDoc part || !string.IsNullOrEmpty(doc.GetPathName()))
@@ -201,12 +202,17 @@ if (solids.Length == 1) {
     foreach (var row in list.RootElement.GetProperty("points").EnumerateArray())
         Check(row.EnumerateArray().Select(value => value.GetDouble() / 1000).ToArray(), "check points");
 }
-bool shape = bodies.Length == 1 && bodies[0].faces == expectedBody.GetProperty("faces").GetInt32()
-    && bodies[0].edges == expectedBody.GetProperty("edges").GetInt32() && bodies[0].vertices == expectedBody.GetProperty("vertices").GetInt32();
+int Planned(string count) => expectedBody.GetProperty(count).GetInt32();
+// the planned solid with its skin faces cut across at n - 1 sections past the root: n = 1 is the plan itself
+bool CutInto(int n) => bodies.Length == 1 && bodies[0].faces == (Planned("faces") - 1) * n + 1
+    && bodies[0].edges == Planned("edges") * n && bodies[0].vertices == (Planned("vertices") - 1) * n + 1;
+bool planned = CutInto(1), cutAtSections = !planned && CutInto(profiles.Length);
+string shape = planned ? "as planned" : cutAtSections
+    ? "cut at every section: airfoil_converter.tip.step_check must find the seams smooth in the STEP" : "neither";
 ctx.SetResult(new {
     built = boundary is not null && rebuildError is null && error == 0 && !warning && solids.Length == 1 && sheets.Length == 0
-        && bodies[0].faults == 0 && shape && read > crestRead && worst <= OnBodyMm && double.IsFinite(crestWorst),
-    rebuildError, shapeAsPlanned = shape, pointsRead = read, worstMm = double.IsFinite(worst) ? worst : -1, worstAt, worstOf, overLimit, crestRead, crestWorstMm = double.IsFinite(crestWorst) ? crestWorst : -1,
+        && bodies[0].faults == 0 && (planned || cutAtSections) && read > crestRead && worst <= OnBodyMm && double.IsFinite(crestWorst),
+    rebuildError, shapeAsPlanned = planned, cutAtSections, shape, pointsRead = read, worstMm = double.IsFinite(worst) ? worst : -1, worstAt, worstOf, overLimit, crestRead, crestWorstMm = double.IsFinite(crestWorst) ? crestWorst : -1,
     revision = ctx.Sw.RevisionNumber(), document = doc.GetTitle(), feature = boundary?.Name, error, warning,
     profiles = profiles.Length, guides = guides.Length,
     tipGuide = vertexGuide, featuresAdded = featuresAfter - featuresBefore, sheets = sheets.Length, bodies,

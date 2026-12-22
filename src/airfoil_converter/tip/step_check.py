@@ -12,7 +12,10 @@ STEP. Needs numpy, scipy and cadquery-ocp. Run it with a memory limit.
 
 A body passes when
 - it is one valid solid, right side out, with the planned number of faces, exactly one of them flat: the root,
-  in the plane of the outer wing's first section, the centre plane but for a wing that starts outboard of it;
+  in the plane of the outer wing's first section, the centre plane but for a wing that starts outboard of it. SolidWorks
+  may also return the same skin cut across at every section. That passes too, if it has exactly the faces, edges and
+  vertices the cuts make, one seam along each half of each section, and no seam where the faces' normals turn by more than
+  SEAM_DEG. The report's "topology" says which of the two it is, and the worst seam;
 - its top is at the planned tip within END_MM;
 - the wall is nowhere under the depth by more than WALL_MM + FOLLOW_MM, nor over it by more below the cap, not counting
   what rounding a nose took off there. WALL_MM is what the written curves are held to, FOLLOW_MM what SolidWorks may add
@@ -83,6 +86,9 @@ EDGE_BAND_MM = 1.0            # this close to the nose or tail line the "edge" c
 CELLS_MM = {"wing": 2.5, "winglet": 1.5, "edge": 0.5, "cap": 0.2, "crest": 0.1}
 MESH_MM, MESH_RAD = 0.02, 0.1
 PARTS_AT_ONCE = 300_000        # mesh parts measured at once, for memory
+# A seam along a section lies within SEAM_OFF_MM of its written curve, and is read at SEAM_SAMPLES places, closer together
+# toward its ends. The real one (flared in120, 31 sections) turns by at most 0.0003 deg.
+SEAM_DEG, SEAM_OFF_MM, SEAM_SAMPLES = 0.05, 0.05, 64
 START_MM, SPLIT_MM = 3 * MESH_MM, 1.0     # where searches start (see above); mesh triangles split to this for finding it
 
 
@@ -143,6 +149,97 @@ def is_flat(face):
     from OCP.GeomAbs import GeomAbs_Plane
 
     return BRepAdaptor_Surface(face).GetType() == GeomAbs_Plane
+
+
+def topology_of(shape, planned):
+    """Whether a solid has its planned faces or is the same solid cut at every section, for the report, and what is wrong
+    with it. planned.sections holds the written halves of each section, root first, as dense points from end to end."""
+    from OCP.BRep import BRep_Tool
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_VERTEX
+    from OCP.TopExp import TopExp
+    from OCP.TopTools import TopTools_IndexedDataMapOfShapeListOfShape, TopTools_IndexedMapOfShape
+    from OCP.TopoDS import TopoDS
+
+    faces, vertices = TopTools_IndexedMapOfShape(), TopTools_IndexedMapOfShape()
+    TopExp.MapShapes_s(shape, TopAbs_FACE, faces)
+    TopExp.MapShapes_s(shape, TopAbs_VERTEX, vertices)
+    around = TopTools_IndexedDataMapOfShapeListOfShape()
+    TopExp.MapShapesAndAncestors_s(shape, TopAbs_EDGE, TopAbs_FACE, around)
+    edges = [(TopoDS.Edge_s(around.FindKey(i)), [TopoDS.Face_s(face) for face in around.FindFromIndex(i)])
+             for i in range(1, around.Extent() + 1)]
+    edges = [(edge, sides) for edge, sides in edges if not BRep_Tool.Degenerated_s(edge)]
+    count = {"faces": faces.Extent(), "edges": len(edges), "vertices": vertices.Extent()}
+    if count["faces"] == planned.faces:
+        return {"is": "as planned", **count}, []
+    sections = getattr(planned, "sections", None)
+    cut = sections and swboundary.cut_body(planned.body, len(sections))
+    if count != cut:
+        wrong = f"{count['faces']} faces, not the planned {planned.faces}"
+        if cut and count["faces"] == cut["faces"]:
+            wrong += f", and not cut at its sections: {count}, not {cut}"
+        elif cut:
+            wrong += f" nor the {cut['faces']} of a body cut at every section"
+        return {"is": "neither as planned nor cut at every section", **count}, [wrong]
+    return seams_of(edges, sections, count)
+
+
+def seams_of(edges, sections, count):
+    """The report and faults of a solid with the counts of one cut at every section: each half of each section past the
+    root has one seam along it, from end to end, and no seam is creased."""
+    from scipy.spatial import cKDTree
+
+    halves = {(n, half): (points, cKDTree(points)) for n, section in enumerate(sections) if n
+              for half, points in section.items()}
+    turns, worst = {}, (-1.0, None)
+    for edge, sides in edges:
+        if len(sides) != 2 or any(is_flat(face) for face in sides):
+            continue
+        points, normals = along_seam(edge, sides)
+        for key, (written, tree) in halves.items():
+            ends = [written[[0, -1]], written[[-1, 0]]]
+            if tree.query(points)[0].max() <= SEAM_OFF_MM and min(
+                    np.linalg.norm(points[[0, -1]] - end, axis=1).max() for end in ends) <= SEAM_OFF_MM:
+                across, along = np.linalg.norm(np.cross(*normals), axis=1), (normals[0] * normals[1]).sum(axis=1)
+                angle = np.degrees(np.arctan2(across, along))
+                angle[~np.isfinite(angle)] = 180.0                     # a place without a normal is not smooth
+                turns.setdefault(key, []).append(float(angle.max()))
+                worst = max(worst, (float(angle.max()), points[angle.argmax()].round(3).tolist()), key=lambda w: w[0])
+                break
+    record = {"is": "cut at every section", **count, "seams": sum(map(len, turns.values())),
+              "worst_seam_deg": worst[0] if worst[1] else None, "worst_seam_at": worst[1]}
+    failures = []
+    odd = [f"{half} half of section {n + 1}" for n, half in halves if len(turns.get((n, half), ())) != 1]
+    if odd:
+        failures.append(f"{count['faces']} faces, but not cut at its sections: not one seam along the {', '.join(odd[:4])}"
+                        + (f" and {len(odd) - 4} more" if len(odd) > 4 else ""))
+    if worst[0] > SEAM_DEG:
+        creased = sum(angle > SEAM_DEG for found in turns.values() for angle in found)
+        failures.append(f"a seam between two faces is creased: {worst[0]:.3f} deg at {worst[1]} ({creased} seams)")
+    return record, failures
+
+
+def along_seam(edge, sides):
+    """Points along an edge, its two ends first and last, and the outward unit normals (2, n, 3) of the faces it joins."""
+    from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Curve2d, BRepAdaptor_Surface
+    from OCP.TopAbs import TopAbs_REVERSED
+    from OCP.gp import gp_Pnt, gp_Vec
+
+    curve = BRepAdaptor_Curve(edge)
+    first, last = curve.FirstParameter(), curve.LastParameter()
+    at = first + (last - first) * 0.5 * (1 - np.cos(np.linspace(0, np.pi, SEAM_SAMPLES)))
+    points = np.array([(p.X(), p.Y(), p.Z()) for p in (curve.Value(float(t)) for t in at)])
+    normals = []
+    for face in sides:
+        surface, on = BRepAdaptor_Surface(face), BRepAdaptor_Curve2d(edge, face)
+        out = -1.0 if face.Orientation() == TopAbs_REVERSED else 1.0
+        rows = []
+        for t in at:
+            uv, p, a, b = on.Value(float(t)), gp_Pnt(), gp_Vec(), gp_Vec()
+            surface.D1(uv.X(), uv.Y(), p, a, b)
+            rows.append(np.cross([a.X(), a.Y(), a.Z()], [b.X(), b.Y(), b.Z()]))
+        size = np.linalg.norm(rows, axis=1)
+        normals.append(out * np.array(rows) / np.where(size > 1e-12, size, np.nan)[:, None])
+    return points, np.array(normals)
 
 
 def closest_on_triangles(p, tri):
@@ -343,8 +440,8 @@ class Body:
                 self.failures.append(f"an {kind} has a tolerance of {value:.2g} mm, over {TOLERANCE_MM:g}")
         if volume <= 0:
             self.failures.append(f"the solid is inside out (volume {volume:.0f} mm3)")
-        if len(faces) != planned.faces:
-            self.failures.append(f"{len(faces)} faces, not the planned {planned.faces}")
+        self.record["topology"], wrong = topology_of(shape, planned)
+        self.failures += wrong
         if len(roots) != 1 or len(flat) != 1:
             self.failures.append(f"{len(flat)} flat faces, {len(roots)} of them the root in its plane; only "
                                  "the root may be flat")
@@ -742,9 +839,12 @@ def read_bundle(folder, name, manifest, wing):
     if differ:
         raise ValueError(f"{name} does not match its set: " + "; ".join(differ))
     checks = read_checks(documents[CHECK_POINTS], report["check_points"])
-    edges = [inner._dense(inner._rows(curves[plan["files"][f"{report['name']}_{end}"]]), 64) for end in ("le", "te")]
+    written = lambda name: inner._dense(inner._rows(curves[plan["files"][name]]), 64)  # noqa: E731
+    edges = [written(f"{report['name']}_{end}") for end in ("le", "te")]
+    sections = [dict(zip(("upper", "lower"), map(written, join["curves"]))) for join in plan["joins"]]
     planned = SimpleNamespace(name=name, d=d, start=0.0, reach=made.reach, tip=made.tip, base=made.base,
-                              faces=plan["expected_body"]["faces"], edges=np.vstack(edges), checks=checks,
+                              faces=plan["expected_body"]["faces"], body=plan["expected_body"], sections=sections,
+                              edges=np.vstack(edges), checks=checks,
                               off_cap=IntendedCap.from_cap(made).off, bundle={"manifest_sha256": digest})
     if rounding:
         extra = [found["extra_wall_mm"] for region, found in rounding["by_region"].items() if region != "closing cap"]
@@ -790,7 +890,7 @@ def main(argv=None):
         print(json.dumps(pair, indent=1), flush=True)
     limits = {"wall_mm": WALL_MM + FOLLOW_MM, "gap_mm": GAP_MM, "cap_gap_mm": CAP_GAP_MM, "shape_mm": SHAPE_MM,
               f"shape_in_the_last_{CREST_HEIGHT_MM:g}_mm_mm": CREST_SHAPE_MM, "skins_apart_share": THIN_FRACTION,
-              "skins_apart_from_intended_mm": THIN_FROM_MM, "tolerance_mm": TOLERANCE_MM}
+              "skins_apart_from_intended_mm": THIN_FROM_MM, "tolerance_mm": TOLERANCE_MM, "seam_deg": SEAM_DEG}
     sources = {leaf: sha256((HERE / leaf).read_bytes().replace(b"\r\n", b"\n")).hexdigest() for leaf in SOURCES}
     report = {"sources_sha256": {"of": "each file with CRLF read as LF, the bytes git stores", **sources},
               "outer_sections_sha256": wing.outer.sha256, "limits": limits, "cells_mm": CELLS_MM,

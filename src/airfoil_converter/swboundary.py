@@ -497,7 +497,7 @@ def _run(attach: Callable[[], SolidWorks], plan: dict, bundle: Path, folder: Pat
         if not any(as_built[kind] for kind in ("solid", "sheet")):
             raise swcom.SolidWorksError("The Boundary has no body to export.")
         if OWN_PREFIX.match(name):
-            _require_one_solid(as_built, plan["expected_body"])
+            row["shape"] = _require_one_solid(as_built, plan["expected_body"], len(plan["joins"]))
         receipt["netblend_features"] = sw.boundary_features()
         checkpoint("read the Boundary feature and its as-built bodies")
 
@@ -588,13 +588,25 @@ def _run(attach: Callable[[], SolidWorks], plan: dict, bundle: Path, folder: Pat
     return receipt
 
 
-def _require_one_solid(census: Mapping[str, Any], expected: Mapping[str, int]) -> None:
-    """An inner body in its own part is one fault-free solid with the planned faces, edges and vertices."""
+def cut_body(expected: Mapping[str, int], sections: int) -> dict:
+    """The planned solid cut across at every one of its sections, as SolidWorks may return it: each skin face is then one
+    face from section to section and one to the tip, 63 faces, 124 edges and 63 vertices for 31 sections of two halves."""
+    return {"faces": (expected["faces"] - 1) * sections + 1, "edges": expected["edges"] * sections,
+            "vertices": (expected["vertices"] - 1) * sections + 1}
+
+
+def _require_one_solid(census: Mapping[str, Any], expected: Mapping[str, int], sections: int) -> str:
+    """An inner body in its own part is one fault-free solid with the planned faces, edges and vertices, or with those of
+    the same solid cut at every section. Returns which of the two; whether the cuts are smooth is step_check's to say."""
     solids, sheets = census.get("solid", []), census.get("sheet", [])
-    if (len(solids) != 1 or sheets or solids[0].get("faults")
-            or any(solids[0].get(key) != count for key, count in expected.items())):
-        raise swcom.SolidWorksError(f"The inner body should be one fault-free solid with {dict(expected)}; the part "
-                                    f"holds solids {solids} and {len(sheets)} sheets.")
+    cut = cut_body(expected, sections)
+    if len(solids) == 1 and not sheets and not solids[0].get("faults"):
+        for counts, shape in ((expected, "as planned"), (cut, "cut at every section: tip.step_check must find the seams "
+                                                              "smooth in the STEP")):
+            if all(solids[0].get(key) == count for key, count in counts.items()):
+                return shape
+    raise swcom.SolidWorksError(f"The inner body should be one fault-free solid with {dict(expected)}, or {cut} if cut "
+                                f"at every section; the part holds solids {solids} and {len(sheets)} sheets.")
 
 
 def load_set(folder: Path) -> list:

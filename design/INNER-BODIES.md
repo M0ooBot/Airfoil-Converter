@@ -148,8 +148,8 @@ How the rules were read where they left room:
   (`guide_row_ratio_built_before` is false). Where that fails too, the guide's last rows are dropped, as the spike does.
   By rule 3 a default start only comes to this when no start allows 0.60 or 0.65 without dropped rows.
 - **Guides drawn as built (rule 3's fifth condition).** From the furthest start that meets the first four, the start is
-  moved inboard 0.25 mm at a time, 16 times, then twice as far each time up to 8 mm, down to the seam or the root itself,
-  until the guides of every cap in it can be drawn at 0.60 or 0.65 with none dropped; then narrowed to 0.01 mm. If none can, the first start
+  moved inboard 0.25 mm at a time, 16 times, then twice as far each time, but by no more than 8 mm or a fifth of the way
+  moved so far, down to the seam or the root itself, until the guides of every cap in it can be drawn at 0.60 or 0.65 with none dropped; then narrowed to 0.01 mm. If none can, the first start
   stays and `cap.guides_as_built` is false.
 - **Pairs.** The clearance is the difference of the depths. The shared start is the furthest that works with the deeper
   cap already shortened. The plan uses half of the 0.001 mm; if the drawn caps still lose it, the reach is cut by 1 % and
@@ -226,6 +226,10 @@ was read where it left room:
 - **MCP** offsets the wing `build_tip` was given as law stations. A `wing-outer-sections` file, which is how S3F comes, goes
   through Python or the command line.
 - **The outer file is copied** into the set, so the STEP checks need nothing else.
+- **A skin cut at its sections.** SolidWorks returned the flared 1.2 body as 63 faces, 124 edges and 63 vertices, not 3 / 4 /
+  3: one smooth skin cut across at each of its 31 sections (the faces' normals turn by at most 0.0003 deg there). Such a body
+  is accepted if it has exactly those counts. `build-inner.cs` and `swboundary` count and say which of the two it is;
+  `step_check` also finds one seam along each half of each section and fails any that turns by more than 0.05 deg.
 - **A law-built wing's cap** is 23 or more rings of its law, closer toward the tip, at the profile parameters of the last
   wing section's points. On the flared wing and Wing B they stand within 0.003 mm of the exporter's files.
 - **One change to step 2's checks.** Past the last section a round inner nose is now carried on in the model the checks read,

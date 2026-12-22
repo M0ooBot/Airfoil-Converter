@@ -669,6 +669,97 @@ def test_cap_skins_too_close_fail(cap_of_wafer, monkeypatch):
     assert body.failures and all("under 0.5 of the intended thickness apart" in text for text in body.failures)
 
 
+# ---------------------------------------------------------------- a skin cut across at its sections
+# The wafer brought to a point at its top, as the real bodies end, whole or cut across at LEAF_CUTS. kink turns both skins
+# by that many degrees at the last cut.
+LEAF_CUTS = (0.3, 0.7)
+
+
+def leaf_point(u, v, kink=0.0):
+    last = LEAF_CUTS[-1]
+    turned = math.tan(math.radians(kink)) * H * max(u - last, 0.0) * (1 - u) / (1 - last)
+    return np.array([-H * u, (0.5 * THICK * (1 - u * u) + turned) * (1 - v * v), 0.5 * CHORD * (1 - u) * v])
+
+
+def leaf(cuts=LEAF_CUTS, kink=0.0):
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakeSolid, BRepBuilderAPI_Sewing
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeWire
+    from OCP.Geom import Geom_BezierSurface
+    from OCP.TColgp import TColgp_Array2OfPnt
+    from OCP.TopoDS import TopoDS
+    from OCP.gp import gp_Pnt
+
+    sew, root, ends = BRepBuilderAPI_Sewing(1e-6), BRepBuilderAPI_MakeWire(), (0.0, *cuts, 1.0)
+    for flip in (1, -1):
+        for low, high in zip(ends[:-1], ends[1:]):
+            # the points are quadratic in u and in v, so three each way make the patch exactly
+            at = np.array([[leaf_point(u, v, kink) * [1, flip, 1] for v in (-1, 0, 1)] for u in (low, 0.5 * (low + high), high)])
+            for axis in (0, 1):
+                first, middle, last = np.moveaxis(at, axis, 0)
+                at = np.stack([first, 2 * middle - 0.5 * (first + last), last], axis)
+            poles = TColgp_Array2OfPnt(1, 3, 1, 3)
+            for i, j in np.ndindex(3, 3):
+                poles.SetValue(i + 1, j + 1, gp_Pnt(*map(float, at[i, j])))
+            surface = Geom_BezierSurface(poles)
+            sew.Add(BRepBuilderAPI_MakeFace(surface, 1e-7).Face())
+            if low == 0.0:
+                root.Add(BRepBuilderAPI_MakeEdge(surface.UIso(0.0)).Edge())
+    sew.Add(BRepBuilderAPI_MakeFace(root.Wire(), True).Face())
+    sew.Perform()
+    solid = BRepBuilderAPI_MakeSolid(TopoDS.Shell_s(sew.SewedShape())).Solid()
+    return solid if step_check.volume_of(solid) > 0 else TopoDS.Solid_s(solid.Reversed())
+
+
+def check_leaf(monkeypatch, shape, sections=(0.0, *LEAF_CUTS), **changes):
+    pytest.importorskip("OCP")
+    for cell in ("cap", "crest"):
+        monkeypatch.setitem(step_check.CELLS_MM, cell, 0.25)
+    rows = []
+    for u in np.append(np.linspace(0, 0.99, 41), 0.9995):                 # short of the point, as from_cap's are
+        rows.append({"le": leaf_point(u, -1.0), "te": leaf_point(u, 1.0),
+                     **{("upper", f): leaf_point(u, 2 * f - 1) for f in step_check.IntendedCap.FRACTIONS},
+                     **{("lower", f): leaf_point(u, 2 * f - 1) * [1, -1, 1] for f in step_check.IntendedCap.FRACTIONS}})
+    across, nose = np.linspace(-1, 1, 401), np.array([leaf_point(u, -1.0) for u in np.linspace(0, 1, 100)])
+    plan = {"name": "leaf", "d": 1.0, "start": -0.5, "reach": H + 0.5, "tip": np.array([-H, 0.0, 0.0]), "faces": 3,
+            "body": {"faces": 3, "edges": 4, "vertices": 3}, "edges": np.vstack([nose, nose * [1, 1, -1]]),
+            "sections": [{half: np.array([leaf_point(u, v) * [1, flip, 1] for v in across])
+                          for half, flip in (("upper", 1), ("lower", -1))} for u in sections],
+            "checks": np.array([leaf_point(u, v) for u in np.linspace(0.05, 0.6, 12) for v in np.linspace(-0.9, 0.9, 13)]),
+            "off_cap": step_check.IntendedCap(rows).off}
+    return step_check.check_body(shape, SimpleNamespace(**{**plan, **changes}), Around())
+
+
+def test_a_smooth_skin_may_be_whole_or_cut_at_every_section(monkeypatch):
+    pytest.importorskip("OCP")
+    whole, cut = check_leaf(monkeypatch, leaf(())), check_leaf(monkeypatch, leaf())
+    assert whole.failures == [] and cut.failures == []
+    assert whole.record["topology"] == {"is": "as planned", "faces": 3, "edges": 4, "vertices": 3}
+    told = cut.record["topology"]
+    assert {k: told[k] for k in ("is", "faces", "edges", "vertices", "seams")} == {
+        "is": "cut at every section", "faces": 7, "edges": 12, "vertices": 7, "seams": 4}
+    assert 0 <= told["worst_seam_deg"] < 0.001
+
+
+def test_a_creased_seam_fails(monkeypatch):
+    pytest.importorskip("OCP")
+    slight, creased = (check_leaf(monkeypatch, leaf(kink=kink)) for kink in (0.04, 0.07))
+    assert slight.failures == [] and slight.record["topology"]["worst_seam_deg"] == pytest.approx(0.04, rel=0.05)
+    text, = creased.failures                                          # nothing else is wrong with it
+    assert "a seam between two faces is creased: 0.07" in text and "(2 seams)" in text
+    assert creased.record["topology"]["worst_seam_at"][0] == pytest.approx(-H * LEAF_CUTS[-1], abs=1e-3)
+
+
+def test_a_skin_cut_in_any_other_way_fails(monkeypatch):
+    pytest.importorskip("OCP")
+    one_short = check_leaf(monkeypatch, leaf(LEAF_CUTS[:1]))
+    assert one_short.failures == ["5 faces, not the planned 3 nor the 7 of a body cut at every section"]
+    elsewhere = check_leaf(monkeypatch, leaf((0.3, 0.65)))
+    assert elsewhere.failures == ["7 faces, but not cut at its sections: not one seam along the upper half of section 3, "
+                                  "lower half of section 3"]
+    miscounted = check_leaf(monkeypatch, leaf(), body={"faces": 3, "edges": 5, "vertices": 3})
+    assert len(miscounted.failures) == 1 and "and not cut at its sections" in miscounted.failures[0]
+
+
 ARC, SAG = 40.0, 37.0             # two arcs of radius ARC, centres SAG either side of the chord: sharp at both ends
 
 

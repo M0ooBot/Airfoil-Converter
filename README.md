@@ -801,7 +801,8 @@ curves into `--out` before SolidWorks reads them, so there only `--out` must be 
 python -m airfoil_converter.tip.step_check bodies in150=in150.STEP in165=in165.STEP --out report.json
 ```
 
-It reads the shape, the wall, the cap against the intended one and the gap of every pair, and says PASS or FAIL.
+It reads the shape, the wall, the cap against the intended one and the gap of every pair, and says PASS or FAIL. SolidWorks
+may return a body's skin cut across at every section: that passes as long as every seam is smooth.
 
 ### Measured shapes
 
