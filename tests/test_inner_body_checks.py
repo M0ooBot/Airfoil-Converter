@@ -686,7 +686,8 @@ def leaf_point(u, v, kink=0.0):
     return np.array([-H * u, (0.5 * THICK * (1 - u * u) + turned) * (1 - v * v), 0.5 * CHORD * (1 - u) * v])
 
 
-def leaf(cuts=LEAF_CUTS, kink=0.0):
+def leaf(cuts=LEAF_CUTS, kink=0.0, crease=None):
+    """crease, (half its width in v, degrees), turns both skins at the last cut in the middle of the chord alone."""
     from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakeSolid, BRepBuilderAPI_Sewing
     from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeWire
     from OCP.Geom import Geom_BezierSurface
@@ -706,6 +707,8 @@ def leaf(cuts=LEAF_CUTS, kink=0.0):
             for i, j in np.ndindex(3, 3):
                 poles.SetValue(i + 1, j + 1, gp_Pnt(*map(float, at[i, j])))
             surface = Geom_BezierSurface(poles)
+            if crease and low == cuts[-1]:
+                surface = creased(surface, *crease, flip)
             sew.Add(BRepBuilderAPI_MakeFace(surface, 1e-7).Face())
             if low == 0.0:
                 root.Add(BRepBuilderAPI_MakeEdge(surface.UIso(0.0)).Edge())
@@ -713,6 +716,22 @@ def leaf(cuts=LEAF_CUTS, kink=0.0):
     sew.Perform()
     solid = BRepBuilderAPI_MakeSolid(TopoDS.Shell_s(sew.SewedShape())).Solid()
     return solid if step_check.volume_of(solid) > 0 else TopoDS.Solid_s(solid.Reversed())
+
+
+def creased(surface, half, degrees, flip):
+    """A patch of the leaf turned at its first section, over |v| < half: three stretches between knots of its own there, and
+    the one pole over them in the row next to the section moved. The section itself stays as it is."""
+    from OCP.GeomConvert import GeomConvert
+    from OCP.gp import gp_Pnt
+
+    spline = GeomConvert.SurfaceToBSplineSurface_s(surface)
+    for v in (-half, -half / 3, half / 3, half):
+        spline.InsertVKnot(0.5 + 0.5 * v, 1, 1e-12)
+    pole = spline.Pole(2, 4)
+    # its share is 0.75 in the middle, and the patch goes up by twice what the row does over its whole height
+    lift = math.tan(math.radians(degrees)) * H * (1 - LEAF_CUTS[-1]) / (2 * 0.75)
+    spline.SetPole(2, 4, gp_Pnt(pole.X(), pole.Y() + flip * lift, pole.Z()))
+    return spline
 
 
 def check_leaf(monkeypatch, shape, sections=(0.0, *LEAF_CUTS), **changes):
@@ -752,6 +771,15 @@ def test_a_creased_seam_fails(monkeypatch):
     text, = creased.failures                                          # nothing else is wrong with it
     assert "a seam between two faces is creased: 0.07" in text and "(2 seams)" in text
     assert creased.record["topology"]["worst_seam_at"][0] == pytest.approx(-H * LEAF_CUTS[-1], abs=1e-3)
+
+
+@pytest.mark.parametrize("half, degrees", [(0.02, 0.1), (0.01, 5.0), (0.002, 0.1)])
+def test_a_crease_over_a_small_part_of_a_seam_fails(monkeypatch, half, degrees):
+    pytest.importorskip("OCP")
+    body = check_leaf(monkeypatch, leaf(crease=(half, degrees)))
+    assert says(body, "a seam between two faces is creased") and says(body, "(2 seams)")
+    assert body.record["topology"]["worst_seam_deg"] == pytest.approx(degrees, rel=0.03)
+    assert body.record["topology"]["worst_seam_at"] == pytest.approx([-H * LEAF_CUTS[-1], 0.153, 0.0], abs=0.01)
 
 
 def test_a_skin_cut_in_any_other_way_fails(monkeypatch):

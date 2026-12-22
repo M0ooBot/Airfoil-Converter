@@ -229,7 +229,8 @@ was read where it left room:
 - **A skin cut at its sections.** SolidWorks returned the flared 1.2 body as 63 faces, 124 edges and 63 vertices, not 3 / 4 /
   3: one smooth skin cut across at each of its 31 sections (the faces' normals turn by at most 0.0003 deg there). Such a body
   is accepted if it has exactly those counts. `build-inner.cs` and `swboundary` count and say which of the two it is;
-  `step_check` also finds one seam along each half of each section and fails any that turns by more than 0.05 deg.
+  `step_check` also finds one seam along each half of each section and fails any that turns by more than 0.05 deg, read at
+  12 places between every two knots of the faces along it.
 - **Ridges beside the tip.** On S3F SolidWorks leaves a ridge about 0.01 mm high on each skin 0.03 to 0.2 mm aft of the tip,
   with an open groove between them. From one ridge the other skin reads as crossed. `step_check` therefore counts the exact
   faces along the line between them (0 in air, 1 in material, -1 or 2 where the skins have passed each other), and excuses

@@ -93,9 +93,11 @@ EDGE_BAND_MM = 1.0            # this close to the nose or tail line the "edge" c
 CELLS_MM = {"wing": 2.5, "winglet": 1.5, "edge": 0.5, "cap": 0.2, "crest": 0.1}
 MESH_MM, MESH_RAD = 0.02, 0.1
 PARTS_AT_ONCE = 300_000        # mesh parts measured at once, for memory
-# A seam along a section lies within SEAM_OFF_MM of its written curve, and is read at SEAM_SAMPLES places, closer together
-# toward its ends. The real one (flared in120, 31 sections) turns by at most 0.0003 deg.
-SEAM_DEG, SEAM_OFF_MM, SEAM_SAMPLES = 0.05, 0.05, 64
+# A seam along a section lies within SEAM_OFF_MM of its written curve. It is read at SEAM_SAMPLES places, closer together
+# toward its ends, and at SEAM_PLACES in each stretch between two knots of either face or of the seam's own curves. Within a
+# stretch the turn of two cubic faces is a polynomial of degree 10 at most, so it cannot be nothing at all those places and
+# more between them. The real one (flared in120, 31 sections) turns by at most 0.0003 deg.
+SEAM_DEG, SEAM_OFF_MM, SEAM_SAMPLES, SEAM_PLACES = 0.05, 0.05, 64, 12
 # How a crossing of the cap's skins is told from two ridges with air between: the places looked at along the line to the
 # other skin, the directions of the rays, how many must settle the count (all alike), and the most negative readings looked
 # into, deepest first.
@@ -241,6 +243,9 @@ def along_seam(edge, sides):
     curve = BRepAdaptor_Curve(edge)
     first, last = curve.FirstParameter(), curve.LastParameter()
     at = first + (last - first) * 0.5 * (1 - np.cos(np.linspace(0, np.pi, SEAM_SAMPLES)))
+    knots = np.unique(np.concatenate([[first, last], *(knots_along(edge, face, first, last) for face in sides)]))
+    within = knots[:-1, None] + np.diff(knots)[:, None] * np.arange(SEAM_PLACES) / SEAM_PLACES
+    at = np.unique(np.concatenate([at, within.ravel(), [last]]))
     points = np.array([(p.X(), p.Y(), p.Z()) for p in (curve.Value(float(t)) for t in at)])
     normals = []
     for face in sides:
@@ -254,6 +259,32 @@ def along_seam(edge, sides):
         size = np.linalg.norm(rows, axis=1)
         normals.append(out * np.array(rows) / np.where(size > 1e-12, size, np.nan)[:, None])
     return points, np.array(normals)
+
+
+def knots_along(edge, face, first, last):
+    """Where along an edge a face's surface, or the edge's own curves, pass from one polynomial piece to the next."""
+    from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Curve2d, BRepAdaptor_Surface
+    from OCP.GeomAbs import GeomAbs_CN
+    from OCP.TColStd import TColStd_Array1OfReal
+
+    def breaks(count, fill):
+        found = TColStd_Array1OfReal(1, count(GeomAbs_CN) + 1)
+        fill(found, GeomAbs_CN)
+        return np.array([found.Value(i) for i in range(1, found.Length() + 1)])
+
+    surface, on, curve = BRepAdaptor_Surface(face), BRepAdaptor_Curve2d(edge, face), BRepAdaptor_Curve(edge)
+    out = [breaks(own.NbIntervals, own.Intervals) for own in (on, curve)]
+    dense = np.unique(np.concatenate([np.linspace(first, last, 2001), *out]))
+    path = np.array([(uv.X(), uv.Y()) for uv in (on.Value(float(t)) for t in dense)])
+    for side, knots in enumerate((breaks(surface.NbUIntervals, surface.UIntervals),
+                                  breaks(surface.NbVIntervals, surface.VIntervals))):
+        # where the seam's path passes each knot, straight between two dense places: a few parts in a stretch would do
+        past = path[:, side, None] - knots
+        row, knot = np.nonzero((past[:-1] < 0) != (past[1:] < 0))
+        share = past[row, knot] / (past[row, knot] - past[row + 1, knot])
+        out.append(dense[row] + share * (dense[row + 1] - dense[row]))
+    found = np.concatenate(out)
+    return found[(found >= first) & (found <= last)]
 
 
 def closest_on_triangles(p, tri):
