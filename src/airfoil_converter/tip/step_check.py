@@ -28,9 +28,10 @@ A body passes when
 - in the cap the two skins never cross. SolidWorks can leave a tiny ridge on each skin beside the tip with an open groove
   between them, and from one ridge the nearest point of the other skin lies across the groove, which reads like a crossing.
   So where a reading is negative, the PLACES along the line to the other skin are looked at: rays are cut with the exact
-  faces and each cut counted by the way the face looks, which gives 0 in air and 1 in material. Skins that have passed each
-  other give -1 or 2 somewhere. Ridges are reported ("facing_ridges"), not failed. And where the intended cap is at least THIN_FROM_MM thick they stay at least
-  THIN_FRACTION of that apart;
+  faces, by a method that skips no cut (line_cuts), and each cut counted by the way the face looks. That gives 0 in air, 1
+  in material and -1 or 2 where the skins have passed each other. It is a pair of ridges only where every place is in air;
+  they are reported ("facing_ridges"), not failed. Anything else fails, a count that is not settled too. And where the
+  intended cap is at least THIN_FROM_MM thick the skins stay at least THIN_FRACTION of that apart;
 - every check point of the bundle lies on it within SHAPE_MM, or CREST_SHAPE_MM in the last CREST_HEIGHT_MM.
 A pair passes when the deeper body's skin lies inside the shallower's, the gap within GAP_MM of the depths' difference
 below the caps, and in the caps at least that difference less CAP_GAP_MM.
@@ -54,6 +55,7 @@ was cut away from the face, OpenCascade's distance is used instead.
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 from hashlib import sha256
 from pathlib import Path
@@ -64,11 +66,12 @@ import numpy as np
 from .. import swboundary
 from . import bodies, closing, inner, offset
 from .inner_bundle import CHECK_POINTS, OUTER_COPY, PARENT, PARENT_FORMAT, cap_of
+from .line_cuts import Cuts
 from .outer_file import parse_outer_sections
 from .row_skin import OuterWing
 
 HERE = Path(__file__).resolve().parent
-SOURCES = ("step_check.py", "inner_bundle.py", "closing.py", "rounding.py", "row_skin.py", "inner.py",
+SOURCES = ("step_check.py", "line_cuts.py", "inner_bundle.py", "closing.py", "rounding.py", "row_skin.py", "inner.py",
            "offset.py")                                 # what the checks and the intended cap are made from
 
 WALL_MM, FOLLOW_MM = 0.005, 0.001
@@ -94,11 +97,12 @@ PARTS_AT_ONCE = 300_000        # mesh parts measured at once, for memory
 # toward its ends. The real one (flared in120, 31 sections) turns by at most 0.0003 deg.
 SEAM_DEG, SEAM_OFF_MM, SEAM_SAMPLES = 0.05, 0.05, 64
 # How a crossing of the cap's skins is told from two ridges with air between: the places looked at along the line to the
-# other skin, the directions of the rays, how many must agree, and the most negative readings looked into, deepest first.
+# other skin, the directions of the rays, how many must settle the count (all alike), and the most negative readings looked
+# into, deepest first.
 PLACES = (0.1, 0.3, 0.5, 0.7, 0.9)
 RAYS = ((0.13, 0.41, 0.9), (-0.37, 0.22, 0.9), (0.05, -0.6, 0.8), (0.7, 0.1, 0.7), (-0.2, -0.3, -0.93), (0.6, -0.3, -0.7),
         (-0.8, 0.2, 0.5))
-RAYS_AGREE, MOST_CROSSINGS = 4, 300
+RAYS_AGREE, MOST_CROSSINGS = 3, 300
 START_MM, SPLIT_MM = 3 * MESH_MM, 1.0     # where searches start (see above); mesh triangles split to this for finding it
 
 
@@ -455,7 +459,7 @@ class Body:
         if len(roots) != 1 or len(flat) != 1:
             self.failures.append(f"{len(flat)} flat faces, {len(roots)} of them the root in its plane; only "
                                  "the root may be flat")
-        self.edges, self.cutters = cKDTree(planned.edges), None
+        self.edges, self.cuts = cKDTree(planned.edges), None
 
         def cell(points):
             h = outer.height(points) - planned.start
@@ -544,31 +548,15 @@ class Body:
 
     def layers(self, points):
         """How many times over the solid holds each point: 0 in air, 1 in material, anything else where its skins have
-        passed through each other. NaN where under RAYS_AGREE of the RAYS agree."""
-        from OCP.BRepAdaptor import BRepAdaptor_Surface
-        from OCP.IntCurvesFace import IntCurvesFace_Intersector
-        from OCP.TopAbs import TopAbs_REVERSED
-        from OCP.gp import gp_Dir, gp_Lin, gp_Pnt, gp_Vec
-
-        if self.cutters is None:
-            self.cutters = [(IntCurvesFace_Intersector(face, 1e-9), BRepAdaptor_Surface(face),
-                             -1.0 if face.Orientation() == TopAbs_REVERSED else 1.0) for face in parts(self.shape, "face")]
+        passed through each other. NaN unless RAYS_AGREE of the RAYS settle it (line_cuts) and all of those agree."""
+        if self.cuts is None:
+            self.cuts = Cuts(parts(self.shape, "face"), parts(self.shape, "edge"))
         out = np.full(len(points), np.nan)
         for i, point in enumerate(points):
-            counts = []
-            for ray in RAYS:
-                ray, count = np.array(ray) / np.linalg.norm(ray), 0
-                for cutter, surface, side in self.cutters:
-                    cutter.Perform(gp_Lin(gp_Pnt(*map(float, point)), gp_Dir(*map(float, ray))), 0.0, 1e5)
-                    for n in range(1, cutter.NbPnt() + 1):
-                        p, a, b = gp_Pnt(), gp_Vec(), gp_Vec()
-                        surface.D1(cutter.UParameter(n), cutter.VParameter(n), p, a, b)
-                        a, b = (np.array([v.X(), v.Y(), v.Z()]) for v in (a, b))
-                        count += int(np.sign(side * np.cross(a, b) @ ray))              # out of the solid, or into it
-                counts.append(count)
-            most = max(set(counts), key=counts.count)
-            if counts.count(most) >= RAYS_AGREE:
-                out[i] = most
+            settled = (count for count in (self.cuts.layers(point, ray) for ray in RAYS) if count is not None)
+            counts = list(itertools.islice(settled, RAYS_AGREE))
+            if len(counts) == RAYS_AGREE and len(set(counts)) == 1:
+                out[i] = counts[0]
         return out
 
     def toward_other_skin(self, points, owner, skin):
@@ -695,11 +683,12 @@ def cap_skins(off, owner, faces):
 
 def crossed_skins(body, points, owner, skin, apart):
     """Which points lie where the cap's skins have crossed. A negative reading alone does not say: across a groove between
-    two ridges it is negative too. One that cannot be told apart counts as crossed. The ridges go in the report."""
+    two ridges it is negative too, but there every place on the way is in air. Any other counts as crossed, one that is not
+    settled too. The ridges go in the report."""
     crossed, negative = apart < 0, np.flatnonzero(apart < 0)
     looked = negative[np.argsort(apart[negative], kind="stable")][:MOST_CROSSINGS]
     layers = body.toward_other_skin(points[looked], owner[looked], skin)
-    ridge = ((layers == 0) | (layers == 1)).all(axis=1)
+    ridge = (layers == 0).all(axis=1)
     crossed[looked[ridge]] = False
     ridges, found = looked[ridge], {}
     for row in layers[ridge].astype(int).tolist():
@@ -707,7 +696,8 @@ def crossed_skins(body, points, owner, skin, apart):
     body.record["facing_ridges"] = {
         "points": len(ridges), "largest_reading_mm": float(-apart[ridges[0]]) if len(ridges) else None,
         "largest_at": points[ridges[0]].round(3).tolist() if len(ridges) else None,
-        "in_material_at_places": found, "negative_readings": len(negative), "looked_into": len(looked)}
+        "in_material_at_places": found, "negative_readings": len(negative), "looked_into": len(looked),
+        "not_settled": int(np.isnan(layers).any(axis=1).sum())}
     return crossed
 
 

@@ -25,6 +25,7 @@ import check_gap  # noqa: E402
 import check_step  # noqa: E402
 
 from airfoil_converter.tip import step_check  # noqa: E402
+from airfoil_converter.tip.line_cuts import Cuts  # noqa: E402
 
 CHECKERS = {"spike": check_step, "general": step_check}
 
@@ -606,9 +607,9 @@ def cap_of_wafer(checker):
     return wafer_cap()
 
 
-def check_wafer(dent, cap, monkeypatch, solid=None):
+def check_wafer(dent, cap, monkeypatch, solid=None, crest=0.25):
     monkeypatch.setitem(check_step.CELLS_MM, "cap", 0.25)
-    monkeypatch.setitem(check_step.CELLS_MM, "crest", 0.25)
+    monkeypatch.setitem(check_step.CELLS_MM, "crest", crest)
     nose = np.array([wafer_point(u, -1.0) for u in np.linspace(0, 1, 100)])
     checks = np.array([wafer_point(u, v) * [1, flip, 1] for u in np.linspace(0.05, 0.6, 12)
                        for v in np.linspace(-0.9, 0.9, 13) for flip in (1, -1)])
@@ -800,14 +801,15 @@ def test_two_ridges_with_air_between_are_reported_not_failed(general, monkeypatc
     fine = np.r_[0.0, np.linspace(0.0005, 0.03, 60), np.geomspace(0.033, 1.0, 30)]
     body = check_wafer(0.0, wafer_cap(), monkeypatch, two_skins(ridged_point, (1 - fine)[::-1]))
     assert body.failures == []
-    # points on the groove's two walls, whether or not the sampling met them
-    walls = np.array([ridged_point(1 - w, v) * [1, flip, 1] for w in (0.001, 0.002, 0.003) for v in (-0.5, 0.0, 0.4)
-                      for flip in (1, -1)])
+    # points on the groove's two walls, whether or not the sampling met them: the ridges' tops are about 0.001 down
+    facing = lambda w: np.array([ridged_point(1 - w, v) * [1, flip, 1] for v in (-0.5, -0.2, 0.0, 0.2, 0.4)  # noqa: E731
+                                 for flip in (1, -1)])
+    walls = facing(0.0005)
     skin = np.array(body.record["cap_skin_of_each_face"])
     upper = next(n for n, face in enumerate(body.faces) if skin[n] >= 0 and face.near[:, 1].mean() > 0)
     owner = np.where(walls[:, 1] > 0, upper, 1 - upper)
     apart = body.apart(walls, owner, skin)
-    assert (apart < 0).sum() >= 6 and apart.min() < -0.001                 # they read like a crossing
+    assert (apart < 0).sum() >= 6 and apart.min() < -0.0003                # they read like a crossing
     crossed = step_check.crossed_skins(body, walls, owner, skin, apart)
     told = body.record["facing_ridges"]
     assert not crossed.any() and told["points"] == (apart < 0).sum()
@@ -816,6 +818,23 @@ def test_two_ridges_with_air_between_are_reported_not_failed(general, monkeypatc
     monkeypatch.setattr(step_check, "MOST_CROSSINGS", 2)
     assert step_check.crossed_skins(body, walls, owner, skin, apart).sum() == (apart < 0).sum() - 2
     monkeypatch.setattr(step_check, "RAYS_AGREE", len(step_check.RAYS) + 1)
+@pytest.mark.parametrize("by, wide", [(0.02, 0.15), (0.01, 0.1), (0.005, 0.1), (0.005, 0.2)])
+def test_skins_that_cross_in_a_narrow_place_fail(general, monkeypatch, by, wide):
+    # past each other by that much over 0.06 by 0.15 to 0.35 mm, just under the top: OpenCascade's own cutter misses these cuts
+    def point(u, v):
+        x, y, z = wafer_point(u, v)
+        share = math.exp(-(((1 - u) * H - 0.05) / 0.03) ** 4 - (v * CHORD / 2 / wide) ** 4)
+        return np.array([x, (1 - share) * y - share * by / 2, z])
+
+    solid = two_skins(point, np.r_[np.linspace(0, 0.9, 20), np.linspace(0.91, 1, 91)],
+                      np.r_[np.linspace(-1, -0.3, 15), np.linspace(-0.28, 0.28, 57), np.linspace(0.3, 1, 15)])
+    body = check_wafer(0.0, wafer_cap(), monkeypatch, solid, crest=0.1)
+    assert body.layers(np.array([[-H + 0.05, 0.0, 0.0]])).tolist() == [-1.0]
+    assert says(body, "the cap's skins cross")
+    told = body.record["facing_ridges"]
+    assert told["negative_readings"] >= 4 and told["points"] == told["not_settled"] == 0
+
+
     assert step_check.crossed_skins(body, walls, owner, skin, apart).sum() == (apart < 0).sum()
 
 
@@ -840,17 +859,49 @@ def in_lens(points, radius):
 
 
 def round_the_tail(radius):
+    # from the far side of its own ridge the way starts in material: that is not told from a crossing, so it fails
+    far = facing(0.002)
+    below = body.apart(far, owner, skin)
+    assert (below < 0).any() and step_check.crossed_skins(body, far, owner, skin, below).any()
     tail = lens_points(radius)[0]
     rng = np.random.default_rng(3)
     return tail + np.column_stack([rng.uniform(-0.3, 0.3, 200), rng.uniform(-5, 5, 200), rng.uniform(-0.1, 0.1, 200)])
 
 
+    # nothing but air all the way is a pair of ridges
+    monkeypatch.setattr(step_check, "MOST_CROSSINGS", 300)
+    for places, ridges in (([0, 0, 0, 0, 0], True), ([1, 1, 1, 1, 1], False), ([0, 0, 1, 0, 0], False),
+                           ([0, 0, -1, 0, 0], False), ([0, 0, math.nan, 0, 0], False)):
+        monkeypatch.setattr(body, "toward_other_skin", lambda points, *_: np.array([places] * len(points)))  # noqa: B023
+        assert step_check.crossed_skins(body, walls, owner, skin, apart).any() != ridges
 def test_the_sign_at_a_sharp_edge_comes_from_both_faces(occ):
     from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakeWire
     from OCP.BRepPrimAPI import BRepPrimAPI_MakePrism
     from OCP.GC import GC_MakeArcOfCircle
     from OCP.gp import gp_Pnt, gp_Vec
 
+    # and close to the skins and to the edge at the top, where they meet
+    rng = np.random.default_rng(1)
+    u, v, share = rng.uniform(0.5, 0.9999, 200), rng.uniform(-0.99, 0.99, 200), rng.uniform(0.9, 1.1, 200)
+    near = np.array([wafer_point(*at) for at in zip(u, v)]) * np.column_stack([np.ones(200), share, np.ones(200)])
+    assert np.array_equal(body.layers(near), np.where(share < 1, 1.0, 0.0))
+
+
+def test_a_count_that_cannot_be_settled_is_none(general, monkeypatch):
+    solid, up = wafer(), np.array([0.0, 1.0, 0.0])
+    cuts = Cuts(check_step.parts(solid, "face"), check_step.parts(solid, "edge"))
+    assert cuts.layers([-3.0, 0.0, 0.5], up) == 1 and cuts.layers([-3.0, -1.0, 0.5], up) == 0
+    on, edge = wafer_point(0.5, 0.0), wafer_point(0.5, -1.0)
+    assert cuts.layers(on, up) is None                                       # on a face
+    assert cuts.layers(edge - up, up) is None and cuts.layers(edge - up + [0, 0, 1e-5], up) is None       # through an edge
+    assert cuts.layers(edge - up + [0, 0, 1e-3], up) == 0
+    # along the skin's own tangent at its thickest line: it touches there, and does not cut
+    along = wafer_point(0.0, 0.0) - wafer_point(0.0, 0.0) * [0, 1, 0] + [-1e-3, 0.0, 0.0]
+    top = wafer_point(1e-3 / H, 0.0)
+    assert cuts.layers([along[0], top[1], -10.0], [0.0, 0.0, 1.0]) is None
+    # a face that is no plane, Bezier or B-spline settles nothing
+    round_end = capsule(8.5)
+    assert Cuts(check_step.parts(round_end, "face"), check_step.parts(round_end, "edge")).layers([-3.0, 0.0, 0.0], up) is None
     arc = lens_points(ARC) - [0, 10, 0]
     wire = BRepBuilderAPI_MakeWire()
     for flip in (1, -1):
