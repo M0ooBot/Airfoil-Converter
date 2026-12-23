@@ -242,9 +242,10 @@ was read where it left room:
   faces' Bezier patches, dropped only where their control points are clear of the line (`tip/line_cuts.py`); OpenCascade's
   own cutter, used before, misses cuts on faces with fine local shape and excused real crossings 0.005 to 0.02 mm deep and
   0.15 to 0.35 mm wide. Tried on those, on wide crossings down to 0.002 mm, and on 60 crossings 0.001 to 0.02 mm deep put
-  into each of the S3F 1.50, flared 0.8 and flared 1.2 bodies near the tip: none is excused. A crossing narrower than the
-  samples (0.1 mm apart in the last millimetre, 0.2 mm in the rest of the cap) can still go unseen. The ridges are listed
-  as `facing_ridges` in the report.
+  into each of the S3F 1.50, flared 0.8 and flared 1.2 bodies near the tip: none is excused. A crossing whose width is
+  less than the sample spacing (0.1 mm in the last millimetre, 0.2 mm in the rest of the cap) can still go unseen, even
+  a longer one, when no sample's line meets it: near the tip, slivers up to about 0.2 mm long and 0.007-0.014 mm wide did in
+  4 of 8 tries on S3F 2.60. The ridges are listed as `facing_ridges` in the report.
 - **The foot search along an edge.** `offset._newton_foot` stopped short where the nearest point lies on an edge of a skin, so
   `step_check` read the intended cap beside its nose joint up to several times too thick. It now goes on along the edge.
 - **A law-built wing's cap** is 23 or more rings of its law, closer toward the tip, at the profile parameters of the last
