@@ -21,7 +21,7 @@ This note only says where things stand.
 | 3. Bundles, executor, MCP | Built and reviewed (inner_bundle.py, law_wing.py, step_check.py, swboundary, MCP offset options, general build-inner.cs; old closed-tip code removed). The four review fixes of aa39fcb are tested (2026-12-22): MCP type checks, a root off the centre plane in step_check (`parse_outer_sections(root_anywhere=True)`), `why_no_deepest`, UNC path refusal in build-inner.cs. The record key `root_past_centre_plane_mm` became `root_past_its_plane_mm`. |
 | 4a. Wing Builder exporter | Done and reviewed (src/planeopt/outer_sections.py). The shared example fixture is byte-identical in both repos (SHA-256 7493be6b...). |
 | 4b. Wing Builder tool | Done: src/planeopt/inner_bodies.py (Converter pinned by commit, wall report, command, `--from-set`), inner_bodies_preview.py (the two pictures), tests against a fake Converter, README and skill. Run end to end at 0921244, whose generator source is the same as the pinned ebefad3's, on S3F (1.4, 1.5, 2.5, 2.6), flared (0.8, 1.2) and Wing B (0.8, 1.5): exit 0, and all 1,216 curve files byte-identical to the sets the SolidWorks parts were built from. The full suite with the pin at ebefad3 gave 1537 passed, 42 skipped; the slow test that runs the real pinned Converter ran and passed. |
-| 5. Acceptance | The general code's bundles were built in SolidWorks on 2026-12-22: S3F 1.40, 1.50, 2.50 and 2.60, flared 0.8 and 1.2, Wing B 0.8 and 1.5. Each is one solid without faults, and all eight pass `step_check`. Parts and STEPs: `C:\Users\M0obo\Documents\ConverterTip\inner-bodies\general-554e1c4-parts`. The rest of the spec's table is open. |
+| 5. Acceptance | The general code's bundles were built in SolidWorks on 2026-12-22: S3F 1.40, 1.50, 2.50 and 2.60, flared 0.8 and 1.2, Wing B 0.8 and 1.5. Each is one solid without faults, and all eight pass `step_check`. Parts and STEPs: `C:\Users\M0obo\Documents\ConverterTip\inner-bodies\general-554e1c4-parts`. The 0.8 mm flared body has no thin spot at its tip any more, the 1.2 mm one that SolidWorks refused on 2026-12-07 builds, and a 4 mm S3F body is refused by name (deepest 3.62 mm) while 1.5 mm still builds. The spec's 1.65 and 2.65 mm were not built with the general code: the designer uses the 0.1 mm pairs 1.40/1.50 and 2.50/2.60 instead, and the spike has built and checked 1.65 and 2.65. Left: the one test build below. |
 
 ## SolidWorks
 
@@ -67,4 +67,4 @@ Slid nose points accepted, up to about 0.04 mm off; swept kinks can over-read th
 ## Suggested next steps
 
 1. With the designer's go-ahead for SolidWorks, and not before: one test build with the changed `build-inner.cs`.
-2. The rest of step 5's acceptance, as the spec's table says.
+2. The designer's word on merging both branches.
