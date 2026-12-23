@@ -99,9 +99,9 @@ PARTS_AT_ONCE = 300_000        # mesh parts measured at once, for memory
 # more between them. The real one (flared in120, 31 sections) turns by at most 0.0003 deg.
 SEAM_DEG, SEAM_OFF_MM, SEAM_SAMPLES, SEAM_PLACES = 0.05, 0.05, 64, 12
 # How a crossing of the cap's skins is told from two ridges with air between: the places looked at along the line to the
-# other skin, the directions of the rays, how many must settle the count (all alike), and the most negative readings looked
-# into, deepest first.
-PLACES = (0.1, 0.3, 0.5, 0.7, 0.9)
+# other skin, close together at its two ends, where a thin crossed sliver may lie beside a sample; the directions of the
+# rays, how many must settle the count (all alike), and the most negative readings looked into, deepest first.
+PLACES = (0.01, 0.02, 0.1, 0.3, 0.5, 0.7, 0.9, 0.98, 0.99)
 RAYS = ((0.13, 0.41, 0.9), (-0.37, 0.22, 0.9), (0.05, -0.6, 0.8), (0.7, 0.1, 0.7), (-0.2, -0.3, -0.93), (0.6, -0.3, -0.7),
         (-0.8, 0.2, 0.5))
 RAYS_AGREE, MOST_CROSSINGS = 3, 300

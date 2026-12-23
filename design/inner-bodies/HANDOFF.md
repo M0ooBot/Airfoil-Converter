@@ -5,8 +5,8 @@ This note only says where things stand.
 
 ## Branches
 
-- Converter: `inner-bodies` on the `fork` remote (M0ooBot/Airfoil-Converter), head 21279e0 before the commit that updated
-  this note. Wing Builder still runs it at the older commit pinned in `CONVERTER_COMMIT`.
+- Converter: `inner-bodies` on the `fork` remote (M0ooBot/Airfoil-Converter), reviewed up to 0921244. After that only
+  `step_check` counts at four more places toward the other skin. Wing Builder still runs it at the older commit pinned in `CONVERTER_COMMIT`.
   Push to `fork` only, never `origin`. Merge nothing and open no PR without the designer.
 - Wing Builder: `inner-bodies` on `origin` (M0ooBot/Wing-Builder), head 6496912.
 - No Co-Authored-By or other attribution lines in commits or PRs (designer's rule).
@@ -16,7 +16,7 @@ This note only says where things stand.
 | Step | State |
 |---|---|
 | 0. S3F spike | Done. Six real bodies built in SolidWorks 2026 and checked: 1.40, 1.50, 1.65, 2.50, 2.60, 2.65 mm. They are in FW-v1's `cad/assembly/v0 Manufacture/Offset Wings` (the designer uses the 1.40/1.50 and 2.50/2.60 pairs, clearance 0.1 mm). Checker reports: `spike/step-check-140-150-165.json`, `spike/step-check-250-260-265.json`. |
-| 1. One skin model | Done and reviewed (outer_file.py, row_skin.py, offset.py). Later fix rounds went through the reviews of 2026-12-22. |
+| 1. One skin model | Done and reviewed (outer_file.py, row_skin.py, offset.py). All later fix rounds, of every step, up to 0921244 were reviewed on 2026-12-22, with no blockers in the closing review. The full suite at 0921244 gave 1519 passed, 2 skipped. |
 | 2. Closing cap, pairs, rounding | Built and reviewed (closing.py, rounding.py, bodies.py). The default start moves inboard until the guides use a built row ratio (0.60 or 0.65, no rows dropped), split pairs, refusal names and reasons, re-measure after the cap. The default starts were settled on 2026-12-22 for S3F 1.40/1.50 and 2.50/2.60, flared 0.8/1.2 and Wing B 0.8/1.5: no pair split, all guides at a built ratio (table in the spec's step 2 notes). A start moved more than 10 mm and more than the cap's reach is flagged with a note. |
 | 3. Bundles, executor, MCP | Built and reviewed (inner_bundle.py, law_wing.py, step_check.py, swboundary, MCP offset options, general build-inner.cs; old closed-tip code removed). The four review fixes of aa39fcb are tested (2026-12-22): MCP type checks, a root off the centre plane in step_check (`parse_outer_sections(root_anywhere=True)`), `why_no_deepest`, UNC path refusal in build-inner.cs. The record key `root_past_centre_plane_mm` became `root_past_its_plane_mm`. |
 | 4a. Wing Builder exporter | Done and reviewed (src/planeopt/outer_sections.py). The shared example fixture is byte-identical in both repos (SHA-256 7493be6b...). |
@@ -50,6 +50,8 @@ Slid nose points accepted, up to about 0.04 mm off; swept kinks can over-read th
 - `edge_blunt` looks only as far as the end of the lowest possible cap.
 - `step_check` counts three faces as planned without comparing edges and vertices.
 - `step_check` fails a pair of ridges when the way across the groove starts in one ridge's own material: only air all the way is excused.
+- A periodic face is never settled, so any negative reading on one fails.
+- The note on a moved cap start can name the same station twice where stations are over 10 mm apart.
 - An absurdly large whole number raises a raw OverflowError in `tools_tip`.
 - A few USA 35B depths near 2.975 mm at 130 mm chord are refused.
 

@@ -237,7 +237,8 @@ was read where it left room:
 - **Ridges beside the tip.** On S3F SolidWorks leaves a ridge about 0.01 mm high on each skin 0.03 to 0.2 mm aft of the tip,
   with an open groove between them. From one ridge the other skin reads as crossed. `step_check` therefore counts the exact
   faces along the line between them (0 in air, 1 in material, -1 or 2 where the skins have passed each other), and excuses
-  a reading only where it finds nothing but air on the way. A count that cannot be settled fails. The cuts are found on the
+  a reading only where it finds nothing but air at nine places on the way: 1, 2, 10, 30, 50, 70, 90, 98 and 99 % of it, the
+  ones near its ends for a thin crossed sliver right beside a sample. A count that cannot be settled fails. The cuts are found on the
   faces' Bezier patches, dropped only where their control points are clear of the line (`tip/line_cuts.py`); OpenCascade's
   own cutter, used before, misses cuts on faces with fine local shape and excused real crossings 0.005 to 0.02 mm deep and
   0.15 to 0.35 mm wide. Tried on those, on wide crossings down to 0.002 mm, and on 60 crossings 0.001 to 0.02 mm deep put

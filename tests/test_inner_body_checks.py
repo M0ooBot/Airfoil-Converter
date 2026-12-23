@@ -817,21 +817,38 @@ def test_skins_that_cross_by_a_hair_fail(general, monkeypatch, by):
     assert told["negative_readings"] >= 10 and told["points"] < 0.5 * told["negative_readings"]
 
 
-@pytest.mark.parametrize("by, wide", [(0.02, 0.15), (0.01, 0.1), (0.005, 0.1), (0.005, 0.2)])
-def test_skins_that_cross_in_a_narrow_place_fail(general, monkeypatch, by, wide):
-    # past each other by that much over 0.06 by 0.15 to 0.35 mm, just under the top: OpenCascade's own cutter misses these cuts
+def narrow_crossing(by, wide):
+    """The wafer with its skins past each other by that much over 0.06 by 0.15 to 0.35 mm, just under the top."""
     def point(u, v):
         x, y, z = wafer_point(u, v)
         share = math.exp(-(((1 - u) * H - 0.05) / 0.03) ** 4 - (v * CHORD / 2 / wide) ** 4)
         return np.array([x, (1 - share) * y - share * by / 2, z])
 
-    solid = two_skins(point, np.r_[np.linspace(0, 0.9, 20), np.linspace(0.91, 1, 91)],
-                      np.r_[np.linspace(-1, -0.3, 15), np.linspace(-0.28, 0.28, 57), np.linspace(0.3, 1, 15)])
-    body = check_wafer(0.0, wafer_cap(), monkeypatch, solid, crest=0.1)
+    return two_skins(point, np.r_[np.linspace(0, 0.9, 20), np.linspace(0.91, 1, 91)],
+                     np.r_[np.linspace(-1, -0.3, 15), np.linspace(-0.28, 0.28, 57), np.linspace(0.3, 1, 15)])
+
+
+@pytest.mark.parametrize("by, wide", [(0.02, 0.15), (0.01, 0.1), (0.005, 0.1), (0.005, 0.2)])
+def test_skins_that_cross_in_a_narrow_place_fail(general, monkeypatch, by, wide):
+    # OpenCascade's own cutter misses these cuts
+    body = check_wafer(0.0, wafer_cap(), monkeypatch, narrow_crossing(by, wide), crest=0.1)
     assert body.layers(np.array([[-H + 0.05, 0.0, 0.0]])).tolist() == [-1.0]
     assert says(body, "the cap's skins cross")
     told = body.record["facing_ridges"]
     assert told["negative_readings"] >= 4 and told["points"] == told["not_settled"] == 0
+
+
+def test_a_sliver_beside_either_end_of_the_way_counts_as_crossed(general, monkeypatch):
+    # a real crossed sliver 0.02 mm thick at one end of a way 0.6 mm long that is air from there on. The way is set here: on
+    # the wafer the nearest point of the other skin is never that far beyond a sliver, as it is beside the tip of S3F 2.60
+    body = check_wafer(0.0, wafer_cap(), monkeypatch, narrow_crossing(0.02, 0.15), crest=0.1)
+    beside, away = np.array([-H + 0.05, -0.01, 0.0]), np.array([-H + 0.05, 0.59, 0.0])
+    skin = np.array(body.record["cap_skin_of_each_face"])
+    for start, end in ((beside, away), (away, beside)):
+        monkeypatch.setattr(body, "nearest_by_opencascade", lambda *_, end=end: end)
+        way = body.toward_other_skin(start[None], np.array([0]), skin)[0]
+        assert sorted(way) == [-1.0] * 2 + [0.0] * (len(way) - 2)
+        assert step_check.crossed_skins(body, start[None], np.array([0]), skin, np.array([-0.01])).all()
 
 
 def ridged_point(u, v):
@@ -858,7 +875,7 @@ def test_two_ridges_with_air_between_are_reported_not_failed(general, monkeypatc
     crossed = step_check.crossed_skins(body, walls, owner, skin, apart)
     told = body.record["facing_ridges"]
     assert not crossed.any() and told["points"] == (apart < 0).sum()
-    assert told["largest_reading_mm"] == pytest.approx(-apart.min()) and "[0, 0, 0, 0, 0]" in told["in_material_at_places"]
+    assert told["largest_reading_mm"] == pytest.approx(-apart.min()) and str([0] * 9) in told["in_material_at_places"]
     # from the far side of its own ridge the way starts in material: that is not told from a crossing, so it fails
     far = facing(0.002)
     below = body.apart(far, owner, skin)
