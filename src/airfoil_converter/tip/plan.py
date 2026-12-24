@@ -6,7 +6,7 @@ import math
 from copy import deepcopy
 from typing import Any, Mapping, Sequence
 
-from ..export import ROLE_SECTION, ROLE_SECTION_TE
+from ..export import ROLE_SECTION, ROLE_SECTION_LOWER, ROLE_SECTION_TE, ROLE_SECTION_UPPER
 from ..profile import LawBuild
 
 PLAN_FORMAT = "airfoil-converter-boundary-plan"
@@ -33,11 +33,11 @@ def _mm_row(row: bytes) -> list[float]:
     return values
 
 
-def _settings(d1_count: int, d2_count: int) -> dict:
+def _settings(d1_count: int, d2_count: int, prefix: str = "") -> dict:
     return {
         "composite_selection_mark": 1,
         "tip_constraint": {
-            "name": "tip_point",
+            "name": prefix + "tip_point",
             "sketch_dimension": 3,
             "relation": "sgCOINCIDENT",
             "vertex_selection": "entity",
@@ -80,6 +80,15 @@ def _settings(d1_count: int, d2_count: int) -> dict:
     }
 
 
+def expected_body(pieces: int) -> dict:
+    """The solid a Boundary through profiles joined from n curves makes: n skin faces and the root face, n root
+    edges and n seams, n corners and the tip; (3, 4, 3) for a blunt section and its trailing-edge line. A single
+    closed profile (pieces 0) gives the skin and the root, the root loop and its one vertex."""
+    if not pieces:
+        return {"faces": 2, "edges": 1, "vertices": 1}
+    return {"faces": pieces + 1, "edges": 2 * pieces, "vertices": pieces + 1}
+
+
 def boundary_plan(
     build: LawBuild,
     curve_files: Mapping[str, bytes],
@@ -87,20 +96,26 @@ def boundary_plan(
     tangent_pairs: Sequence[Mapping[str, Any]],
     *,
     guide_names: Sequence[str],
+    prefix: str = "",
 ) -> dict:
     """Make a JSON-ready plan from the bytes selected for the final bundle.
 
     The file keys are leaf filenames from the law build. Pass the complete
     ordered list of retained guide features from the guide specs, a tip
     record, and tangent pairs named with the law build's actual features.
-    The retained guides must appear in law build order.
+    The retained guides must appear in law build order. A prefix (the inner
+    body's "inner_") goes on the tip point and the Boundary feature, so two
+    bundles can be built in one part; its sections may come in halves
+    (upper and lower) joined like a blunt section and its trailing-edge line.
     """
     tip_row = tip["row"].encode("ascii")
     xyz = _mm_row(tip_row)
-    if tip["name"] != "tip_point" or list(tip["xyz_mm"]) != xyz:
+    tip_name = prefix + "tip_point"
+    if tip["name"] != tip_name or list(tip["xyz_mm"]) != xyz:
         raise ValueError("The tip point record must agree with its millimetre row.")
 
-    sections = [curve for curve in build.curves if curve.role in (ROLE_SECTION, ROLE_SECTION_TE)]
+    sections = [curve for curve in build.curves
+                if curve.role in (ROLE_SECTION, ROLE_SECTION_TE, ROLE_SECTION_UPPER, ROLE_SECTION_LOWER)]
     curve_by_name = {curve.feature: curve for curve in build.curves}
     guides = list(guide_names)
     retained = set(guides)
@@ -116,7 +131,7 @@ def boundary_plan(
 
     joins = [{"name": name, "curves": list(parts)} for parts, name in build.joins]
     profiles = list(build.plan.profiles)
-    names = [*imports, "tip_point", *(join["name"] for join in joins)]
+    names = [*imports, tip_name, *(join["name"] for join in joins)]
     if len({name.casefold() for name in names}) != len(names):
         raise ValueError("Boundary input feature names must be distinct.")
     if joins and profiles != [join["name"] for join in joins]:
@@ -142,7 +157,7 @@ def boundary_plan(
 
     direction1 = [{"curve": name} for name in profiles] + [{"point": True}]
     direction2 = [{"curve": name} for name in guides]
-    faces, edges, vertices = (3, 4, 3) if joins else (2, 1, 1)
+    faces, edges, vertices = expected_body(len(joins[0]["curves"]) if joins else 0).values()
     return {
         "format": PLAN_FORMAT,
         "version": 1,
@@ -158,12 +173,12 @@ def boundary_plan(
         "picks": picks,
         "ops": [
             {"op": "tangents", "name": "tangents", "pairs": pairs},
-            {"op": "boundary", "name": "tip_boundary", "d1": direction1, "d2": direction2,
+            {"op": "boundary", "name": prefix + "tip_boundary", "d1": direction1, "d2": direction2,
              "type": 1, "solid": True, "merge": False, "marks": "indexed", "d1Tan": []},
             {"op": "export", "name": "export", "leaf": "boundary.STEP"},
             {"op": "save", "name": "save", "leaf": "boundary.SLDPRT"},
             {"op": "rebuild", "name": "rebuild", "leaf": "boundary-rebuilt.SLDPRT"},
         ],
-        "settings": _settings(len(direction1), len(direction2)),
+        "settings": _settings(len(direction1), len(direction2), prefix),
         "expected_body": {"faces": faces, "edges": edges, "vertices": vertices},
     }

@@ -1,0 +1,103 @@
+{
+  "format": "inner-bodies-spike",
+  "version": 2,
+  "units": "mm",
+  "notes": {
+    "start_y": "Pinned cap starts and reaches from the S3F probe (design/INNER-BODIES.md): the aircraft height at which the start plane cuts the line through the sections' leading edges.",
+    "cap_sections_up_to": "Cap sections are written up to this fraction of the reach: 0.15 gives one, 0.34 three. Past it the guides alone shape the cap. One is the recommended setting: SolidWorks refused in265 with two or three, and a 2.5 mm body built with three did not reopen as the same solid. in150b and in165b were built with three and keep that setting.",
+    "guide_row_ratio": "Past s = 0.34 each guide row stands at this times the s before it. The thicker 1.5 and 1.65 mm caps need 0.65 to keep the guides' turn near the tip under the outer guides' own.",
+    "fw_v1_sha256": "The FW-v1 files the pinned starts and reaches were worked out on. Any other file is refused.",
+    "checks_sha256": "The check-point files of the bundles made before a bundle's own report pinned them."
+  },
+  "end_station": "fin_s041",
+  "close_at_chord": 0.5,
+  "cap_sections_up_to": 0.15,
+  "guide_row_ratio": 0.6,
+  "bodies": {
+    "in250c": {
+      "depth": 2.5,
+      "start_y": 60.160275620218144,
+      "reach": 10.376114206553657
+    },
+    "in265c": {
+      "depth": 2.65,
+      "start_y": 60.160275620218144,
+      "reach": 8.819697075570609
+    },
+    "in140": {
+      "depth": 1.4,
+      "start_y": 80,
+      "reach": 10.338897666419578,
+      "guide_row_ratio": 0.65
+    },
+    "in260": {
+      "depth": 2.6,
+      "start_y": 60.160275620218144,
+      "reach": 9.338502785898292
+    },
+    "in150b": {
+      "depth": 1.5,
+      "start_y": 80,
+      "reach": 9.75801102674536,
+      "guide_row_ratio": 0.65,
+      "cap_sections_up_to": 0.34
+    },
+    "in165b": {
+      "depth": 1.65,
+      "start_y": 80,
+      "reach": 8.587049703535916,
+      "guide_row_ratio": 0.65,
+      "cap_sections_up_to": 0.34
+    }
+  },
+  "fw_v1_sha256": {
+    "cad/master/s3f/curve-plan.json": "2cb4b93216fc7ae8b1a2d4f5d25906d619431f4a7653c958f5231c6b7724d00d",
+    "designs/flying-wing-1/studies/s3f/sections.json": "29253ade37df3979c8af48dfc46b50efc85566271f3dc4332a47900cfeb588fa",
+    "designs/flying-wing-1/studies/s3f/caprings.json": "fa1d13a2b1bcb30aa8a2a88b56c87e5f2e97f61a955df4bf4b28a4bd3d105ea3",
+    "cad/master/s3f/curves/boundary_guide_00.sldcrv": "5444389d124bdb9fbc84d2a34de2c6203486ff59ff861b71294a805caccf6562",
+    "cad/master/s3f/curves/boundary_guide_01.sldcrv": "6b21e485f85ed1b6a77cbeefe93a50d1cee917888e61375583dce11b7788afa5",
+    "cad/master/s3f/curves/boundary_guide_02.sldcrv": "769203e641a69d34767af330c72fe6838e58399b7cf26a41cd2db520a9612460",
+    "cad/master/s3f/curves/boundary_guide_03.sldcrv": "fe5ae246126ff74717706168a1897f83e47877824bf1c25640e1363d634041e3",
+    "cad/master/s3f/curves/boundary_guide_04.sldcrv": "ff66190411ce41a428299ff59013cb417b80a1dc622341ff3dd8867edcc2c8bc",
+    "cad/master/s3f/curves/boundary_guide_05.sldcrv": "0bea00d5d238971f1aa106e89e9bdcde0a29a90053bd0148c7e099b2bb7918c1",
+    "cad/master/s3f/curves/boundary_guide_06.sldcrv": "85e54785473aea2e051f41672aeab026fe3daa6cc0d345a6dbeaec96d0f90a41",
+    "cad/master/s3f/curves/boundary_guide_07.sldcrv": "fe56f5e66a1bb5708a2f8b4fca82d2c188b270be49995306f36175bb148f8ca8",
+    "cad/master/s3f/curves/boundary_guide_08.sldcrv": "950d7f9b0717fda9ce9d8feb82f1784c4892e285d3f2a064137786c1ea06b9b6",
+    "cad/master/s3f/curves/boundary_guide_09.sldcrv": "c78289b464864ea1ab77dc2b7c7abe0d8727bad919a1b3e44cd81d5c0d39fcf6",
+    "cad/master/s3f/curves/boundary_guide_10.sldcrv": "43f83f84300928cc6ff1fd402607a6dd695644c286f1be3f1d0947ad6241afc9",
+    "cad/master/s3f/curves/boundary_guide_11.sldcrv": "c927b00dee4ee6bd053a38e73ecc671423c1b745c27e84588407c11707a761a6",
+    "cad/master/s3f/curves/boundary_guide_12.sldcrv": "aba6fe893a3c72d63c55b7597d2c65092d91d7f27d512d9a536cbb1ed78afd53",
+    "cad/master/s3f/curves/boundary_guide_13.sldcrv": "c2e2a6193562b5b1d955bc63aee7d405c6a0197c1d307c6bbc0d6309fed0432a",
+    "cad/master/s3f/curves/boundary_guide_14.sldcrv": "f2cbff00611ed68061d8f5ce6957141a2ed6039d052edffd7c7ae5ea98ccd14e",
+    "cad/master/s3f/curves/boundary_guide_15.sldcrv": "61dd67e82d115782c526ab803640a5f2cfc24dd9ea67b4eff2483e5d59a66556",
+    "cad/master/s3f/curves/boundary_guide_16.sldcrv": "ef29fb83bb2c69549aa3ac153feeb9c0d8b9cc616f361deb3110e48e3a5929c9",
+    "cad/master/s3f/curves/boundary_guide_17.sldcrv": "926877bc180b70bcc26a2408023aae551bb4969d1d03c1ad6d3f5da264dc4d13",
+    "cad/master/s3f/curves/boundary_guide_18.sldcrv": "f4c190069f5082b5a87715d893f155324c81cd1448b2a3f1738165fb823a4f15",
+    "cad/master/s3f/curves/boundary_guide_19.sldcrv": "39bfdaa5fd2fcc301907a30092cf47e4fa6ef5132443281bce712b193621f389",
+    "cad/master/s3f/curves/boundary_guide_20.sldcrv": "e5b90d5e18fe2fb1081cc768941bcf0e61d9afedfe96f75092f6bbd49c561643",
+    "cad/master/s3f/curves/boundary_guide_21.sldcrv": "e3a9a575fab204737e3e34478b77981942469860ee2ff435ed3d6bdd627d0305",
+    "cad/master/s3f/curves/boundary_guide_22.sldcrv": "33777acc57e3fd5ca5eda160a104798b765aad7ec265ed6e9e805d6732ca81ca",
+    "cad/master/s3f/curves/boundary_guide_23.sldcrv": "2939634b7f8f9c27cbcadac7fc0f2f88798ebc8876e505dbec34f88f12ae6fdc",
+    "cad/master/s3f/curves/boundary_guide_24.sldcrv": "227e1c8d6612da326730365f7ecb48f799257988de4f48c601da7d0cbe7e7809",
+    "cad/master/s3f/curves/boundary_guide_25.sldcrv": "2999313a7f9a92a3fbac752b2ad542421ed631e7482a7dad1d7527c9da3e7390",
+    "cad/master/s3f/curves/boundary_guide_26.sldcrv": "25f33efa9d5cd5a812b8fd0d1a44d5f3ae36911fd43a9421f1b95b06c317fa4d",
+    "cad/master/s3f/curves/boundary_guide_27.sldcrv": "f513994662bbc2cb74e46ed0a1d421f349f8d73b2b43dac1c991ea9349fcc111",
+    "cad/master/s3f/curves/boundary_guide_28.sldcrv": "b2809a7fa7dbf52dbd900db5732f0c4dd45ef149009920c7fbd74fbabebb560c",
+    "cad/master/s3f/curves/boundary_guide_29.sldcrv": "9d484836050792ced89a81b23db585d93083eb1a95d383f06753f21e55823772",
+    "cad/master/s3f/curves/boundary_guide_30.sldcrv": "c4c2142ec489806720cb8de7c2c8b539660464ee87ae3115a2d8615295629dda",
+    "cad/master/s3f/curves/boundary_guide_31.sldcrv": "3f03bffdc9eb4fb828cc2700c09f9c705afe28f04392b71b59ae0e6effe2ab7e",
+    "cad/master/s3f/curves/boundary_guide_32.sldcrv": "9a4e6aa1d595eba2faa59b5457ee823955b792e30d91d67d911f1d84ea208396",
+    "cad/master/s3f/curves/boundary_guide_33.sldcrv": "5769f701d4cc67e54d4ff868cf1f12c7ee35469fba0bc835e2378ab3075a4988",
+    "cad/master/s3f/curves/boundary_guide_34.sldcrv": "9ab1dfd7177cd3b665e139587ccfc288921f66cf6f95c5b137ad035f480529f5",
+    "cad/master/s3f/curves/boundary_guide_35.sldcrv": "d0af05631370daca1fa883f2482e2735275e0be97cdfa0c65b0b83cf1c0dff95",
+    "cad/master/s3f/curves/boundary_guide_36.sldcrv": "ffd1755e1fe89be8eca24585ad8fb05d4e5ba183ab7fefcd982a096ed44d9892",
+    "cad/master/s3f/curves/boundary_guide_37.sldcrv": "405e5757b1d21fb17a271eeb1334072e3a511b80631bb44faba8b971896aafbf",
+    "cad/master/s3f/curves/boundary_guide_38.sldcrv": "8b6819f2409a638afe4db7a421bfc14a5a51a627661790088400fda7c8854fcd"
+  },
+  "checks_sha256": {
+    "in150b": "fb2e2d6ab8f636a43691b353d683cb45b768f8fa725cdc69c38f2ed6fb123a9a",
+    "in165b": "1897664fdca46457e38a3d30bd02e3188e8e26bf3a51b71fd8f6973e2b06b6e6",
+    "in250c": "aaefd2e8b5e4f6094b7a7985dcafe315a4f03a13f8102696836d8deae3218046",
+    "in265c": "a0fa2ab927b338f894c221b930d2a52729d42013a4f62ea9dd3cd4c875473c38"
+  }
+}

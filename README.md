@@ -709,9 +709,100 @@ survives a forced rebuild. A missing common guide-end vertex stops the build
 at the tip sketch. A SolidWorks refusal stops the build and is recorded in
 the receipt.
 
+To build an inner (offset) bundle with its outer one, give the inner bundle
+with `--inner`:
+
+```
+python -m airfoil_converter.swboundary C:\work\wing\tip-bundle --inner C:\work\wing\tip-bundle-inner --out C:\work\wing\tip-result
+```
+
+Both bundles are validated first; the inner one must name the outer one's
+manifest in its `offset-report.json` and record no refusal, and such an inner
+bundle given alone is refused. The outer Boundary is built as above, then the
+inner curves, tip point and Boundary go into the same part with no merge, and
+the part must hold exactly two fault-free solids. One STEP holds both. If
+anything in the inner phase fails (a refusal, a failed check, a COM error),
+the receipt's `inner` records it and any Boundary feature the inner phase
+added is deleted (not suppressed, so the saved part carries no failed
+feature). If the part then holds the outer body alone, as before the inner
+phase, that is exported, saved and rebuilt and the command exits with 3;
+otherwise nothing is exported.
+
 **Keep Edit Feature closed on the Boundary.** Keep the rollback bar below it
 and leave `tip_point` alone once the Boundary exists. SolidWorks can spend
 minutes re-solving the curves.
+
+A bundle of a set of inner bodies (below) is built on its own, in a new part, by the same command without `--inner`.
+Given the set's folder instead, the one with `inner-bodies.json` in it, the command builds every body in its own new
+part and its own folder under `--out`. One that fails does not stop the others: it exits with 3 and
+`inner-bodies-receipt.json` says which were built. It opens and changes no existing part.
+
+### Inner offset
+
+An inner body is the wing offset inward by the true 3D distance and ended in its own round cap, which closes inside the
+offset at half chord. [design/INNER-BODIES.md](design/INNER-BODIES.md) has the rules and what SolidWorks built. There are
+two ways to make one.
+
+**Beside the outer body.** Give `build_tip` `"offset": {"inward_mm": 1.2}` and a `folder`. The inner bundle goes in the
+same folder name with `-inner` appended, or in `offset.folder`. The two folders must be apart: neither may be the other
+or lie inside it. Everything in it is named `inner_...`, so `swboundary --inner` can build it in the outer body's part.
+From Python, `tip.build.build_tip_offset(...)` returns the outer bundle, byte for byte what `build_tip` writes, the inner
+one, and the reason when the offset is refused.
+
+**A set of depths, each in its own part.** `"inward_mm"` can be a list: `{"inward_mm": [1.5, 1.65], "pairs": [[1.5,
+1.65]]}`. The folder then holds:
+
+- `inner-bodies.json`, the parent manifest: the depths, their pairs, each bundle's hash, notes and flags, and the depths
+  that were refused, with the reason and the deepest depth that works;
+- `outer-sections.json`, the wing the bodies were offset from, and its hash is in the manifest;
+- a bundle per depth, `in150` for 1.5 mm, with every name in it starting `in150_`.
+
+More options go in `offset` for either way:
+
+| Option | Meaning |
+| --- | --- |
+| `pairs` | Depths that nest, a list of two each. A pair shares its cap's start, and the deeper cap is shortened to keep the clearance. For a list of depths only. |
+| `top_seam` | No cap starts below this place. |
+| `starts` | Depth to a pinned place for its cap's start: `{"1.5": {"up": 80}}`. |
+| `reaches` | Depth to a pinned cap reach, mm. |
+| `nose_radius` | One radius, mm, for every inner nose tighter than it. Off by default. |
+
+A place is `{"up": mm}` or `{"outboard": mm}`, where the leading edge passes that coordinate, or a section's name in
+`outer-sections.json` (`wing_s004`). `tip.build.build_tip_offsets(...)` takes the same options in Python.
+
+A wing that comes as a `wing-outer-sections` file, as Wing Builder exports, needs no cap law. Make its set with
+
+```
+python -m airfoil_converter.tip.inner_bundle outer-sections.json --depth 1.5 1.65 --pair 1.5 1.65 --top-seam fin_s036 --out bodies
+```
+
+or `tip.inner_bundle.build_set(...)` in Python. `--start 1.5=up:80`, `--reach 1.5=9.7` and `--nose-radius 0.2` are the
+other options. It exits with 0 when every depth was made and every pair keeps its clearance, 3 when some were, and 1 when
+none was.
+
+Each bundle has two files a tip bundle has not: `offset-report.json`, with the wall on and between the written curves, the
+cap, the guides and the nose rounding, and `check-points.json`, points the finished body should pass through that no
+written curve was made from.
+
+A depth is refused when its wall would be more than 0.005 mm short, or over it below the cap, when no cap fits above the
+top seam, or when a check of its curves fails. A trailing edge that stays blunt at that depth is refused too, because
+SolidWorks has only been shown to build the cap on a sharp one; a deeper offset closes the edge. A refused depth writes no
+bundle, a bundle an earlier build left in its folder is removed, and the others and the outer bundle are still written.
+
+Flags to look at before building: `guide_row_ratio_not_built_before` (SolidWorks has built 0.60 and 0.65),
+`guide_rows_dropped`, `cap_misses_its_conditions` (a pinned start or reach), `creased_nose` (these build) and `notes`.
+
+Through SW-Agent, [design/inner-bodies/build-inner.cs](design/inner-bodies/build-inner.cs) builds one bundle in a new part;
+its only parameter is the bundle's folder. SolidWorks cannot read curve files from a network path such as
+`\\wsl.localhost\...`, so the script refuses one before it starts: copy the set to a local drive first. `swboundary` copies the
+curves into `--out` before SolidWorks reads them, so there only `--out` must be on a local drive. To check what SolidWorks built, from the STEP files (needs cadquery-ocp):
+
+```
+python -m airfoil_converter.tip.step_check bodies in150=in150.STEP in165=in165.STEP --out report.json
+```
+
+It reads the shape, the wall, the cap against the intended one and the gap of every pair, and says PASS or FAIL. SolidWorks
+may return a body's skin cut across at every section: that passes as long as every seam is smooth.
 
 ### Measured shapes
 

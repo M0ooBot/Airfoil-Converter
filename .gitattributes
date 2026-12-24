@@ -1,0 +1,2 @@
+# Copied byte for byte from the Wing Builder repository.
+tests/fixtures/wing-outer-sections-example.json -text -diff
